@@ -620,7 +620,10 @@ Two planar regions with the same boundary pieces, holes included, are one contac
 takes the first's plane and loops turned over. Each part is sewn back into its original solids
 and shells without merging the cuts. `Imprinted::sources` gives each face's input face, whose
 names it keeps, and each `Contact` pairs two faces and their edges in the returned arenas.
-Contacts between curved faces are not imprinted.
+Where non-planar faces of different parts are on one surface (`same_domain`), face opposite ways
+and have overlapping boxes, `imprint` returns `Error::Unsupported` rather than risk missing a
+curved contact. Their outward normals are compared at one point in space, since the same
+parameters need not give the same point on surfaces whose seams are apart.
 
 ### Solids that are each other
 

@@ -60,7 +60,9 @@ pub struct Imprinted {
 /// the same vertices in every part that uses it, including where three or more parts meet.
 ///
 /// Only contacts of positive area between planes are imprinted. A meeting at a point or along
-/// a curve alone cuts nothing. Contacts between curved faces are not reported.
+/// a curve alone cuts nothing. To avoid missing a curved contact, opposing non-planar faces of
+/// different parts on the [same surface](same_domain) with overlapping boxes give
+/// [`Error::Unsupported`], even if their trimmed regions may be apart.
 /// With [`Glue::Off`], shared material is [`Error::InvalidInput`] naming the two part indices.
 pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
     twins::imprint(&Ctx::NONE, parts, glue)
@@ -157,19 +159,39 @@ impl Work<'_> {
         let mut planes = Vec::new();
         for (fa, a) in self.faces.iter().enumerate() {
             self.ctx.poll()?;
-            if !matches!(a.dom.surface, Surface::Plane(_)) {
-                continue;
-            }
+            let planar = matches!(a.dom.surface, Surface::Plane(_));
             boxes.query(&a.bbox, &mut near);
             for &fb in &near {
                 let b = &self.faces[fb];
-                if a.side < b.side
-                    && matches!(b.dom.surface, Surface::Plane(_))
-                    && same_domain(&a.dom.surface, &b.dom.surface)
-                    && a.dom.outward(Vec2::ZERO).dot(b.dom.outward(Vec2::ZERO)) < 0.0
+                if a.side >= b.side
+                    || planar != matches!(b.dom.surface, Surface::Plane(_))
+                    || !same_domain(&a.dom.surface, &b.dom.surface)
                 {
-                    planes.push((fa, fb));
+                    continue;
                 }
+                let (ua, ub) = if planar {
+                    (Vec2::ZERO, Vec2::ZERO)
+                } else {
+                    // Compare normals at one point in space: the seams need not line up.
+                    let uv = a.dom.interior_point().ok_or_else(|| {
+                        self.at_faces(
+                            Error::Numerical("no interior point for the normal".into()),
+                            &[fa],
+                        )
+                    })?;
+                    let p = a.dom.surface.eval(uv.x, uv.y);
+                    (uv, b.dom.surface.project(p))
+                };
+                if a.dom.outward(ua).dot(b.dom.outward(ub)) >= 0.0 {
+                    continue;
+                }
+                if !planar {
+                    return Err(Error::Unsupported(format!(
+                        "parts {} and {} may touch on a curved surface; imprint only cuts planes",
+                        a.side, b.side
+                    )));
+                }
+                planes.push((fa, fb));
             }
         }
         planes.sort_unstable();

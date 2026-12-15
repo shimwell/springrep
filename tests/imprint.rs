@@ -155,6 +155,25 @@ fn stacked_cylinders_with_seams_apart_split_both_circles_at_both_seams() {
 }
 
 #[test]
+fn a_shaft_fitting_a_sleeve_is_refused_even_with_the_seams_half_a_turn_apart() {
+    let shaft = cylinder(&Frame::WORLD, 3.0, 20.0, "shaft").unwrap();
+    let blank = cylinder(&at(0.0, 0.0, 5.0), 5.0, 10.0, "blank").unwrap();
+    let sleeve = difference(&blank, &shaft).unwrap();
+    let turned = Frame::new(Vec3::ZERO, Vec3::Z, -Vec3::X).unwrap();
+    let other = cylinder(&turned, 3.0, 20.0, "shaft").unwrap();
+    for parts in [[&shaft, &sleeve], [&sleeve, &other]] {
+        assert!(matches!(
+            imprint(&parts, Glue::Off),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    let loose = cylinder(&Frame::WORLD, 2.5, 20.0, "loose").unwrap();
+    let out = imprint(&[&loose, &sleeve], Glue::Off).unwrap();
+    assert!(out.contacts.is_empty());
+}
+
+#[test]
 fn a_diamond_whose_corners_touch_the_outline_cuts_off_four_corners() {
     let side = 5.0 * 2.0f64.sqrt();
     let frame = Frame::new(Vec3::new(5.0, 0.0, 10.0), Vec3::Z, Vec3::new(1.0, 1.0, 0.0)).unwrap();
