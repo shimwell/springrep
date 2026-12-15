@@ -1,11 +1,13 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
+mod partial;
+mod rim;
 mod seam;
 
 use super::{
-    Work,
-    domain::Domain,
+    Work, classify,
+    domain::{Domain, Where},
     padded, same_domain,
     sew::{self, OutFace, SolidPlan},
     ssi, twins,
@@ -13,7 +15,7 @@ use super::{
 use crate::{
     Error, Result, check,
     ctx::{Ctx, Stage},
-    geom::Surface,
+    geom::{Curve, Surface},
     hash::{HashMap, HashSet},
     math::Vec2,
     measure,
@@ -65,9 +67,12 @@ pub struct Imprinted {
 /// the same vertices in every part that uses it, including where three or more parts meet.
 ///
 /// Only contacts of positive area are imprinted. A meeting at a point or along a curve alone
-/// cuts nothing. Cylindrical, conical and spherical bands about one axis take a common seam.
-/// If the surrounding edges hold the two seams at different angles, or if two spline patches
-/// disagree inside a common outline, imprinting returns [`Error::Unsupported`].
+/// cuts nothing. Full cylindrical, conical, spherical and toroidal bands about one axis
+/// take a common meridian. Seams held at different angles and a ball meeting an open
+/// socket with a different polar axis can give [`Error::Unsupported`].
+///
+/// Coincidence on swept and spline surfaces is tested by sampling. A detected disagreement
+/// within a common outline or a partial overlap the splitter cannot place is refused.
 ///
 /// With [`Glue::Off`], shared material is [`Error::InvalidInput`] naming the two part indices.
 pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
@@ -195,6 +200,11 @@ fn opposed(a: &Domain, b: &Domain) -> Result<bool> {
         }
     }
     if !ssi::same_domain_faces(a, b) {
+        if partial::possible(a, b) {
+            return Err(Error::Unsupported(
+                "a common patch extends over only part of both surface windows".into(),
+            ));
+        }
         return Ok(false);
     }
     for (from, to) in [(a, b), (b, a)] {
@@ -236,7 +246,7 @@ impl Work<'_> {
                 if a.side >= b.side {
                     continue;
                 }
-                if opposed(&a.dom, &b.dom)? {
+                if opposed(&a.dom, &b.dom)? && !rim::edge_only(&a.dom, &b.dom) {
                     pairs.push((fa, fb));
                 }
             }
@@ -385,7 +395,7 @@ impl Work<'_> {
                                 memo: intact[fi].then(|| b.shared_memo(f)),
                                 side: Some(i),
                             };
-                            sheet.push(patches.add(fi, out)?);
+                            sheet.push(patches.add(self, fi, out)?);
                             from.push(f);
                         }
                     }
@@ -456,15 +466,12 @@ impl Patches {
         }
     }
 
-    fn add(&mut self, fi: usize, mut face: OutFace) -> Result<usize> {
+    fn add(&mut self, work: &Work<'_>, fi: usize, mut face: OutFace) -> Result<usize> {
         let id = self.faces.len();
         if let Some(first) = self.mate(fi, &face)? {
             let a = &self.faces[first];
-            if !agrees(a, &face) || !agrees(&face, a) {
-                return Err(Error::Unsupported(
-                    "contact faces disagree inside their common boundary".into(),
-                ));
-            }
+            work.check_patch(a, &face)?;
+            work.check_patch(&face, a)?;
             face.surface = a.surface.clone();
             face.reversed = a.reversed;
             face.loops.clone_from(&a.loops);
@@ -500,39 +507,80 @@ impl Patches {
     }
 }
 
-/// Two spline patches can share a boundary and still part in a single knot span
-/// between the samples of the surface comparison. Check each span of the piece
-/// before replacing its surface, in both parameterisations.
-fn agrees(a: &OutFace, b: &OutFace) -> bool {
-    if a.surface == b.surface {
-        return true;
-    }
-    let Surface::Nurbs(s) = &a.surface else {
-        return true;
-    };
-    let dom = Domain::new(a.surface.clone(), a.reversed, a.loops.clone());
-    let samples = |lo, hi, knots: Vec<f64>, degree: usize| {
-        let mut out = Vec::new();
-        let mut start = lo;
-        for end in knots.into_iter().chain([hi]) {
-            for i in 1..=degree + 1 {
-                out.push(start + (end - start) * i as f64 / (degree + 2) as f64);
-            }
-            start = end;
+/// Sample the inside of each span and its interior knots. At a knot a rational
+/// patch can depart much further from its mate than anywhere sampled between knots.
+fn samples(lo: f64, hi: f64, knots: Vec<f64>, degree: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut start = lo;
+    for end in knots.into_iter().chain([hi]) {
+        if start > lo {
+            out.push(start);
         }
-        out
-    };
-    let (lo, hi) = (dom.lo, dom.hi);
-    let (du, dv) = s.degrees();
-    let us = samples(lo.x, hi.x, s.u_breakpoints(lo.x, hi.x), du);
-    let vs = samples(lo.y, hi.y, s.v_breakpoints(lo.y, hi.y), dv);
-    us.iter().all(|&u| {
-        vs.iter().all(|&v| {
-            let uv = Vec2::new(u, v);
-            dom.winding(uv) == 0
-                || b.surface
-                    .point_within(a.surface.eval(u, v), tol::LINEAR)
-                    .is_some()
-        })
-    })
+        for i in 1..=degree + 1 {
+            out.push(start + (end - start) * i as f64 / (degree + 2) as f64);
+        }
+        start = end;
+    }
+    out
+}
+
+impl Work<'_> {
+    /// Check both parameterisations before giving a patch its mate's surface.
+    /// A short span of a swept profile can hide a recess or a protrusion between
+    /// the samples that first put the faces on one surface.
+    fn check_patch(&self, a: &OutFace, b: &OutFace) -> Result<()> {
+        if a.surface == b.surface {
+            return Ok(());
+        }
+        let degree = |c: &Curve| match c {
+            Curve::Nurbs(n) => n.degree(),
+            Curve::BSpline(s) => s.degree(),
+            _ => 2,
+        };
+        let (du, dv) = match &a.surface {
+            Surface::Nurbs(s) => s.degrees(),
+            Surface::Extrusion(s) => (degree(&s.curve), 1),
+            Surface::Revolution(s) => (2, degree(&s.curve)),
+            Surface::Ruled(s) => (degree(&s.a).max(degree(&s.b)), 1),
+            _ => return Ok(()),
+        };
+        let dom = Domain::new(a.surface.clone(), a.reversed, a.loops.clone());
+        let (lo, hi) = (dom.lo, dom.hi);
+        let us = samples(lo.x, hi.x, a.surface.u_breakpoints(lo.x, hi.x), du);
+        let vs = samples(lo.y, hi.y, a.surface.v_breakpoints(lo.y, hi.y), dv);
+        for u in us {
+            self.ctx.poll()?;
+            for &v in &vs {
+                let p = a.surface.eval(u, v);
+                if b.surface.point_within(p, tol::LINEAR).is_some()
+                    || dom.winding(Vec2::new(u, v)) == 0
+                {
+                    continue;
+                }
+                // A boundary point strictly inside the other part proves shared
+                // material even when the regularized intersection missed it.
+                let i = a.side.expect("input part");
+                let j = b.side.expect("input part");
+                let faces: Vec<_> = self
+                    .faces
+                    .iter()
+                    .filter(|f| f.side == j)
+                    .map(|f| (&f.dom, f.bbox))
+                    .collect();
+                if faces.iter().all(|(d, _)| d.locate(p) == Where::Outside)
+                    && classify::contains(&faces, p) == Some(true)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "parts {} and {} share material",
+                        i.min(j),
+                        i.max(j)
+                    )));
+                }
+                return Err(Error::Unsupported(
+                    "contact faces disagree inside their common boundary".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }

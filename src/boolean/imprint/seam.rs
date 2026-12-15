@@ -1,6 +1,8 @@
 //! Where two bands close round the same axis, their seams must meet the end circles
 //! at one angle. Move the seam before pooling the vertices that split those circles.
 
+use std::f64::consts::TAU;
+
 use super::Work;
 use crate::{
     Error, Result,
@@ -18,14 +20,21 @@ struct Seam<'a> {
     frame: Frame,
     radial: Vec3,
     ends: [Vec3; 2],
+    v: (f64, f64),
 }
 
 impl Seam<'_> {
     /// Compare spans along the meridian, in one frame. Two adjacent bands may have
     /// overlapping boxes but only their end circles in common.
     fn overlaps(&self, other: &Self) -> bool {
-        if self.frame.z.cross(other.frame.z).norm() > tol::ANGULAR {
-            return false;
+        if let Surface::Torus(t) = self.surface {
+            // The meridian itself can wrap or have several edges. Compare the
+            // bands' angular spans by the distance between centres modulo a turn.
+            let arc = |(a, b): (f64, f64)| ((a + b) / 2.0, (b - a) / 2.0);
+            let (a, da) = arc(self.v);
+            let (b, db) = arc(other.v);
+            let gap = (a - b * self.frame.z.dot(other.frame.z).signum()).rem_euclid(TAU);
+            return (da + db - gap.min(TAU - gap)) * t.minor > tol::LINEAR;
         }
         let span = |ends: [Vec3; 2]| {
             let [x, y] = ends.map(|p| self.surface.project(p).y);
@@ -90,6 +99,7 @@ impl Work<'_> {
             Surface::Cylinder(c) => c.frame,
             Surface::Cone(c) => c.frame,
             Surface::Sphere(s) => s.frame,
+            Surface::Torus(t) => t.frame,
             _ => return None,
         };
         let b = self.breps[face.side];
@@ -114,6 +124,7 @@ impl Work<'_> {
             frame,
             radial,
             ends: [tr.point(tr.t0), tr.point(tr.t1)],
+            v: (face.dom.lo.y, face.dom.hi.y),
         })
     }
 
@@ -122,9 +133,20 @@ impl Work<'_> {
     pub(super) fn align_seams(&self, pairs: &[(usize, usize)]) -> Result<HashMap<usize, Brep>> {
         let mut adj: HashMap<usize, Vec<usize>> = HashMap::default();
         for &(fa, fb) in pairs {
-            if let (Some(a), Some(b)) = (self.seam(fa), self.seam(fb))
-                && a.overlaps(&b)
-            {
+            let (Some(a), Some(b)) = (self.seam(fa), self.seam(fb)) else {
+                continue;
+            };
+            if a.frame.z.cross(b.frame.z).norm() > tol::ANGULAR {
+                // A turn about a ball's axis cannot move its poles to a socket's.
+                // Two whole spheres have already been paired directly.
+                if self.closed(fa) || self.closed(fb) {
+                    return Err(Error::Unsupported(
+                        "a sphere and its seat have different polar axes".into(),
+                    ));
+                }
+                continue;
+            }
+            if a.overlaps(&b) {
                 adj.entry(fa).or_default().push(fb);
                 adj.entry(fb).or_default().push(fa);
             }

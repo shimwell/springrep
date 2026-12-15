@@ -620,13 +620,20 @@ The outward normals are compared at one point in space, since the same parameter
 the same point on both surfaces. Two bounded spline patches on the same parallel rulings may
 each extend past the other. Where their bases and weights agree, projecting the control points
 across the rulings identifies the common surface. The normal is constant along each ruling.
-Before giving a spline piece its mate's surface, the imprint samples the knot spans of the piece
-for departures inside the common outline. A departure gives `Error::Unsupported`.
+Where neither surface covers the other's window, samples in the projected overlap can still
+show a common patch. Such a patch gives `Error::Unsupported`. Before giving a swept or spline
+piece its mate's surface, the imprint checks interior knots and samples within each span in
+both parameterisations. A point strictly inside the other part proves shared material.
+Other detected departures inside the common outline give `Error::Unsupported`. Sampling can
+miss a narrow overlap or a departure between samples.
 
-Where cylindrical, conical or spherical bands close round the same axis, the
+Where cylindrical, conical, spherical or toroidal bands close round the same axis, the
 [seams](../src/boolean/imprint/seam.rs) take one angle before their end circles are split.
+An inclined elliptical rim can put the seam ends at different heights even when two cylinders
+meet only along the ellipse. The plane of the rim can then separate their trimmed regions.
 The first face gives the angle unless another edge holds a seam in place. Two seams held at
-different angles give `Error::Unsupported`. A sphere or torus fitting a void of the same shape,
+different angles or a ball meeting an open seat with a different polar axis can give
+`Error::Unsupported`. A sphere or torus fitting a void of the same shape,
 each a whole shell of one face, takes the first face's seams and poles directly.
 
 Two regions on a candidate pair of faces with the same boundary pieces traversed opposite

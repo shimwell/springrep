@@ -226,6 +226,25 @@ fn whole_and_overlapping_bands_and_a_shaft_meeting_only_the_rim() {
 }
 
 #[test]
+fn an_inclined_rim_alone_needs_no_common_seam() {
+    // The seams meet the same ellipse at different heights.
+    let f = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y).unwrap();
+    let shaft = cylinder(&f, 3.0, 20.0, "shaft").unwrap();
+    let mut cut = block(&at(-20.0, -20.0, 10.0), Vec3::new(40.0, 40.0, 25.0), "cut").unwrap();
+    cut.transform(&Transform::rotation(Vec3::Z * 10.0, Vec3::Y, 0.3));
+    let lower = difference(&shaft, &cut).unwrap();
+    let upper = springrep::boolean::intersection(&sleeve(), &cut).unwrap();
+    for parts in [[&lower, &upper], [&upper, &lower]] {
+        let out = imprint(&parts, Glue::Off).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(&out.parts[0], parts[0]);
+        assert_eq!(&out.parts[1], parts[1]);
+    }
+    // The uncut shaft meets the same sleeve over a band of mean height 5.
+    assembly(&[&shaft, &upper], &[5, 4], &[30.0 * PI]);
+}
+
+#[test]
 fn a_conical_seat_with_turned_seams() {
     let rod = cone(&Frame::WORLD, 4.0, 2.0, 20.0, "rod").unwrap();
     let blank = cylinder(&at(0.0, 0.0, 5.0), 5.0, 10.0, "blank").unwrap();
@@ -296,6 +315,32 @@ fn a_ball_and_a_ring_fit_voids_with_different_seams_and_poles() {
 }
 
 #[test]
+fn a_ring_meets_its_turned_seat_in_one_band() {
+    let host = block(&at(-8.0, -8.0, 0.0), Vec3::new(16.0, 16.0, 16.0), "host").unwrap();
+    let ring = torus(&Frame::WORLD, 4.0, 1.0, "ring").unwrap();
+    let mut slot = difference(&host, &ring).unwrap();
+    slot.transform(&Transform::rotation(Vec3::ZERO, Vec3::Z, 0.4));
+    // The upper half of the torus, with one seam and two whole circles.
+    let out = assembly(&[&ring, &slot], &[2, 8], &[8.0 * PI * PI]);
+    assert_eq!(out.contacts[0].edges.len(), 3);
+    assembly(&[&slot, &ring], &[8, 2], &[8.0 * PI * PI]);
+}
+
+#[test]
+fn a_ball_and_an_open_socket_with_different_polar_axes_are_refused() {
+    let host = block(&at(-8.0, -8.0, 0.0), Vec3::new(16.0, 16.0, 16.0), "host").unwrap();
+    let socket = difference(&host, &sphere(&Frame::WORLD, 3.0, "tool").unwrap()).unwrap();
+    let tipped = Frame::new(Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let ball = sphere(&tipped, 3.0, "ball").unwrap();
+    for parts in [[&ball, &socket], [&socket, &ball]] {
+        assert!(matches!(
+            imprint(&parts, Glue::Off),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn a_parabolic_roof_cuts_neither_one_or_both_slabs() {
     // At 0 ≤ x ≤ 2 the roof is z = 2 + x(2 − x)/2. The cap runs down from z = 4,
     // with its y parameter reversed and its heights complementary to the base's.
@@ -318,6 +363,46 @@ fn a_parabolic_roof_cuts_neither_one_or_both_slabs() {
         close(measure::volume(&out.parts[0]), 28.0 / 3.0);
         close(measure::volume(&out.parts[1]), depth * 10.0 / 3.0);
         assembly(&[&cap, &base], &[counts[1], counts[0]], &[area]);
+    }
+}
+
+#[test]
+fn staggered_spline_patches_must_not_lose_their_contact() {
+    // Both roofs are z = 2 + x(2 − x)/2. The base covers x in [0,2] and
+    // the cap [1/4,9/4], so neither spline covers the other's whole window.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 1.0, 1.0];
+    let heights = |a, b, c| [vec![a; 2], vec![b; 2], vec![c; 2]];
+    let base = slab(
+        &Frame::WORLD,
+        [2.0, 2.0],
+        (&u, &v),
+        &heights(2.0, 3.0, 2.0),
+        "base",
+    )
+    .unwrap();
+    // The plane at the crown meets the same roof along a line alone.
+    let tangent = block(&at(0.0, 0.0, 2.5), Vec3::new(2.0, 2.0, 1.0), "tangent").unwrap();
+    assert!(
+        imprint(&[&base, &tangent], Glue::Off)
+            .unwrap()
+            .contacts
+            .is_empty()
+    );
+    let above = Frame::new(Vec3::new(0.25, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let cap = slab(
+        &above,
+        [2.0, 2.0],
+        (&u, &v),
+        &heights(1.78125, 1.03125, 2.28125),
+        "cap",
+    )
+    .unwrap();
+    for parts in [[&base, &cap], [&cap, &base]] {
+        assert!(matches!(
+            imprint(&parts, Glue::Off),
+            Err(Error::Unsupported(_))
+        ));
     }
 }
 
@@ -351,6 +436,96 @@ fn a_shared_outline_does_not_make_a_spline_recess_flat() {
     heights[3][1] = 1.0;
     let cap = slab(&above, [2.0, 2.0], (&u, &v), &heights, "cap").unwrap();
     for parts in [[&lower, &cap], [&cap, &lower]] {
+        assert!(matches!(
+            imprint(&parts, Glue::Off),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn an_extruded_profile_leaves_a_gap_or_shares_material_in_one_short_stretch() {
+    use springrep::{
+        geom::NurbsCurve,
+        math::Vec2,
+        profile::{NamedSegment, Profile, Segment},
+        sweep::extrude,
+    };
+    let base = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "base").unwrap();
+    let xz = Frame::new(Vec3::new(0.0, 2.0, 0.0), -Vec3::Y, Vec3::X).unwrap();
+    for height in [0.5, -0.5] {
+        // Only the fourth basis function lifts the bottom off z = 2.
+        // Its integral in x is 2(0.06 − 0.015)/3, and the extrusion is 2 deep.
+        let knots = vec![0.0, 0.0, 0.0, 0.015, 0.03, 0.045, 0.06, 1.0, 1.0, 1.0];
+        let ctrl = (0..7)
+            .map(|i| {
+                let z = if i == 3 { 2.0 + height } else { 2.0 };
+                Vec3::new(knots[i + 1] + knots[i + 2], z, 0.0)
+            })
+            .collect();
+        let curve = NurbsCurve::new(2, knots, ctrl, None).unwrap();
+        let a = Vec2::new(0.0, 2.0);
+        let b = Vec2::new(2.0, 2.0);
+        let c = Vec2::new(2.0, 4.0);
+        let d = Vec2::new(0.0, 4.0);
+        let profile = Profile::outline(vec![
+            NamedSegment::new(
+                Segment::Nurbs {
+                    curve,
+                    reversed: false,
+                },
+                "bottom",
+            ),
+            NamedSegment::line(b, c, "right"),
+            NamedSegment::line(c, d, "top"),
+            NamedSegment::line(d, a, "left"),
+        ]);
+        let cap = extrude(&profile, &xz, 2.0, "cap").unwrap();
+        close(measure::volume(&cap), 8.0 - 0.06 * height);
+        for parts in [[&base, &cap], [&cap, &base]] {
+            let err = imprint(&parts, Glue::Off).unwrap_err();
+            if height > 0.0 {
+                assert!(matches!(err, Error::Unsupported(_)), "{err}");
+            } else {
+                assert!(
+                    matches!(&err, Error::InvalidInput(s) if s.contains("0 and 1")),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_weighted_patch_parts_from_a_plane_at_an_interior_knot() {
+    use springrep::{edit::move_faces, geom::NurbsSurface};
+    let base = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "base").unwrap();
+    let above = Frame::new(Vec3::new(0.0, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let u = [0.0, 0.0, 0.02, 0.04, 0.06, 1.0, 1.0];
+    let mut heights = vec![vec![2.0; 5]; 5];
+    heights[2][2] = 1.99;
+    let cap = slab(&above, [2.0; 2], (&u, &u), &heights, "cap").unwrap();
+    let (f, spline) = cap
+        .face_ids()
+        .find_map(|f| match &cap.face(f).surface {
+            Surface::Nurbs(s) => Some((f, s)),
+            _ => None,
+        })
+        .unwrap();
+    // With this small weight the samples inside the spans miss the 0.01 mm gap.
+    let mut weights = vec![1.0; 25];
+    weights[12] = 1e-5;
+    let patch = NurbsSurface::new(
+        (1, 1),
+        (u.to_vec(), u.to_vec()),
+        (5, 5),
+        spline.control_points().to_vec(),
+        Some(weights),
+    )
+    .unwrap();
+    let cap = move_faces(&cap, &[(f, Surface::Nurbs(Box::new(patch)))].into()).unwrap();
+    close(cap.face(f).surface.eval(0.04, 0.04).z, 2.01);
+    for parts in [[&base, &cap], [&cap, &base]] {
         assert!(matches!(
             imprint(&parts, Glue::Off),
             Err(Error::Unsupported(_))
