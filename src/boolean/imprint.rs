@@ -27,12 +27,16 @@ pub enum Glue {
 }
 
 /// Two faces of different parts covering the same region, facing opposite ways.
+///
+/// `a` is in the earlier part and keeps its input face's surface. `b` lies on that same surface,
+/// with `a`'s loops turned over, so a caller can mesh `a` and use its triangles, turned over, for
+/// `b`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Contact {
-    /// Part index and face in that part of [`Imprinted::parts`].
+    /// Part index and face in that part of [`Imprinted::parts`]: the earlier of the two parts.
     pub a: (usize, FaceId),
-    /// The other part and its face.
+    /// The later part and its face.
     pub b: (usize, FaceId),
     /// Corresponding edges in `a` and `b`, in the order of `a`'s loops, holes included. The
     /// two edges have the same curve, range and end points; the faces run along them opposite ways.
@@ -47,6 +51,7 @@ pub struct Imprinted {
     pub parts: Vec<Brep>,
     /// `sources[i][j]` is the input face that face `j` of `parts[i]` is, or is a piece of.
     pub sources: Vec<Vec<FaceId>>,
+    /// Each contact once, ordered by the part of `b`, then by its face in that part.
     pub contacts: Vec<Contact>,
 }
 
@@ -144,7 +149,8 @@ fn candidates(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<usize>> {
 type Rim = (usize, usize, usize);
 
 impl Work<'_> {
-    /// Put every crossing of two outlines in the pool before splitting any edge.
+    /// The planar faces of different parts on one plane, facing opposite ways, in pairs. Every
+    /// crossing of a pair's outlines goes into the pool before any edge is split.
     fn opposed_planes(&mut self) -> Result<Vec<(usize, usize)>> {
         let boxes = Bvh::of_boxes(self.faces.iter().map(|f| f.bbox).collect());
         let mut near = Vec::new();

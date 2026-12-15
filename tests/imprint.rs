@@ -60,7 +60,10 @@ fn assembly(inputs: &[&Brep], counts: &[usize], areas: &[f64]) -> Imprinted {
     for c in &out.contacts {
         let ((i, f), (j, g)) = (c.a, c.b);
         let (a, b) = (&out.parts[i], &out.parts[j]);
-        assert_ne!(i, j);
+        // The earlier part's face keeps its own surface, and the later one takes it.
+        assert!(i < j);
+        let source = inputs[i].face(out.sources[i][f.index()]);
+        assert_eq!(a.face(f).surface, source.surface);
         assert_eq!(a.face(f).surface, b.face(g).surface);
         assert_ne!(a.face(f).reversed, b.face(g).reversed);
         let area = measure::face_area(a, f);
@@ -115,6 +118,11 @@ fn a_seated_block_leaves_a_ring_and_each_piece_keeps_its_name() {
 }
 
 #[test]
+fn the_smaller_part_first_keeps_its_plane() {
+    assembly(&[&seat(10.0), &base()], &[6, 7], &[25.0]);
+}
+
+#[test]
 fn whole_overlapping_and_crossing_outlines() {
     let size = Vec3::new(10.0, 10.0, 10.0);
     let mut a = base();
@@ -127,6 +135,31 @@ fn whole_overlapping_and_crossing_outlines() {
     a.transform(&turn);
     b.transform(&turn);
     assembly(&[&a, &b], &[7, 7], &[25.0]);
+}
+
+#[test]
+fn a_post_over_the_edge_is_cut_where_its_circle_crosses_the_outline() {
+    let post = cylinder(&at(9.0, 5.0, 10.0), 3.0, 5.0, "post").unwrap();
+    // The disc less the segment beyond the chord 1 from its centre.
+    let segment = 9.0 * (1.0f64 / 3.0).acos() - 8.0f64.sqrt();
+    assembly(&[&base(), &post], &[7, 4], &[9.0 * PI - segment]);
+}
+
+#[test]
+fn stacked_cylinders_with_seams_apart_split_both_circles_at_both_seams() {
+    let low = cylinder(&at(0.0, 0.0, 0.0), 3.0, 10.0, "low").unwrap();
+    let turned = Frame::new(Vec3::new(0.0, 0.0, 10.0), Vec3::Z, Vec3::Y).unwrap();
+    let high = cylinder(&turned, 3.0, 10.0, "high").unwrap();
+    let out = assembly(&[&low, &high], &[3, 3], &[9.0 * PI]);
+    assert_eq!(out.contacts[0].edges.len(), 2);
+}
+
+#[test]
+fn a_diamond_whose_corners_touch_the_outline_cuts_off_four_corners() {
+    let side = 5.0 * 2.0f64.sqrt();
+    let frame = Frame::new(Vec3::new(5.0, 0.0, 10.0), Vec3::Z, Vec3::new(1.0, 1.0, 0.0)).unwrap();
+    let diamond = block(&frame, Vec3::new(side, side, 5.0), "diamond").unwrap();
+    assembly(&[&base(), &diamond], &[10, 6], &[50.0]);
 }
 
 #[test]
