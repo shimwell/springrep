@@ -423,6 +423,37 @@ fn stacked_spline_extrusions_share_their_side() {
     assert!((measure::volume(&u) - v).abs() < 1e-9 * v);
 }
 
+#[test]
+fn staggered_spline_patches_unite_and_unify_to_one_roof() {
+    use springrep::{boolean::unify, pick::faces_named};
+
+    // Both roofs are z = 2 + x(2 − x)/2 for 0 ≤ x ≤ 2. Their rulings run
+    // along y over [0, 2] and [1, 3], so neither patch covers the other.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 1.0, 1.0];
+    let heights = [vec![2.0; 2], vec![3.0; 2], vec![2.0; 2]];
+    let a = slab(&Frame::WORLD, [2.0; 2], (&u, &v), &heights, "a").unwrap();
+    let shifted = Frame::WORLD.translated(Vec3::Y);
+    let b = slab(&shifted, [2.0; 2], (&u, &v), &heights, "b").unwrap();
+
+    // Each end has area ∫ z dx = 14/3. The other faces sweep the base,
+    // two walls and the arc of length ∫ √(1 + (1 − x)²) dx through 3.
+    let end = 14.0 / 3.0;
+    let roof = 3.0 * (2.0f64.sqrt() + 1.0f64.asinh());
+    let area = 2.0 * end + 3.0 * 6.0 + roof;
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let joined = union(first, second).unwrap();
+        assert_solid(&joined, 3.0 * end, area);
+        let whole = unify(&joined).unwrap();
+        assert_solid(&whole, 3.0 * end, area);
+        assert_eq!(whole.face_count(), 6);
+        let tops = faces_named(&whole, "a.top");
+        assert_eq!(tops.len(), 1);
+        assert_eq!(tops, faces_named(&whole, "b.top"));
+        assert!((measure::face_area(&whole, *tops.first().unwrap()) - roof).abs() < 1e-9);
+    }
+}
+
 /// A drum of radius 5, 0 ≤ z ≤ 10, and a sleeve 5 ≤ ρ ≤ 7, 2 ≤ z ≤ 8, whose bore is the drum's
 /// cylinder written as a rational B-spline surface (the nine-point circle swept along z): the bore
 /// and the drum's side are one surface where they overlap, and the union keeps neither there.
