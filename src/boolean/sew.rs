@@ -664,7 +664,7 @@ fn check_uses(faces: &[OutFace], pieces: &[PieceGeom], partners: &HashMap<Use, U
 
 /// A solid to build: its sheets, each a list of faces, the outer ones first, and how many are
 /// outer.
-type SolidPlan = (Vec<Vec<usize>>, usize);
+pub(super) type SolidPlan = (Vec<Vec<usize>>, usize);
 
 /// The solid one closed sheet of `faces` bounds, each face kept as it is: neighbours on one
 /// surface stay apart, as a face cut along a curve another operation needs as an edge.
@@ -689,7 +689,7 @@ pub(crate) fn assemble_as_cut(
 /// An arena holding `faces`, grouped into solids of sheets, with each face use's coedge. With
 /// `share`, a solid's sheets share the vertices and edges where they touch; without, each sheet
 /// has its own, as a trial of each sheet alone needs.
-fn build(
+pub(super) fn build(
     faces: &[OutFace],
     solids: &[SolidPlan],
     pool: &[Point3],

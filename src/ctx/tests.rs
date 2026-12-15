@@ -131,6 +131,10 @@ fn a_boolean_canceled_at_any_poll_is_canceled_or_the_plain_boolean() {
         boolean::intersection(ctx, &plate, &ball)
     });
     canceled_anywhere("union", |ctx| boolean::union(ctx, &plate, &ball));
+    let post = primitive::cylinder(&at(0.0, 0.0, 8.0), 3.0, 5.0, "post").unwrap();
+    canceled_anywhere("imprint", |ctx| {
+        boolean::imprint(ctx, &[&plate, &post], crate::boolean::Glue::Off)
+    });
     let parts = chain();
     let parts: Vec<&Brep> = parts.iter().collect();
     canceled_anywhere("union_all", |ctx| boolean::union_all(ctx, &parts));

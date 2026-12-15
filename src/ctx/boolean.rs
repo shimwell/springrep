@@ -5,7 +5,8 @@
 //! whose boxes meet, then [`Stage::Cutting`](super::Stage::Cutting) and
 //! [`Stage::Sewing`](super::Stage::Sewing) for each face, polling as it goes. `union_all` and
 //! `difference_all` report [`Stage::Combining`](super::Stage::Combining) where they run several
-//! booleans. The other functions are quick, and poll before they start.
+//! booleans. `imprint` reports intersecting, cutting and sewing across the assembly. The other
+//! functions are quick, and poll before they start.
 
 pub use crate::boolean::twins::*;
 

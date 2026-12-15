@@ -603,6 +603,25 @@ Operations that cannot keep a contact refuse it with `Error::Unsupported`: a ble
 or up to one, and moving a face that runs up to one (a draft, a thicken, a shell). STEP holds a
 touching result as the manifold boundary of its interior ([STEP](#step)).
 
+### Imprinting parts that touch
+
+[`boolean::imprint`](../src/boolean/imprint.rs) keeps the parts of an assembly separate. With
+`Glue::Off` a box tree gives the pairs to try. Only a pair whose boxes overlap in their interiors
+can share material: its regularized intersection must be empty. A pair that shares material is
+refused with both part indices.
+
+For two faces on one plane facing opposite ways, a stretch of one outline inside the other face
+cuts it. A stretch on both outlines bounds common area where the two run opposite ways along it:
+then their interiors are on the same side. The crossings of all such outlines go into one pool
+before any edge is split, so where several parts meet along a contact edge they take the same
+pieces of one curve, down to the same end points. A point or line meeting alone cuts nothing.
+
+Two planar regions with the same boundary pieces, holes included, are one contact. The second
+takes the first's plane and loops turned over. Each part is sewn back into its original solids
+and shells without merging the cuts. `Imprinted::sources` gives each face's input face, whose
+names it keeps, and each `Contact` pairs two faces and their edges in the returned arenas.
+Contacts between curved faces are not imprinted.
+
 ### Solids that are each other
 
 Before any of this, a solid of one input that is a solid of the other, every vertex, edge and face

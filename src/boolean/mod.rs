@@ -1,4 +1,4 @@
-//! Boolean union, difference and intersection of solids.
+//! Boolean union, difference and intersection of solids, and imprinting parts that touch.
 //!
 //! The steps, each in its own module:
 //!
@@ -21,6 +21,7 @@ pub(crate) mod csi;
 pub(crate) mod domain;
 pub(crate) mod fold;
 mod hulls;
+mod imprint;
 pub(crate) mod march;
 mod near;
 pub(crate) mod pierce;
@@ -33,6 +34,7 @@ pub(crate) mod ssi;
 pub(crate) mod twins;
 mod unify;
 
+pub use imprint::{Contact, Glue, Imprinted, imprint};
 pub use plane::{half_space, split};
 pub use ssi::same_domain;
 pub use unify::unify;
@@ -635,7 +637,8 @@ struct Piece {
 }
 
 struct Work<'a> {
-    breps: [&'a Brep; 2],
+    /// Two inputs for a boolean. An imprint splits edges and faces in one pool for all parts.
+    breps: Vec<&'a Brep>,
     /// What the boolean polls to be canceled, and reports its progress to.
     ctx: &'a Ctx,
     /// The polylines and boxes of the trims of the pieces' domains, worked out once.
@@ -651,11 +654,11 @@ struct Work<'a> {
     /// The widest tolerance of the inputs, which no tolerance grows past.
     cap: f64,
     grid: LookupMap<[i64; 3], Vec<usize>>,
-    vmap: [Vec<usize>; 2],
+    vmap: Vec<Vec<usize>>,
     faces: Vec<Face>,
-    face_of: [Vec<usize>; 2],
+    face_of: Vec<Vec<usize>>,
     bases: Vec<Base>,
-    edge_base: [Vec<usize>; 2],
+    edge_base: Vec<Vec<usize>>,
     coincident: Vec<(usize, usize)>,
     pieces: Vec<Piece>,
     base_pieces: Vec<Vec<usize>>,
@@ -1042,8 +1045,14 @@ fn face_domain_anew(b: &Brep, f: FaceId) -> Domain {
 
 impl<'a> Work<'a> {
     fn new(breps: [&'a Brep; 2]) -> Work<'a> {
+        Self::for_parts(&breps, &[0, 1])
+    }
+
+    /// Pool just the inputs in `sides`, in input order. The others keep their indices but
+    /// contribute no geometry: an assembly's isolated parts pass through as copies.
+    fn for_parts(breps: &[&'a Brep], sides: &[usize]) -> Work<'a> {
         let mut w = Work {
-            breps,
+            breps: breps.to_vec(),
             ctx: &Ctx::NONE,
             sampler: Sampler::default(),
             pool: Vec::new(),
@@ -1052,11 +1061,11 @@ impl<'a> Work<'a> {
             tolerant: Vec::new(),
             cap: tol::LINEAR,
             grid: LookupMap::default(),
-            vmap: [Vec::new(), Vec::new()],
+            vmap: vec![Vec::new(); breps.len()],
             faces: Vec::new(),
-            face_of: [Vec::new(), Vec::new()],
+            face_of: vec![Vec::new(); breps.len()],
             bases: Vec::new(),
-            edge_base: [Vec::new(), Vec::new()],
+            edge_base: vec![Vec::new(); breps.len()],
             coincident: Vec::new(),
             pieces: Vec::new(),
             base_pieces: Vec::new(),
@@ -1072,13 +1081,14 @@ impl<'a> Work<'a> {
             meetings: HashMap::default(),
             near: None,
         };
-        for b in breps {
-            let (vs, es) = b.tolerant();
+        for &side in sides {
+            let (vs, es) = breps[side].tolerant();
             for t in vs.iter().map(|x| x.1).chain(es.iter().map(|x| x.1)) {
                 w.cap = w.cap.max(t);
             }
         }
-        for (side, &b) in breps.iter().enumerate() {
+        for &side in sides {
+            let b = breps[side];
             w.vmap[side] = b
                 .vertex_ids()
                 .map(|v| w.vertex_with(b.vertex(v).point, b.vertex_tolerance(v)))
@@ -1367,7 +1377,7 @@ impl<'a> Work<'a> {
                 .collect()
         });
         self.near = near::Near::new(
-            self.breps,
+            [self.breps[0], self.breps[1]],
             [&faces[0], &faces[1]],
             [&edges[0], &edges[1]],
             2.0 * self.cap + csi::GRAZE_GAP,
@@ -1712,6 +1722,11 @@ impl<'a> Work<'a> {
         out
     }
 
+    fn piece_inside(&self, pi: usize, fi: usize) -> bool {
+        let ends = [0.0, 0.5, 1.0].map(|f| self.piece_point(pi, f));
+        matches!(locate_piece(&self.faces[fi].dom, ends), Where::Inside(_))
+    }
+
     /// Step 2c: an edge lying on a face of the other solid cuts that face, as the face pair's
     /// intersection curve along it would: where the edge's own faces cross the face, and where they
     /// only touch it, a contact the result may keep both sides of.
@@ -1721,11 +1736,7 @@ impl<'a> Work<'a> {
                 if self.bases[bi].curve.is_none() {
                     continue;
                 }
-                let ends = [0.0, 0.5, 1.0].map(|f| self.piece_point(pi, f));
-                if !matches!(locate_piece(&self.faces[fi].dom, ends), Where::Inside(_)) {
-                    continue;
-                }
-                if !self.cut_faces[pi].contains(&fi) {
+                if self.piece_inside(pi, fi) && !self.cut_faces[pi].contains(&fi) {
                     self.cut_faces[pi].push(fi);
                 }
             }
@@ -1974,11 +1985,17 @@ impl<'a> Work<'a> {
     /// Step 1b: where edges of the two solids cross; this is what places vertices where a face's
     /// boundary crosses a coincident face's.
     fn cross_edges(&mut self) {
+        let found = self.edge_crossings(&self.edge_base[0], &self.edge_base[1]);
+        self.place_edge_crossings(found);
+        self.graze_edges();
+    }
+
+    fn edge_crossings(&self, left: &[usize], right: &[usize]) -> Vec<(Point3, f64, usize, usize)> {
         let mut found = Vec::new();
-        for &ba in &self.edge_base[0] {
+        for &ba in left {
             let a = &self.bases[ba];
             let Some(ca) = &a.curve else { continue };
-            for &bb in &self.edge_base[1] {
+            for &bb in right {
                 let b = &self.bases[bb];
                 let Some(cb) = &b.curve else { continue };
                 if !overlap(&padded(&a.bbox, tol::between(a.tol, b.tol)), &b.bbox)
@@ -1994,6 +2011,10 @@ impl<'a> Work<'a> {
                 );
             }
         }
+        found
+    }
+
+    fn place_edge_crossings(&mut self, found: Vec<(Point3, f64, usize, usize)>) {
         for (p, t, ba, bb) in found {
             if t <= tol::LINEAR && self.touching_vertex(p, ba, bb).is_some() {
                 continue;
@@ -2018,7 +2039,6 @@ impl<'a> Work<'a> {
                 *r = r.max(reach);
             }
         }
-        self.graze_edges();
     }
 
     /// Step 1b, after the meetings: where edges of the two solids run within [`csi::GRAZE_GAP`] of
@@ -2733,7 +2753,8 @@ impl<'a> Work<'a> {
         let base = &self.bases[bi];
         let mut inside = Vec::new();
         let rank = match base.kind {
-            BaseKind::Edge => self.edge_side(bi) as u8,
+            // Input edges are split in input order; the earlier piece wins a tie in `dedup`.
+            BaseKind::Edge => 0,
             // A tangent curve cuts both faces as any other: where the result keeps both, the
             // pieces touch along it, an edge four faces use; where it keeps one, the two halves of
             // that face merge again across it.
@@ -2752,7 +2773,7 @@ impl<'a> Work<'a> {
                         inside.push(f);
                     }
                 }
-                2
+                1
             }
         };
         let id = self.pieces.len();
@@ -2765,11 +2786,6 @@ impl<'a> Work<'a> {
         });
         self.cut_faces.push(inside);
         self.base_pieces[bi].push(id);
-    }
-
-    /// Which input an edge base came from: the first input's edges come first.
-    fn edge_side(&self, bi: usize) -> usize {
-        usize::from(self.edge_base[1].first().is_some_and(|&b| bi >= b))
     }
 
     fn piece_point(&self, pi: usize, f: f64) -> Point3 {
@@ -3121,6 +3137,22 @@ impl<'a> Work<'a> {
         tr
     }
 
+    /// The input edges around a face, each once and in arena order.
+    fn face_bases(&self, fi: usize) -> Vec<usize> {
+        let face = &self.faces[fi];
+        let b = self.breps[face.side];
+        let mut bases: Vec<_> = b
+            .face(face.id)
+            .loops
+            .iter()
+            .flat_map(|&lp| &b.lp(lp).coedges)
+            .map(|&c| self.edge_base[face.side][b.coedge(c).edge.index()])
+            .collect();
+        bases.sort_unstable();
+        bases.dedup();
+        bases
+    }
+
     /// Step 3: every face split into pieces.
     /// Also returns the pieces of poles that cuts end on, numbered after the other pieces, and
     /// whether each face came through whole: no cut crosses it and none of its edges is split or
@@ -3135,16 +3167,7 @@ impl<'a> Work<'a> {
         }
         for &(fa, fb) in &self.coincident {
             for (into, from) in [(fa, fb), (fb, fa)] {
-                let from_face = &self.faces[from];
-                let b = self.breps[from_face.side];
-                let edges: BTreeSet<EdgeId> = b
-                    .face(from_face.id)
-                    .loops
-                    .iter()
-                    .flat_map(|&lp| b.lp(lp).coedges.iter().map(|&c| b.coedge(c).edge))
-                    .collect();
-                for e in edges {
-                    let bi = self.edge_base[from_face.side][e.index()];
+                for bi in self.face_bases(from) {
                     for &pi in &self.base_pieces[bi] {
                         if self.bases[bi].curve.is_none() {
                             continue;

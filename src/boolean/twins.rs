@@ -1,6 +1,6 @@
 //! The functions of [`crate::ctx::boolean`]: the booleans, with a [`Ctx`] first.
 
-use super::{Facts, Op, apart_groups, boolean_in, gathered};
+use super::{Facts, Glue, Imprinted, Op, apart_groups, boolean_in, gathered};
 use crate::{
     Result,
     ctx::{Ctx, Stage},
@@ -20,6 +20,12 @@ pub fn difference(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<Brep> {
 /// [`crate::boolean::intersection`], under `ctx`.
 pub fn intersection(ctx: &Ctx, a: &Brep, b: &Brep) -> Result<Brep> {
     boolean(ctx, a, b, Op::Intersection)
+}
+
+/// [`crate::boolean::imprint`], under `ctx`. Reports intersecting the parts, cutting their
+/// faces and sewing each part back together.
+pub fn imprint(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
+    ctx.finish(super::imprint::imprint_in(ctx, parts, glue))
 }
 
 /// [`crate::boolean::boolean`], under `ctx`. It reports
