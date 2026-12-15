@@ -610,20 +610,31 @@ touching result as the manifold boundary of its interior ([STEP](#step)).
 can share material: its regularized intersection must be empty. A pair that shares material is
 refused with both part indices.
 
-For two faces on one plane facing opposite ways, a stretch of one outline inside the other face
-cuts it. A stretch on both outlines bounds common area where the two run opposite ways along it:
-then their interiors are on the same side. The crossings of all such outlines go into one pool
+For two faces on one surface facing opposite ways, a stretch of one outline inside the other face
+cuts it. A stretch on both outlines bounds common area where the two run opposite ways along it,
+since then their interiors are on the same side. The crossings of all such outlines go into one pool
 before any edge is split, so where several parts meet along a contact edge they take the same
 pieces of one curve, down to the same end points. A point or line meeting alone cuts nothing.
 
-Two planar regions with the same boundary pieces, holes included, are one contact. The second
-takes the first's plane and loops turned over. Each part is sewn back into its original solids
-and shells without merging the cuts. `Imprinted::sources` gives each face's input face, whose
-names it keeps, and each `Contact` pairs two faces and their edges in the returned arenas.
-Where non-planar faces of different parts are on one surface (`same_domain`), face opposite ways
-and have overlapping boxes, `imprint` returns `Error::Unsupported` rather than risk missing a
-curved contact. Their outward normals are compared at one point in space, since the same
-parameters need not give the same point on surfaces whose seams are apart.
+The outward normals are compared at one point in space, since the same parameters need not give
+the same point on both surfaces. Two bounded spline patches on the same parallel rulings may
+each extend past the other. Where their bases and weights agree, projecting the control points
+across the rulings identifies the common surface. The normal is constant along each ruling.
+Before giving a spline piece its mate's surface, the imprint samples the knot spans of the piece
+for departures inside the common outline. A departure gives `Error::Unsupported`.
+
+Where cylindrical, conical or spherical bands close round the same axis, the
+[seams](../src/boolean/imprint/seam.rs) take one angle before their end circles are split.
+The first face gives the angle unless another edge holds a seam in place. Two seams held at
+different angles give `Error::Unsupported`. A sphere or torus fitting a void of the same shape,
+each a whole shell of one face, takes the first face's seams and poles directly.
+
+Two regions on a candidate pair of faces with the same boundary pieces traversed opposite
+ways, holes included, are one contact. The direction matters where a seam bounds two pieces.
+The second face takes the first's surface and loops turned over. Each part is sewn back into
+its original solids and shells without merging the cuts. `Imprinted::sources` gives each face's
+input face, whose names it keeps. Each `Contact` pairs the faces and their edges in the returned
+arenas, counting a seam once even though its loop uses it twice.
 
 ### Solids that are each other
 

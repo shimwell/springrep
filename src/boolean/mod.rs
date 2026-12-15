@@ -2130,7 +2130,9 @@ impl<'a> Work<'a> {
         for (fa, fb) in ctx.counting(Stage::Intersecting, pairs.into_iter()) {
             ctx.poll()?;
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
-            if ssi::same_domain_faces(&self.faces[fa].dom, &self.faces[fb].dom) {
+            if ssi::same_rulings(sa, sb)
+                || ssi::same_domain_faces(&self.faces[fa].dom, &self.faces[fb].dom)
+            {
                 self.sheets_cross(fa, fb)?;
                 self.coincident.push((fa, fb));
                 continue;

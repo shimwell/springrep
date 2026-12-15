@@ -1,11 +1,55 @@
 //! An edge cut at a point of it, and a face cut in two along a new edge across it.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
-use crate::geom::Curve;
+use crate::{
+    geom::Curve,
+    math::{Transform, Vec2},
+};
 
 impl Brep {
+    /// Turn the seam of a full band about its axis, leaving the surface in its own frame.
+    /// Each end is a pole or a whole circle that is a loop by itself on the adjoining face.
+    /// The caller checks that no other edge holds any vertex of the loop.
+    pub(crate) fn turn_seam(&mut self, f: FaceId, turn: &Transform, angle: f64) {
+        let lp = self.face(f).loops[0];
+        let edges: BTreeSet<_> = self
+            .lp(lp)
+            .coedges
+            .iter()
+            .map(|&c| self.coedge(c).edge)
+            .collect();
+        let vertices: BTreeSet<_> = edges
+            .iter()
+            .flat_map(|&e| {
+                let edge = self.edge(e);
+                [edge.start, edge.end]
+            })
+            .collect();
+        self.changed();
+        for v in vertices {
+            let p = &mut self.vertices[v.index()].point;
+            *p = turn.point(*p);
+        }
+        for e in edges {
+            let curve = &mut self.edges[e.index()].curve;
+            *curve = curve.as_ref().map(|c| c.transformed(turn));
+            for c in self.edge_uses(e).to_vec() {
+                let g = self.coedge_face(c);
+                let pc = if g == f {
+                    self.coedge(c).pcurve.mapped(&|p| p + Vec2::new(angle, 0.0))
+                } else {
+                    let p = self.vertex(self.coedge_start(c)).point;
+                    PCurve::Projected {
+                        seed: self.face(g).surface.project(p),
+                    }
+                };
+                self.set_pcurve(c, pc);
+            }
+        }
+    }
+
     /// Edge `e` cut at `t`, inside its range: it keeps the stretch from its start to `t`, and a new
     /// edge on the same curve takes the stretch from `t` to its end. Returns the vertex at the cut
     /// and the new edge. Each coedge of `e` is joined in its loop by one of the new edge, after it

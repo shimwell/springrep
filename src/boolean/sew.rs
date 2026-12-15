@@ -11,12 +11,12 @@ use std::sync::Arc;
 use super::{
     classify,
     domain::{Domain, Sampler, Trim, polygon_area},
-    ssi::{same_domain, same_domain_faces},
+    ssi::{same_domain, same_domain_faces, same_rulings},
 };
 use crate::{
     Error, Result, check,
     geom::{Curve, Surface},
-    math::{Aabb, Point3, Vec2},
+    math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, radial},
 };
@@ -278,8 +278,21 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
     // pair whose normal is `m`'s is taken, so the map keeps the faces' sides. The map is read off
     // the images of points away from the parameter plane's origin, which on such a surface may be
     // a pole, where `u` names no one point.
+    let ruled = same_rulings(base, m);
     let at = |uv: Vec2| {
         let (p, n) = (m.eval(uv.x, uv.y), m.normal(uv.x, uv.y));
+        // A bounded spline's projection stops at its last knot. Two patches on
+        // the same rulings can overlap only part way. Read the coordinate on
+        // the whole ruling so the checks below can use points beyond the overlap.
+        if ruled && let Surface::Nurbs(s) = base {
+            let (q, du, dv) = base.d1(uv.x, uv.y);
+            let step = |d: Vec3| (p - q).dot(d) / d.norm2();
+            return if s.counts().0 == 2 {
+                Vec2::new(uv.x + step(du), uv.y)
+            } else {
+                Vec2::new(uv.x, uv.y + step(dv))
+            };
+        }
         let near = base.project_near(p, Vec2::ZERO);
         let agrees = |w: &Vec2| base.normal(w.x, w.y).dot(n) > 0.0;
         if !matches!(base, Surface::Revolution(_)) || agrees(&near) {

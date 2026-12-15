@@ -196,6 +196,26 @@ fn analytic(s: &Surface) -> bool {
     )
 }
 
+/// Two bounded spline patches on the same extrusion can overlap without either one
+/// extending over the other's window. With the same basis and weights their projections
+/// across the rulings agree if every corresponding control point does.
+pub(super) fn same_rulings(a: &Surface, b: &Surface) -> bool {
+    let (Surface::Nurbs(p), Surface::Nurbs(q)) = (a, b) else {
+        return false;
+    };
+    if p.degrees() != q.degrees() || p.knots() != q.knots() || p.weights() != q.weights() {
+        return false;
+    }
+    let (Some(d), Some(e)) = (p.ruled_along(), q.ruled_along()) else {
+        return false;
+    };
+    d.cross(e).norm() <= tol::ANGULAR
+        && p.control_points()
+            .iter()
+            .zip(q.control_points())
+            .all(|(&x, &y)| d.cross(x - y).norm() <= tol::LINEAR)
+}
+
 /// Whether two faces' surfaces are the same point set where the faces are. Analytic pairs are
 /// decided in closed form by [`same_domain`]; any other pair (swept, ruled or spline surfaces in
 /// different frames or parameterisations, or one of them against an analytic surface) by checking

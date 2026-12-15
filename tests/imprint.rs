@@ -1,4 +1,4 @@
-//! Planar contacts of separately meshed parts, against closed forms.
+//! Contacts of separately meshed parts, against closed forms.
 
 use std::{collections::BTreeSet, f64::consts::PI};
 
@@ -6,10 +6,12 @@ use springrep::{
     Error,
     boolean::{Glue, Imprinted, difference, imprint, unify},
     check,
+    geom::Surface,
     math::{Frame, Transform, Vec3},
     measure,
     mesh::{self, MeshOptions},
-    primitive::{block, cylinder},
+    pick,
+    primitive::{block, cone, cylinder, slab, sphere, torus},
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -72,9 +74,10 @@ fn assembly(inputs: &[&Brep], counts: &[usize], areas: &[f64]) -> Imprinted {
         let (mut left, mut right) = (boundary(a, f), boundary(b, g));
         for &(e, h) in &c.edges {
             assert!(left.remove(&e) && right.remove(&h));
-            assert_eq!(a.edge_uses(e).len(), 2);
-            assert_eq!(b.edge_uses(h).len(), 2);
             let (p, q) = (a.edge(e), b.edge(h));
+            let uses = if p.is_degenerate() { 1 } else { 2 };
+            assert_eq!(a.edge_uses(e).len(), uses);
+            assert_eq!(b.edge_uses(h).len(), uses);
             assert_eq!(p.curve, q.curve);
             assert_eq!(p.range, q.range);
             assert_eq!(a.vertex(p.start), b.vertex(q.start));
@@ -154,23 +157,205 @@ fn stacked_cylinders_with_seams_apart_split_both_circles_at_both_seams() {
     assert_eq!(out.contacts[0].edges.len(), 2);
 }
 
-#[test]
-fn a_shaft_fitting_a_sleeve_is_refused_even_with_the_seams_half_a_turn_apart() {
-    let shaft = cylinder(&Frame::WORLD, 3.0, 20.0, "shaft").unwrap();
+fn sleeve() -> Brep {
     let blank = cylinder(&at(0.0, 0.0, 5.0), 5.0, 10.0, "blank").unwrap();
-    let sleeve = difference(&blank, &shaft).unwrap();
-    let turned = Frame::new(Vec3::ZERO, Vec3::Z, -Vec3::X).unwrap();
-    let other = cylinder(&turned, 3.0, 20.0, "shaft").unwrap();
-    for parts in [[&shaft, &sleeve], [&sleeve, &other]] {
+    let bore = cylinder(&Frame::WORLD, 3.0, 20.0, "bore").unwrap();
+    difference(&blank, &bore).unwrap()
+}
+
+fn one_seam(out: &Imprinted, x: Vec3, top: f64) {
+    let c = &out.contacts[0];
+    // Two unbroken circles and one seam, used twice by each band but paired just once.
+    assert_eq!(c.edges.len(), 3);
+    for (i, f) in [c.a, c.b] {
+        let b = &out.parts[i];
+        let mut open = boundary(b, f)
+            .into_iter()
+            .filter(|&e| b.edge(e).start != b.edge(e).end);
+        let seam = open.next().unwrap();
+        assert!(open.next().is_none());
+        assert!(b.edge_uses(seam).iter().all(|&u| b.coedge_face(u) == f));
+        let e = b.edge(seam);
+        let mut ends = [e.start, e.end].map(|v| b.vertex(v).point);
+        ends.sort_by(|p, q| p.z.total_cmp(&q.z));
+        assert!([Vec3::X, x].iter().any(|&r| {
+            (ends[0] - r * 3.0 - Vec3::Z * 5.0).norm() < 1e-8
+                && (ends[1] - r * 3.0 - Vec3::Z * top).norm() < 1e-8
+        }));
+    }
+}
+
+#[test]
+fn a_shaft_fitting_a_sleeve_has_three_bands_and_one_seam_angle_at_the_contact() {
+    let sleeve = sleeve();
+    for x in [Vec3::X, Vec3::Y, -Vec3::X] {
+        let frame = Frame::new(Vec3::ZERO, Vec3::Z, x).unwrap();
+        let shaft = cylinder(&frame, 3.0, 20.0, "shaft").unwrap();
+        let out = assembly(&[&shaft, &sleeve], &[5, 4], &[60.0 * PI]);
+        one_seam(&out, x, 15.0);
+        let rod = &out.parts[0];
+        close(measure::volume(rod), 180.0 * PI);
+        close(measure::volume(&out.parts[1]), 160.0 * PI);
+        let mut free = pick::faces_named(rod, "shaft.side");
+        assert!(free.remove(&out.contacts[0].a.1));
+        assert_eq!(free.len(), 2);
+        for f in free {
+            close(measure::face_area(rod, f), 30.0 * PI);
+        }
+        let reversed = assembly(&[&sleeve, &shaft], &[4, 5], &[60.0 * PI]);
+        one_seam(&reversed, x, 15.0);
+    }
+}
+
+#[test]
+fn whole_and_overlapping_bands_and_a_shaft_meeting_only_the_rim() {
+    let sleeve = sleeve();
+    let shaft = |z, h| cylinder(&at(0.0, 0.0, z), 3.0, h, "shaft").unwrap();
+    let whole = assembly(&[&shaft(5.0, 10.0), &sleeve], &[3, 4], &[60.0 * PI]);
+    one_seam(&whole, Vec3::X, 15.0);
+    let overlap = assembly(&[&shaft(0.0, 10.0), &sleeve], &[4, 5], &[30.0 * PI]);
+    one_seam(&overlap, Vec3::X, 10.0);
+
+    let loose = cylinder(&Frame::WORLD, 2.5, 20.0, "loose").unwrap();
+    for b in [loose, shaft(0.0, 5.0)] {
+        let out = imprint(&[&b, &sleeve], Glue::Off).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(out.parts[0], b);
+        assert_eq!(out.parts[1], sleeve);
+    }
+}
+
+#[test]
+fn a_conical_seat_with_turned_seams() {
+    let rod = cone(&Frame::WORLD, 4.0, 2.0, 20.0, "rod").unwrap();
+    let blank = cylinder(&at(0.0, 0.0, 5.0), 5.0, 10.0, "blank").unwrap();
+    let mut seat = difference(&blank, &rod).unwrap();
+    seat.transform(&Transform::rotation(Vec3::ZERO, Vec3::Z, 0.7));
+    // The frustum tapers from 3.5 to 2.5 over a height of 10.
+    let out = assembly(&[&rod, &seat], &[5, 4], &[6.0 * PI * 101.0f64.sqrt()]);
+    assert_eq!(out.contacts[0].edges.len(), 3);
+}
+
+#[test]
+fn one_shaft_fits_two_sleeves_with_different_seams() {
+    let mut low = sleeve();
+    let mut high = sleeve();
+    low.transform(&Transform::translation(Vec3::Z * -5.0));
+    high.transform(&Transform::rotation(Vec3::ZERO, Vec3::Z, 0.4));
+    high.transform(&Transform::translation(Vec3::Z * 5.0));
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y).unwrap();
+    let mut shaft = cylinder(&frame, 3.0, 20.0, "shaft").unwrap();
+    let tilt = Transform::rotation(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 0.7);
+    for b in [&mut low, &mut high, &mut shaft] {
+        b.transform(&tilt);
+    }
+    let out = assembly(
+        &[&low, &high, &shaft],
+        &[4, 4, 4],
+        &[16.0 * PI, 60.0 * PI, 60.0 * PI],
+    );
+    // The inner circle of the annular contact is also the rim of both bands.
+    for c in &out.contacts[1..] {
+        assert_eq!(c.edges.len(), 3);
+    }
+}
+
+#[test]
+fn a_seam_inside_a_half_sleeve_bounds_both_quarters() {
+    let lower = block(&at(-10.0, -10.0, 0.0), Vec3::new(20.0, 10.0, 20.0), "lower").unwrap();
+    let half = difference(&sleeve(), &lower).unwrap();
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y).unwrap();
+    let shaft = cylinder(&frame, 3.0, 20.0, "shaft").unwrap();
+    assembly(&[&shaft, &half], &[5, 7], &[15.0 * PI; 2]);
+}
+
+#[test]
+fn an_inclined_socket_rim_stays_in_its_plane() {
+    let mut blank = block(&at(-8.0, -8.0, 0.0), Vec3::new(16.0, 16.0, 8.0), "blank").unwrap();
+    blank.transform(&Transform::rotation(Vec3::ZERO, Vec3::Y, 0.4));
+    let tool = sphere(&Frame::WORLD, 3.0, "tool").unwrap();
+    let socket = difference(&blank, &tool).unwrap();
+    let turned = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y).unwrap();
+    let ball = sphere(&turned, 3.0, "ball").unwrap();
+    assembly(&[&ball, &socket], &[2, 7], &[18.0 * PI]);
+    assembly(&[&socket, &ball], &[7, 2], &[18.0 * PI]);
+}
+
+#[test]
+fn a_ball_and_a_ring_fit_voids_with_different_seams_and_poles() {
+    let host = block(&at(-8.0, -8.0, -8.0), Vec3::new(16.0, 16.0, 16.0), "host").unwrap();
+    let ball = sphere(&Frame::WORLD, 3.0, "ball").unwrap();
+    let tipped = Frame::new(Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let socket = difference(&host, &sphere(&tipped, 3.0, "tool").unwrap()).unwrap();
+    assembly(&[&ball, &socket], &[1, 7], &[36.0 * PI]);
+
+    let ring = torus(&Frame::WORLD, 4.0, 1.0, "ring").unwrap();
+    let mut slot = difference(&host, &ring).unwrap();
+    slot.transform(&Transform::rotation(Vec3::ZERO, Vec3::Z, 0.7));
+    assembly(&[&slot, &ring], &[7, 1], &[16.0 * PI * PI]);
+}
+
+#[test]
+fn a_parabolic_roof_cuts_neither_one_or_both_slabs() {
+    // At 0 ≤ x ≤ 2 the roof is z = 2 + x(2 − x)/2. The cap runs down from z = 4,
+    // with its y parameter reversed and its heights complementary to the base's.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 1.0, 1.0];
+    let heights = |mid| [vec![2.0; 2], vec![mid; 2], vec![2.0; 2]];
+    let base = slab(&Frame::WORLD, [2.0, 2.0], (&u, &v), &heights(3.0), "base").unwrap();
+    for (y, depth, width, counts) in [
+        (2.0, 2.0, 2.0, [6, 6]),
+        (2.0, 0.5, 0.5, [7, 6]),
+        (3.5, 2.0, 0.5, [7, 7]),
+    ] {
+        let above = Frame::new(Vec3::new(0.0, y, 4.0), -Vec3::Z, Vec3::X).unwrap();
+        let cap = slab(&above, [2.0, depth], (&u, &v), &heights(1.0), "cap").unwrap();
+        // Across x, the arc length is the integral of √(1 + (1 − x)²).
+        let area = width * (2.0f64.sqrt() + 1.0f64.asinh());
+        let out = assembly(&[&base, &cap], &counts, &[area]);
+        let f = out.contacts[0].a.1;
+        assert!(matches!(out.parts[0].face(f).surface, Surface::Nurbs(_)));
+        close(measure::volume(&out.parts[0]), 28.0 / 3.0);
+        close(measure::volume(&out.parts[1]), depth * 10.0 / 3.0);
+        assembly(&[&cap, &base], &[counts[1], counts[0]], &[area]);
+    }
+}
+
+#[test]
+fn two_slabs_meet_on_a_paraboloid() {
+    // z = 2 + ((x − 1)² + (y − 1)²)/2 over [0,2]².
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let above = Frame::new(Vec3::new(0.0, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let make = |frame, sign, name| {
+        let heights = [
+            vec![2.0 + sign, 2.0, 2.0 + sign],
+            vec![2.0, 2.0 - sign, 2.0],
+            vec![2.0 + sign, 2.0, 2.0 + sign],
+        ];
+        slab(frame, [2.0; 2], (&knots, &knots), &heights, name).unwrap()
+    };
+    let a = make(&Frame::WORLD, 1.0, "base");
+    let b = make(&above, -1.0, "cap");
+    // Integral of √(1 + x² + y²) over [−1,1]².
+    let area = 4.0 / 3.0 * (3.0f64.sqrt() + 4.0 * (0.5f64.sqrt()).asinh() - PI / 6.0);
+    assembly(&[&a, &b], &[6, 6], &[area]);
+}
+
+#[test]
+fn a_shared_outline_does_not_make_a_spline_recess_flat() {
+    let lower = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "lower").unwrap();
+    let above = Frame::new(Vec3::new(0.0, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+    let u = [0.0, 0.0, 0.0, 0.03, 0.06, 0.09, 0.12, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let mut heights = vec![vec![2.0; 3]; 7];
+    heights[3][1] = 1.0;
+    let cap = slab(&above, [2.0, 2.0], (&u, &v), &heights, "cap").unwrap();
+    for parts in [[&lower, &cap], [&cap, &lower]] {
         assert!(matches!(
             imprint(&parts, Glue::Off),
             Err(Error::Unsupported(_))
         ));
     }
-
-    let loose = cylinder(&Frame::WORLD, 2.5, 20.0, "loose").unwrap();
-    let out = imprint(&[&loose, &sleeve], Glue::Off).unwrap();
-    assert!(out.contacts.is_empty());
 }
 
 #[test]
