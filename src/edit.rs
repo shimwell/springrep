@@ -428,13 +428,27 @@ fn moved_and_rounded_by(
             "an offset of a cone's apex: the ball about it is not built".into(),
         ));
     }
-    let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
+    // When a floor rises above its rim there is no cylindrical wall left for
+    // a fillet to touch. Close the wall in the interim solid, then cut the
+    // envelope of the original rim back to the raised floor.
+    let mut by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
+    let mut shallow = Vec::new();
+    for f in s.face_ids() {
+        if matches!(&s.face(f).surface, Surface::Cylinder(c) if s.face(f).reversed && c.radius >= distance + tol::LINEAR)
+            && let Some(bore) = offset_drilled::blind(s, f, distance)
+        {
+            by.insert(f, bore.radius);
+            shallow.push((f, bore));
+        }
+    }
     let (moved, closed, same_topology) = tweak::offset_faces_traced(ctx, s, &by)?;
     // A hole's rim is rounded by the dimple below; any other convex edge beside a face that
     // closed would leave its round missing.
     let closed: Vec<FaceId> = closed
         .into_iter()
-        .filter(|&f| hole_radius(s, f, distance).is_none())
+        .filter(|&f| {
+            hole_radius(s, f, distance).is_none() && !shallow.iter().any(|(wall, _)| *wall == f)
+        })
         .collect();
     let convex = convex_edges(s)?;
     closed_beside(
@@ -494,6 +508,11 @@ fn moved_and_rounded_by(
         };
         renamed(&rounded, feature, index)?
     };
+    for (_, bore) in shallow {
+        ctx.poll()?;
+        let hollow = floored_dimple(s, &bore, &convex, distance, feature)?;
+        out = boolean::twins::difference_in(ctx, &out, &hollow)?;
+    }
     let walls: Vec<FaceId> = s
         .face_ids()
         .filter(|&f| hole_radius(s, f, distance).is_some())
@@ -544,10 +563,24 @@ fn moved_and_rounded_by(
                 if radius * radius / (distance + q) <= tol::LINEAR {
                     continue;
                 }
-                let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
-                let hollow = rim_named(hollow, &convex, e, feature);
-                let hollow =
-                    not_near_others(ctx, s, hollow, &[g], &walls, &convex, distance, feature)?;
+                ctx.poll()?;
+                // At a supporting mouth the only other face that can reach
+                // the dimple before its rim is the bore's own floor. A box
+                // around a distant round can overlap without its slab doing so.
+                let blind = offset_drilled::blind(s, f, f64::INFINITY);
+                let hollow = if let Some(bore) = &blind
+                    && distance - bore.depth > q + tol::LINEAR
+                {
+                    floored_dimple(s, bore, &convex, distance, feature)?
+                } else {
+                    let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
+                    let hollow = rim_named(hollow, &convex, e, feature);
+                    if blind.is_some() {
+                        hollow
+                    } else {
+                        not_near_others(ctx, s, hollow, &[g], &walls, &convex, distance, feature)?
+                    }
+                };
                 if hollow.face_count() > 0 {
                     out = boolean::twins::difference_in(ctx, &out, &hollow)?;
                 }
@@ -798,28 +831,62 @@ fn closed_beside(s: &Brep, edges: &[EdgeId], closed: &[FaceId], what: &str) -> R
 /// the axis, z up from the rim's plane), the region above the arc of radius `d` about the rim.
 fn dimple(o: Point3, up: Vec3, r: f64, d: f64, feature: &str) -> Result<Brep> {
     let q = (d * d - r * r).sqrt();
-    let from = q.atan2(-r);
+    rim_cut(o, up, r, d, Vec2::new(0., q), feature)
+}
+
+/// In the meridian the floor rises to z = d − depth. Clip the circle
+/// (ρ − r)² + z² = d² there without moving its centre off the rim.
+fn floored_dimple(
+    s: &Brep,
+    bore: &offset_drilled::Blind,
+    convex: &[EdgeId],
+    d: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let z = d - bore.depth;
+    let rho = bore.radius - (bore.depth * (2. * d - bore.depth)).sqrt();
+    let cut = rim_cut(
+        bore.centre,
+        bore.up,
+        bore.radius,
+        d,
+        Vec2::new(rho, z),
+        feature,
+    )?;
+    let mut cut = rim_named(cut, convex, bore.rim, feature);
+    for f in cut.face_ids().collect::<Vec<_>>() {
+        if cut.face(f).names.iter().any(|n| n.face == "floor") {
+            cut.set_face_names(f, s.face(bore.floor).names.clone());
+        }
+    }
+    Ok(cut)
+}
+
+fn rim_cut(o: Point3, up: Vec3, r: f64, d: f64, end: Vec2, feature: &str) -> Result<Brep> {
+    let from = end.y.atan2(end.x - r);
     let line = |a: [f64; 2], b: [f64; 2]| Segment::Line {
         a: Vec2::new(a[0], a[1]),
         b: Vec2::new(b[0], b[1]),
     };
+    let mut segments = vec![
+        named(
+            Segment::Arc {
+                center: Vec2::new(r, 0.0),
+                radius: d,
+                start: from,
+                sweep: PI / 2.0 - from,
+            },
+            "ring",
+        ),
+        named(line([r, d], [r, d + 1.0]), "wall"),
+        named(line([r, d + 1.0], [0.0, d + 1.0]), "top"),
+        named(line([0.0, d + 1.0], [0.0, end.y]), "axis"),
+    ];
+    if end.x > 0. {
+        segments.push(named(line([0., end.y], [end.x, end.y]), "floor"));
+    }
     let meridian = Profile {
-        loops: vec![ProfileLoop {
-            segments: vec![
-                named(
-                    Segment::Arc {
-                        center: Vec2::new(r, 0.0),
-                        radius: d,
-                        start: from,
-                        sweep: PI / 2.0 - from,
-                    },
-                    "ring",
-                ),
-                named(line([r, d], [r, d + 1.0]), "wall"),
-                named(line([r, d + 1.0], [0.0, d + 1.0]), "top"),
-                named(line([0.0, d + 1.0], [0.0, q]), "axis"),
-            ],
-        }],
+        loops: vec![ProfileLoop { segments }],
     };
     let f = Frame::from_axis(o, up)?;
     revolve(&meridian, &Frame::new(o, -f.y, f.x)?, o, f.z, TAU, feature)

@@ -587,14 +587,13 @@ impl Bezier {
                 line * self.cols + k
             }
         };
-        let (mut first, mut second) = (self.net.clone(), self.net.clone());
+        let (mut first, mut second) = (vec![[0.; 4]; self.net.len()], self.net.clone());
         for line in 0..lines {
-            let mut level: Vec<[f64; 4]> = (0..len).map(|k| self.net[at(line, k)]).collect();
             for step in 0..len {
-                first[at(line, step)] = level[0];
-                second[at(line, len - 1 - step)] = level[len - 1 - step];
+                first[at(line, step)] = second[at(line, 0)];
                 for k in 0..len - 1 - step {
-                    level[k] = std::array::from_fn(|c| 0.5 * (level[k][c] + level[k + 1][c]));
+                    let (i, j) = (at(line, k), at(line, k + 1));
+                    second[i] = std::array::from_fn(|c| 0.5 * (second[i][c] + second[j][c]));
                 }
             }
         }
@@ -3639,13 +3638,13 @@ impl BoundNets {
     /// about the centre.
     fn at(&self, b: &[Net; 5], p: Point3) -> Net {
         let q = p - self.centre;
-        let k = [1.0, -2.0 * q.x, -2.0 * q.y, -2.0 * q.z, q.norm2()];
-        let mut c = vec![0.0; b[0].c.len()];
-        for (net, &f) in b.iter().zip(&k) {
-            for (x, &y) in c.iter_mut().zip(&net.c) {
-                *x += f * y;
-            }
-        }
+        let [a, x, y, z, w] = b.each_ref().map(|n| n.c.as_slice());
+        let (u, v, t, r) = (-2.0 * q.x, -2.0 * q.y, -2.0 * q.z, q.norm2());
+        let n = a.len();
+        let (x, y, z, w) = (&x[..n], &y[..n], &z[..n], &w[..n]);
+        let c = (0..n)
+            .map(|i| a[i] + u * x[i] + v * y[i] + t * z[i] + r * w[i])
+            .collect();
         Net {
             rows: b[0].rows,
             cols: b[0].cols,
@@ -3773,7 +3772,14 @@ impl Bound<'_> {
             }
         }
         let m = self.reach();
-        if m <= 0.0 || pc.qq.minus(&pc.ww.scaled(m * m)).range().0 > 0.0 {
+        if m <= 0.0
+            || pc
+                .qq
+                .c
+                .iter()
+                .zip(&pc.ww.c)
+                .all(|(a, w)| a - m * m * w > 0.0)
+        {
             return;
         }
         let [gu, gv] = &pc.grad;
@@ -3848,11 +3854,8 @@ impl Bound<'_> {
                 && !held(uv.x, u0, u1, s.u_period.is_some())
                 && !held(uv.y, v0, v1, s.v_period.is_some())
         };
-        let mut starts = vec![pc.at(Vec2::new(0.5, 0.5))];
-        if within(self.best.1) {
-            starts.insert(0, self.best.1);
-        }
-        for start in starts {
+        let first = within(self.best.1).then_some(self.best.1);
+        for start in first.into_iter().chain([pc.at(Vec2::new(0.5, 0.5))]) {
             let (uv, _, settled) = s.search(self.p, start, None);
             if settled && within(uv) {
                 self.offer(uv);
@@ -3880,37 +3883,32 @@ impl Bound<'_> {
             return true;
         }
         let (r, c) = (pc.bz.rows, pc.bz.cols);
-        let points: Vec<Point3> = match side {
-            0 => (0..r).map(|i| pc.point(i, 0)).collect(),
-            1 => (0..r).map(|i| pc.point(i, c - 1)).collect(),
-            2 => (0..c).map(|j| pc.point(0, j)).collect(),
-            _ => (0..c).map(|j| pc.point(r - 1, j)).collect(),
+        let point = |i| match side {
+            0 => pc.point(i, 0),
+            1 => pc.point(i, c - 1),
+            2 => pc.point(0, i),
+            _ => pc.point(r - 1, i),
         };
-        if points
-            .iter()
-            .all(|q| q.dist(points[0]) <= 1e-3 * tol::LINEAR)
-        {
+        let start = point(0);
+        let len = if side < 2 { r } else { c };
+        if (1..len).all(|i| point(i).dist(start) <= 1e-3 * tol::LINEAR) {
             return true;
         }
         // Along the side alone the squared distance may keep clear of the reach.
         let m = self.reach();
-        let row = |n: &Net| -> Vec<f64> {
-            match side {
-                0 => (0..n.rows).map(|i| n.at(i, 0)).collect(),
-                1 => (0..n.rows).map(|i| n.at(i, n.cols - 1)).collect(),
-                2 => (0..n.cols).map(|j| n.at(0, j)).collect(),
-                _ => (0..n.cols).map(|j| n.at(n.rows - 1, j)).collect(),
-            }
+        let value = |n: &Net, i| match side {
+            0 => n.at(i, 0),
+            1 => n.at(i, n.cols - 1),
+            2 => n.at(0, i),
+            _ => n.at(n.rows - 1, i),
         };
-        if row(&pc.qq)
-            .iter()
-            .zip(row(&pc.ww))
-            .all(|(a, w)| a - m * m * w > 0.0)
-        {
+        let count = |n: &Net| if side < 2 { n.rows } else { n.cols };
+        if (0..count(&pc.qq)).all(|i| value(&pc.qq, i) - m * m * value(&pc.ww, i) > 0.0) {
             return true;
         }
         // The derivative along the side: the gradient's control values on it.
-        let e = row(if side < 2 { gu } else { gv });
+        let grad = if side < 2 { gu } else { gv };
+        let e: Vec<_> = (0..count(grad)).map(|i| value(grad, i)).collect();
         let clear = |v: &mut dyn Iterator<Item = f64>| {
             let (lo, hi) = v.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
                 (a.min(x), b.max(x))

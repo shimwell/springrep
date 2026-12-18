@@ -115,6 +115,73 @@ fn a_closing_bore_in_thin_stock_or_between_large_rounds() {
 }
 
 #[test]
+fn a_rising_floor_trims_the_round_about_the_original_rim() {
+    for (x, h, f, r, depth, d) in [
+        (20., 10., 0., 3., 1., 2.),
+        (34., 4., 1., 7., 1., 6.),
+        (20., 10., 1., 3., 1.99999, 2.),
+    ] {
+        let mut b = block(&at(-x / 2., -x / 2., 0.), Vec3::new(x, x, h), "block").unwrap();
+        if f > 0. {
+            let edges = springrep::pick::convex_edges(&b).unwrap();
+            b = springrep::blend::fillet_edges(&b, &edges, f, "round").unwrap();
+        }
+        let bore = cylinder(&at(0., 0., h - depth), r, h + depth, "bore").unwrap();
+        let grown = edit::offset(&difference(&b, &bore).unwrap(), d, "grown").unwrap();
+        assert_eq!(springrep::pick::faces_named(&grown, "bore.start").len(), 1);
+        let (v, a) = grown_box(x - 2. * f, x - 2. * f, h - 2. * f, f + d);
+        // Horizontal discs missing above the floor have radius r − √(d² − t²),
+        // for t from z to d. Integrate their areas and the arc of revolution.
+        let z = d - depth;
+        let u = (d * d - z * z).sqrt();
+        let angle = (z / d).acos();
+        let missing =
+            (r * r + d * d) * depth - (d.powi(3) - z.powi(3)) / 3. - r * (d * d * angle - z * u);
+        let collar = 2. * PI * d * (r * angle - depth);
+        assert_solid(
+            &grown,
+            v - PI * missing,
+            a - PI * r * r + PI * (r - u).powi(2) + collar,
+        );
+        if f == 0. {
+            use springrep::rays::{Rays, Side};
+            assert_eq!(
+                Rays::new(&grown).unwrap().side(Vec3::new(2., 0., 11.8)),
+                Side::Outside
+            );
+        }
+    }
+}
+
+#[test]
+fn a_closing_bore_between_corner_rounds_needs_only_the_rim_and_floor() {
+    let block = block(&at(-5., -4.5, 0.), Vec3::new(10., 9., 20.), "block").unwrap();
+    let edges = springrep::pick::convex_edges(&block).unwrap();
+    let plate = springrep::blend::fillet_edges(&block, &edges, 2., "round").unwrap();
+    let outer = grown_box(6., 5., 16., 5.);
+    for depth in [1., 0.5] {
+        let tool = cylinder(&at(0., 0., 20. - depth), 2., 21., "bore").unwrap();
+        let cut = difference(&plate, &tool).unwrap();
+        let grown = edit::offset(&cut, 3., "grown").unwrap();
+        if depth == 1. {
+            // The floor reaches z = 22, below the cusp at 20 + √5.
+            assert_dimple(&grown, outer, 2., 3.);
+        } else {
+            // At z = 22.5 the floor cuts the arc at radius 2 − √11/2.
+            let u = 11f64.sqrt() / 2.;
+            let angle = (5f64 / 6.).acos();
+            let missing = 13. / 2. - (27. - 2.5f64.powi(3)) / 3. - 18. * angle + 5. * u;
+            let collar = 6. * PI * (2. * angle - 0.5);
+            assert_solid(
+                &grown,
+                outer.0 - PI * missing,
+                outer.1 - 4. * PI + PI * (2. - u).powi(2) + collar,
+            );
+        }
+    }
+}
+
+#[test]
 fn a_shallow_recess_grown_past_its_radius_leaves_a_dimple_floored_by_its_moved_floor() {
     let plate = block(&at(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 4.0), "plate").unwrap();
     let recess = cylinder(&at(0.0, 0.0, 3.0), 3.0, 2.0, "recess").unwrap();

@@ -6,7 +6,17 @@
 that the parts share no material, which skips the test for it. `Glue::Partial`
 gives the contacts `Glue::Off` gives. `Glue::Full` gives only those where two
 faces lie on each other whole, and cuts no face. A false promise loses contacts,
-never a part that fails the checker.
+never a part that fails the checker (#454).
+
+Nearest-point searches on spline surfaces use fewer temporary arrays when
+bounding the distance and subdividing patches (#690).
+
+Growing a shallow blind bore until its floor rises past the rim keeps the
+round centred on the original rim and trims it at the raised floor (#687,
+#686).
+
+Growing a blind bore shut on a supporting plane no longer requests slabs
+of unrelated corner rounds (#685).
 
 ## 2.4.0
 

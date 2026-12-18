@@ -368,6 +368,16 @@ fn faces_named(b: &Brep, names: &[&str]) -> Vec<FaceId> {
 }
 
 #[test]
+fn a_bore_closed_by_its_floor_or_its_rim_can_be_canceled() {
+    let b = primitive::block(&at(-5., -5., 0.), Vec3::new(10., 10., 5.), "base").unwrap();
+    let tool = primitive::cylinder(&at(0., 0., 4.), 2., 3., "tool").unwrap();
+    let cut = crate::boolean::difference(&b, &tool).unwrap();
+    for d in [1.5, 3.] {
+        canceled_anywhere("closing bore", |ctx| edit::offset(ctx, &cut, d, "grow"));
+    }
+}
+
+#[test]
 fn an_offset_canceled_at_any_poll_is_canceled_or_the_plain_offset() {
     let u = slotted();
     canceled_anywhere("grown", |ctx| edit::offset(ctx, &u, 1.0, "o"));

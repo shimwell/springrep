@@ -149,14 +149,15 @@ impl Net {
                 line * self.cols + k
             }
         };
-        let (mut first, mut second) = (self.c.clone(), self.c.clone());
+        // The right half keeps the last entry of each level. The entries
+        // before it are exactly the workspace for the next level.
+        let (mut first, mut second) = (vec![0.; self.c.len()], self.c.clone());
         for line in 0..lines {
-            let mut level: Vec<f64> = (0..len).map(|k| self.c[idx(line, k)]).collect();
             for step in 0..len {
-                first[idx(line, step)] = level[0];
-                second[idx(line, len - 1 - step)] = level[len - 1 - step];
+                first[idx(line, step)] = second[idx(line, 0)];
                 for k in 0..len - 1 - step {
-                    level[k] = 0.5 * (level[k] + level[k + 1]);
+                    let i = idx(line, k);
+                    second[i] = 0.5 * (second[i] + second[idx(line, k + 1)]);
                 }
             }
         }
@@ -187,6 +188,31 @@ impl Net {
 const SMALL: usize = 64;
 
 pub(crate) fn scalar_casteljau(c: &[f64], t: f64) -> f64 {
+    // Distance gradients on degree p patches have 3p or 3p+1 coefficients.
+    // Give the compiler constant trip counts for their midpoint evaluations.
+    if t == 0.5 {
+        fn middle<const N: usize>(mut x: [f64; N]) -> f64 {
+            for k in (1..N).rev() {
+                for i in 0..k {
+                    x[i] = 0.5 * x[i] + 0.5 * x[i + 1];
+                }
+            }
+            x[0]
+        }
+        match c.len() {
+            3 => return middle::<3>(c.try_into().unwrap()),
+            4 => return middle::<4>(c.try_into().unwrap()),
+            6 => return middle::<6>(c.try_into().unwrap()),
+            7 => return middle::<7>(c.try_into().unwrap()),
+            9 => return middle::<9>(c.try_into().unwrap()),
+            10 => return middle::<10>(c.try_into().unwrap()),
+            12 => return middle::<12>(c.try_into().unwrap()),
+            13 => return middle::<13>(c.try_into().unwrap()),
+            15 => return middle::<15>(c.try_into().unwrap()),
+            16 => return middle::<16>(c.try_into().unwrap()),
+            _ => {}
+        }
+    }
     let mut small = [0.0; SMALL];
     let mut large = Vec::new();
     let level: &mut [f64] = if c.len() <= SMALL {

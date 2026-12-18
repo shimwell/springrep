@@ -101,6 +101,79 @@ struct Hole {
 /// about the axis that is a loop of its own in a plane face standing square to the axis, the axis
 /// leaving by one end and coming in by the other.
 fn hole(s: &Brep, f: FaceId) -> Result<Hole> {
+    let Hole {
+        wall,
+        frame,
+        radius,
+        ends: [mut top, mut bottom],
+    } = bore(s, f)?;
+    let z = frame.z;
+    if top.up.dot(z) < 0.0 {
+        std::mem::swap(&mut top, &mut bottom);
+    }
+    if top.up.dot(z) < 0.0
+        || bottom.up.dot(z) > 0.0
+        || !beyond(top.height - bottom.height, ROOM)
+        || [top.cap, bottom.cap]
+            .iter()
+            .any(|&cap| s.face(cap).loops.len() == 1)
+    {
+        return unsupported("a hole that does not run from one cap to another across the block");
+    }
+    Ok(Hole {
+        wall,
+        frame,
+        radius,
+        ends: [top, bottom],
+    })
+}
+
+/// A blind bore with a whole disc for its floor, opening in a supporting plane.
+/// Above the mouth no other part can be nearer than the rim or floor: a point
+/// outside the cylinder is at least as far as the rim, one below the floor at
+/// least as far as the floor.
+pub(super) struct Blind {
+    pub rim: EdgeId,
+    pub floor: FaceId,
+    pub centre: Point3,
+    pub up: Vec3,
+    pub radius: f64,
+    pub depth: f64,
+}
+
+pub(super) fn blind(s: &Brep, f: FaceId, max_depth: f64) -> Option<Blind> {
+    let Hole {
+        radius,
+        ends: [mut mouth, mut floor],
+        ..
+    } = bore(s, f).ok()?;
+    if s.face(mouth.cap).loops.len() == 1 {
+        std::mem::swap(&mut mouth, &mut floor);
+    }
+    let up = mouth.up;
+    let depth = (mouth.centre - floor.centre).dot(up);
+    if s.face(mouth.cap).loops.len() < 2
+        || s.face(floor.cap).loops.len() != 1
+        || floor.up.dot(up) <= 0.0
+        || depth <= tol::LINEAR
+        || depth >= max_depth
+        || s.solid_ids().count() != 1
+        || crate::measure::extent(s, up).1 > mouth.centre.dot(up) + tol::LINEAR
+    {
+        return None;
+    }
+    Some(Blind {
+        rim: mouth.rim,
+        floor: floor.cap,
+        centre: mouth.centre,
+        up,
+        radius,
+        depth,
+    })
+}
+
+/// The common wall and rim checks for through and blind bores.
+fn bore(s: &Brep, f: FaceId) -> Result<Hole> {
     let face = s.face(f);
     let Surface::Cylinder(cyl) = &face.surface else {
         return unsupported("a face is not a plane or a cylinder");
@@ -151,9 +224,11 @@ fn hole(s: &Brep, f: FaceId) -> Result<Hole> {
         let Surface::Plane(plane) = &cap_face.surface else {
             return unsupported("a hole opens in a face that is not a plane");
         };
-        // The rim, a loop of its own, not the cap's outline.
-        let alone = cap_face.loops[1..]
+        // The rim is an inner loop, or the entire outline of a floor disc.
+        let alone = cap_face
+            .loops
             .iter()
+            .skip(usize::from(cap_face.loops.len() > 1))
             .any(|&l| s.lp(l).coedges.len() == 1 && s.coedge(s.lp(l).coedges[0]).edge == rim);
         if !alone {
             return unsupported("a hole's rim is not a loop of its own in its cap");
@@ -184,18 +259,11 @@ fn hole(s: &Brep, f: FaceId) -> Result<Hole> {
             up,
         })
     };
-    let (mut top, mut bottom) = (end(a)?, end(b)?);
-    if top.up.dot(z) < 0.0 {
-        std::mem::swap(&mut top, &mut bottom);
-    }
-    if top.up.dot(z) < 0.0 || bottom.up.dot(z) > 0.0 || !beyond(top.height - bottom.height, ROOM) {
-        return unsupported("a hole that does not run from one cap to another across the block");
-    }
     Ok(Hole {
         wall: f,
         frame: cyl.frame,
         radius: r,
-        ends: [top, bottom],
+        ends: [end(a)?, end(b)?],
     })
 }
 
