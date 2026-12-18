@@ -27,8 +27,9 @@ use crate::{
 /// What the caller knows of how the parts meet.
 ///
 /// [`Glue::Partial`] and [`Glue::Full`] are promises that save the test for shared material. A
-/// promise that turns out false costs contacts that are not found, never a part that fails
-/// [`check`](crate::check::check).
+/// false promise is not detected, but the outlines of a contact are checked as under
+/// [`Glue::Off`]: faces of parts that share material lying on the same stretch of another
+/// part's outline give [`Error::Numerical`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Glue {
@@ -154,7 +155,7 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize], glue: Glue) -> Re
     if rims.is_empty() && closed.is_empty() {
         return Ok(unchanged());
     }
-    w.sew_parts(rims, closed, glue == Glue::Off)
+    w.sew_parts(rims, closed)
 }
 
 /// Parts whose boxes meet, or are apart by at most the modelling tolerance, have faces to
@@ -289,8 +290,7 @@ impl Work<'_> {
     /// where the faces traverse it opposite ways: then both interiors lie on the same side.
     ///
     /// Under [`Glue::Full`] a pair is a contact only if each outline is the other's reversed,
-    /// and nothing is cut. Under a promise of no shared material, a stretch with a second mate
-    /// keeps its first: the region it bounds is a contact with the first or with none.
+    /// and nothing is cut.
     fn contact_rims(&mut self, pairs: &[(usize, usize)], glue: Glue) -> Result<Rims> {
         let mut rims = Rims::default();
         for &(fa, fb) in pairs {
@@ -317,8 +317,10 @@ impl Work<'_> {
                         self.cut_faces[pi].push(g);
                     }
                     for (here, dir, there) in [(f, forward, g), (g, !forward, f)] {
-                        let old = *rims.entry((here, pi, dir)).or_insert(there);
-                        if old != there && glue == Glue::Off {
+                        if rims
+                            .insert((here, pi, dir), there)
+                            .is_some_and(|old| old != there)
+                        {
                             return Err(Error::Numerical(
                                 "a contact has more than one mate".into(),
                             ));
@@ -384,14 +386,7 @@ impl Work<'_> {
         rebuild
     }
 
-    /// With `strict` a region whose outline does not pair is an error. Without it, as under a
-    /// promise that can be false, the region is no contact.
-    fn sew_parts(
-        &mut self,
-        mut rims: Rims,
-        closed: Vec<(usize, usize)>,
-        strict: bool,
-    ) -> Result<Imprinted> {
+    fn sew_parts(&mut self, mut rims: Rims, closed: Vec<(usize, usize)>) -> Result<Imprinted> {
         let mut rebuild = self.keep_rims(&mut rims);
         for &(fa, fb) in &closed {
             rebuild[self.faces[fa].side] = true;
@@ -408,7 +403,6 @@ impl Work<'_> {
                 .flat_map(|(a, b)| [(a, b), (b, a)])
                 .collect(),
             rims,
-            strict,
             ..Patches::default()
         };
         let mut placed = Vec::new();
@@ -472,20 +466,9 @@ struct Patches {
     waiting: HashMap<(usize, Boundary), usize>,
     closed: HashMap<usize, usize>,
     paired: Vec<(usize, usize)>,
-    /// Whether an outline that does not pair is an error rather than no contact.
-    strict: bool,
 }
 
 impl Patches {
-    /// `msg` as an error where a region must pair, and otherwise no mate.
-    fn unpaired(&self, msg: &str) -> Result<Option<usize>> {
-        if self.strict {
-            Err(Error::Numerical(msg.into()))
-        } else {
-            Ok(None)
-        }
-    }
-
     /// Look up the reversed boundary on the same pair of input faces. A cap and
     /// the curved face it closes can have the same edges. Poles bound no area.
     fn mate(&mut self, fi: usize, face: &OutFace) -> Result<Option<usize>> {
@@ -499,10 +482,10 @@ impl Patches {
                     if mate.is_none() {
                         return Ok(None);
                     }
-                    return self.unpaired("incomplete contact boundary");
+                    return Err(Error::Numerical("incomplete contact boundary".into()));
                 };
                 if mate.replace(fb).is_some_and(|prev| prev != fb) {
-                    return self.unpaired("inconsistent contact boundary");
+                    return Err(Error::Numerical("inconsistent contact boundary".into()));
                 }
                 // Read the boundary in the earlier face's direction.
                 key.push((t.piece, if fi < fb { t.forward } else { !t.forward }));
@@ -514,10 +497,11 @@ impl Patches {
         if fi < other {
             self.waiting.insert((other, key), self.faces.len());
             Ok(None)
-        } else if let Some(first) = self.waiting.remove(&(fi, key)) {
-            Ok(Some(first))
         } else {
-            self.unpaired("a contact boundary has no matching face")
+            self.waiting
+                .remove(&(fi, key))
+                .map(Some)
+                .ok_or_else(|| Error::Numerical("a contact boundary has no matching face".into()))
         }
     }
 
@@ -538,9 +522,7 @@ impl Patches {
     }
 
     fn contacts(self, parts: &[Brep], placed: &[(usize, FaceId)]) -> Result<Vec<Contact>> {
-        if self.strict
-            && (!self.rims.is_empty() || !self.closed.is_empty() || !self.waiting.is_empty())
-        {
+        if !self.rims.is_empty() || !self.closed.is_empty() || !self.waiting.is_empty() {
             return Err(Error::Numerical(
                 "a contact boundary has no matching face".into(),
             ));

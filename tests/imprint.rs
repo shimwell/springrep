@@ -735,7 +735,8 @@ fn full_glue_splits_a_contact_edge_where_its_mate_has_a_vertex() {
 }
 
 #[test]
-fn a_false_promise_costs_contacts_and_never_a_valid_part() {
+fn a_false_promise_is_no_contact_or_an_error() {
+    // A seat sunk into the base lies on none of its faces.
     let (a, b) = (base(), seat(9.0));
     for glue in [Glue::Partial, Glue::Full] {
         let out = imprint(&[&a, &b], glue).unwrap();
@@ -743,22 +744,23 @@ fn a_false_promise_costs_contacts_and_never_a_valid_part() {
         assert_eq!(out.parts, [a.clone(), b.clone()]);
     }
 
-    // Two blocks that share material stand on the base, both on the same part of its top.
+    // Two blocks that share material stand on the same part of the base's top, which then
+    // has two mates. Neither covers the whole top, so full glue pairs none of them.
     let wide = |x, w| block(&at(x, 0.0, 10.0), Vec3::new(w, 10.0, 5.0), "wide").unwrap();
-    for (p, q) in [
-        (wide(0.0, 6.0), wide(4.0, 6.0)),
-        (wide(0.0, 10.0), wide(0.0, 10.0)),
-    ] {
-        for glue in [Glue::Partial, Glue::Full] {
-            let out = imprint(&[&a, &p, &q], glue).unwrap();
-            for (part, input) in out.parts.iter().zip([&a, &p, &q]) {
-                assert!(check::check(part).is_empty());
-                close(measure::volume(part), measure::volume(input));
-            }
-            for c in &out.contacts {
-                let (x, y) = (&out.parts[c.a.0], &out.parts[c.b.0]);
-                close(measure::face_area(x, c.a.1), measure::face_area(y, c.b.1));
-            }
-        }
+    let (p, q) = (wide(0.0, 6.0), wide(4.0, 6.0));
+    for parts in [[&a, &p, &q], [&p, &q, &a]] {
+        let err = imprint(&parts, Glue::Partial).unwrap_err();
+        assert!(matches!(err, Error::Numerical(_)), "{err}");
+        let out = imprint(&parts, Glue::Full).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(out.parts, parts.map(Brep::clone));
+    }
+    let p = wide(0.0, 10.0);
+    for (parts, glue) in [[&a, &p, &p], [&p, &p, &a]]
+        .into_iter()
+        .flat_map(|p| [Glue::Partial, Glue::Full].map(|g| (p, g)))
+    {
+        let err = imprint(&parts, glue).unwrap_err();
+        assert!(matches!(err, Error::Numerical(_)), "{err}");
     }
 }

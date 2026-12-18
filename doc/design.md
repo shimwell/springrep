@@ -651,11 +651,12 @@ point set: a pair goes on only if each face's vertices lie on the other's outlin
 contact only if, once split, each outline is the other's reversed. No face is cut, but an edge of
 a contact is split where its mate's outline has a vertex, so both faces use the same edges.
 
-A false promise cannot give a part that fails the checker, since each part is still sewn from
-its own faces, cut only along curves on their own surfaces. It costs contacts instead. Where
-faces of two parts that share material lie on the same stretch of a third's outline, the first
-keeps it, and a region whose outline does not lead to one face that bounds the same pieces is
-no contact.
+A false promise is not detected, since the intersection is skipped, but the outlines of a
+contact are checked the same way under every glue. Parts that share material and have no face on
+another's come back as they were. Where faces of two parts that share material lie on the same
+stretch of a third's outline, that stretch has two mates, which is `Error::Numerical`. The
+checks stay strict so that a real numerical failure under a true promise is still an error,
+rather than valid-looking parts with a contact missing.
 
 ### Solids that are each other
 
