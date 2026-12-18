@@ -768,6 +768,72 @@ fn a_subassembly_without_a_shape_definition_representation_is_placed() {
     assert!((measure::bbox(&import.brep).min.x - 10.0).abs() < crate::tol::LINEAR);
 }
 
+#[test]
+fn a_part_in_two_subassemblies_keeps_its_material_name_on_each_path() {
+    let text = assembly_text(false);
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let block = step_ids(&file, "PRODUCT_DEFINITION")[0];
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    // A root uses the assembly of two blocks, and a second subassembly that uses the block once,
+    // 50 mm along y. The block is made of steel.
+    let extra = format!(
+        "#9050=AXIS2_PLACEMENT_3D('',#9051,#9022,#9023);
+#9051=CARTESIAN_POINT('',(0.,50.,0.));
+#9200=PRODUCT('root','root','',(#3));
+#9201=PRODUCT_DEFINITION_FORMATION('','',#9200);
+#9202=PRODUCT_DEFINITION('design','',#9201,#6);
+#9203=PRODUCT_DEFINITION_SHAPE('','',#9202);
+#9204=SHAPE_REPRESENTATION('root',(#9020,#9050),#9099);
+#9205=SHAPE_DEFINITION_REPRESENTATION(#9203,#9204);
+#9210=NEXT_ASSEMBLY_USAGE_OCCURRENCE('10','pair','',#9202,#9012,$);
+#9211=PRODUCT_DEFINITION_SHAPE('','',#9210);
+#9212=ITEM_DEFINED_TRANSFORMATION('','',#9020,#9020);
+#9213=(REPRESENTATION_RELATIONSHIP('','',#9014,#9204) \
+       REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9212) SHAPE_REPRESENTATION_RELATIONSHIP());
+#9214=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9213,#9211);
+#9220=NEXT_ASSEMBLY_USAGE_OCCURRENCE('11','side','',#9202,#9302,$);
+#9221=PRODUCT_DEFINITION_SHAPE('','',#9220);
+#9222=ITEM_DEFINED_TRANSFORMATION('','',#9020,#9050);
+#9223=(REPRESENTATION_RELATIONSHIP('','',#9304,#9204) \
+       REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9222) SHAPE_REPRESENTATION_RELATIONSHIP());
+#9224=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9223,#9221);
+#9300=PRODUCT('side','side','',(#3));
+#9301=PRODUCT_DEFINITION_FORMATION('','',#9300);
+#9302=PRODUCT_DEFINITION('design','',#9301,#6);
+#9303=PRODUCT_DEFINITION_SHAPE('','',#9302);
+#9304=SHAPE_REPRESENTATION('side',(#9020),#9099);
+#9305=SHAPE_DEFINITION_REPRESENTATION(#9303,#9304);
+#9310=NEXT_ASSEMBLY_USAGE_OCCURRENCE('12','block','',#9302,#{block},$);
+#9311=PRODUCT_DEFINITION_SHAPE('','',#9310);
+#9312=ITEM_DEFINED_TRANSFORMATION('','',#9020,#9020);
+#9313=(REPRESENTATION_RELATIONSHIP('','',#{holder},#9304) \
+       REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9312) SHAPE_REPRESENTATION_RELATIONSHIP());
+#9314=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9313,#9311);
+#9400=PROPERTY_DEFINITION('material property','',#{block});
+#9401=REPRESENTATION_CONTEXT('','');
+#9402=REPRESENTATION('material name',(#9403),#9401);
+#9403=DESCRIPTIVE_REPRESENTATION_ITEM('steel','steel');
+#9404=PROPERTY_DEFINITION_REPRESENTATION(#9400,#9402);
+ENDSEC;\nEND-ISO-10303-21;\n"
+    );
+    let text = text.replace("ENDSEC;\nEND-ISO-10303-21;\n", &extra);
+    let import = read(text.as_bytes(), "imp").unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    let paths: Vec<&[u64]> = import.bodies.iter().map(|b| &b.path[..]).collect();
+    let want: [&[u64]; 3] = [
+        &[9202, 9210, 9110, holder],
+        &[9202, 9210, 9120, holder],
+        &[9202, 9220, 9310, holder],
+    ];
+    assert_eq!(paths, want);
+    for body in &import.bodies {
+        assert_eq!(body.name.as_deref(), Some("blk"));
+        assert_eq!(body.material_name.as_deref(), Some("steel"));
+    }
+    // The block in the second subassembly lies where that subassembly puts it.
+    assert_eq!(import.bodies[2].placement.t, Vec3::new(0.0, 50.0, 0.0));
+}
+
 /// The text of `b` written as STEP with the point of its first vertex moved by `d`.
 fn with_vertex_moved(b: &Brep, d: Vec3) -> String {
     let text = write(b, "blk").unwrap();
