@@ -15,6 +15,8 @@ use springrep::{
     topo::{Brep, EdgeId, FaceId},
 };
 
+const GLUES: [Glue; 3] = [Glue::Off, Glue::Partial, Glue::Full];
+
 fn at(x: f64, y: f64, z: f64) -> Frame {
     Frame::new(Vec3::new(x, y, z), Vec3::Z, Vec3::X).unwrap()
 }
@@ -40,11 +42,11 @@ fn boundary(b: &Brep, f: FaceId) -> BTreeSet<EdgeId> {
         .collect()
 }
 
-fn assembly(inputs: &[&Brep], counts: &[usize], areas: &[f64]) -> Imprinted {
-    let out = imprint(inputs, Glue::Off).unwrap();
+/// Check each part and contact of `out`, imprinted from `inputs` under `glue`, and that
+/// imprinting it again changes nothing. Gives the areas of the contacts, least first.
+fn verify(inputs: &[&Brep], out: &Imprinted, glue: Glue) -> Vec<f64> {
     assert_eq!(out.parts.len(), inputs.len());
     for (i, b) in out.parts.iter().enumerate() {
-        assert_eq!(b.face_count(), counts[i]);
         assert_eq!(out.sources[i].len(), b.face_count());
         assert!(check::check(b).is_empty());
         close(measure::volume(b), measure::volume(inputs[i]));
@@ -86,17 +88,58 @@ fn assembly(inputs: &[&Brep], counts: &[usize], areas: &[f64]) -> Imprinted {
         assert!(left.is_empty() && right.is_empty());
     }
     got.sort_by(f64::total_cmp);
-    assert_eq!(got.len(), areas.len());
-    for (area, &want) in got.into_iter().zip(areas) {
-        close(area, want);
-    }
-    let again = imprint(&out.parts.iter().collect::<Vec<_>>(), Glue::Off).unwrap();
+    let again = imprint(&out.parts.iter().collect::<Vec<_>>(), glue).unwrap();
     assert_eq!(again.contacts, out.contacts);
     for (a, b) in out.parts.iter().zip(&again.parts) {
         assert_eq!(a.face_count(), b.face_count());
         assert_eq!(a.edge_ids().count(), b.edge_ids().count());
     }
+    got
+}
+
+fn areas_are(got: Vec<f64>, want: &[f64]) {
+    assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+    for (area, &want) in got.into_iter().zip(want) {
+        close(area, want);
+    }
+}
+
+/// Imprint `inputs` under each glue. Without shared material, [`Glue::Partial`] gives what
+/// [`Glue::Off`] gives, and [`Glue::Full`] the contacts of that where neither face was cut.
+fn assembly(inputs: &[&Brep], counts: &[usize], areas: &[f64]) -> Imprinted {
+    let out = imprint(inputs, Glue::Off).unwrap();
+    for (b, &n) in out.parts.iter().zip(counts) {
+        assert_eq!(b.face_count(), n);
+    }
+    areas_are(verify(inputs, &out, Glue::Off), areas);
+    assert_eq!(imprint(inputs, Glue::Partial).unwrap(), out);
+    whole(inputs, &out);
     out
+}
+
+/// The imprint of `inputs` under [`Glue::Full`], against the contacts in `out` of faces that
+/// are whole input faces.
+fn whole(inputs: &[&Brep], out: &Imprinted) -> Imprinted {
+    let uncut = |(i, f): (usize, FaceId)| {
+        let source = out.sources[i][f.index()];
+        out.sources[i].iter().filter(|&&s| s == source).count() == 1
+    };
+    let mut want: Vec<f64> = out
+        .contacts
+        .iter()
+        .filter(|c| uncut(c.a) && uncut(c.b))
+        .map(|c| measure::face_area(&out.parts[c.a.0], c.a.1))
+        .collect();
+    want.sort_by(f64::total_cmp);
+    let full = imprint(inputs, Glue::Full).unwrap();
+    for (b, input) in full.parts.iter().zip(inputs) {
+        assert_eq!(b.face_count(), input.face_count());
+    }
+    areas_are(verify(inputs, &full, Glue::Full), &want);
+    if full.contacts.is_empty() {
+        assert!(full.parts.iter().zip(inputs).all(|(b, &a)| b == a));
+    }
+    full
 }
 
 #[test]
@@ -217,8 +260,11 @@ fn whole_and_overlapping_bands_and_a_shaft_meeting_only_the_rim() {
     one_seam(&overlap, Vec3::X, 10.0);
 
     let loose = cylinder(&Frame::WORLD, 2.5, 20.0, "loose").unwrap();
-    for b in [loose, shaft(0.0, 5.0)] {
-        let out = imprint(&[&b, &sleeve], Glue::Off).unwrap();
+    for (b, glue) in [loose, shaft(0.0, 5.0)]
+        .into_iter()
+        .flat_map(|b| GLUES.map(|g| (b.clone(), g)))
+    {
+        let out = imprint(&[&b, &sleeve], glue).unwrap();
         assert!(out.contacts.is_empty());
         assert_eq!(out.parts[0], b);
         assert_eq!(out.parts[1], sleeve);
@@ -234,8 +280,11 @@ fn an_inclined_rim_alone_needs_no_common_seam() {
     cut.transform(&Transform::rotation(Vec3::Z * 10.0, Vec3::Y, 0.3));
     let lower = difference(&shaft, &cut).unwrap();
     let upper = springrep::boolean::intersection(&sleeve(), &cut).unwrap();
-    for parts in [[&lower, &upper], [&upper, &lower]] {
-        let out = imprint(&parts, Glue::Off).unwrap();
+    for (parts, glue) in [[&lower, &upper], [&upper, &lower]]
+        .into_iter()
+        .flat_map(|p| GLUES.map(|g| (p, g)))
+    {
+        let out = imprint(&parts, glue).unwrap();
         assert!(out.contacts.is_empty());
         assert_eq!(&out.parts[0], parts[0]);
         assert_eq!(&out.parts[1], parts[1]);
@@ -333,10 +382,13 @@ fn a_ball_and_an_open_socket_with_different_polar_axes_are_refused() {
     let tipped = Frame::new(Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
     let ball = sphere(&tipped, 3.0, "ball").unwrap();
     for parts in [[&ball, &socket], [&socket, &ball]] {
-        assert!(matches!(
-            imprint(&parts, Glue::Off),
-            Err(Error::Unsupported(_))
-        ));
+        for glue in [Glue::Off, Glue::Partial] {
+            assert!(matches!(imprint(&parts, glue), Err(Error::Unsupported(_))));
+        }
+        // The socket holds only half the ball, which is no contact under full glue.
+        let out = imprint(&parts, Glue::Full).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(out.parts, parts.map(Brep::clone));
     }
 }
 
@@ -383,12 +435,10 @@ fn staggered_spline_patches_must_not_lose_their_contact() {
     .unwrap();
     // The plane at the crown meets the same roof along a line alone.
     let tangent = block(&at(0.0, 0.0, 2.5), Vec3::new(2.0, 2.0, 1.0), "tangent").unwrap();
-    assert!(
-        imprint(&[&base, &tangent], Glue::Off)
-            .unwrap()
-            .contacts
-            .is_empty()
-    );
+    for glue in GLUES {
+        let out = imprint(&[&base, &tangent], glue).unwrap();
+        assert!(out.contacts.is_empty());
+    }
     let above = Frame::new(Vec3::new(0.25, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
     let cap = slab(
         &above,
@@ -399,10 +449,9 @@ fn staggered_spline_patches_must_not_lose_their_contact() {
     )
     .unwrap();
     for parts in [[&base, &cap], [&cap, &base]] {
-        assert!(matches!(
-            imprint(&parts, Glue::Off),
-            Err(Error::Unsupported(_))
-        ));
+        for glue in GLUES {
+            assert!(matches!(imprint(&parts, glue), Err(Error::Unsupported(_))));
+        }
     }
 }
 
@@ -436,10 +485,9 @@ fn a_shared_outline_does_not_make_a_spline_recess_flat() {
     heights[3][1] = 1.0;
     let cap = slab(&above, [2.0, 2.0], (&u, &v), &heights, "cap").unwrap();
     for parts in [[&lower, &cap], [&cap, &lower]] {
-        assert!(matches!(
-            imprint(&parts, Glue::Off),
-            Err(Error::Unsupported(_))
-        ));
+        for glue in GLUES {
+            assert!(matches!(imprint(&parts, glue), Err(Error::Unsupported(_))));
+        }
     }
 }
 
@@ -482,8 +530,11 @@ fn an_extruded_profile_leaves_a_gap_or_shares_material_in_one_short_stretch() {
         ]);
         let cap = extrude(&profile, &xz, 2.0, "cap").unwrap();
         close(measure::volume(&cap), 8.0 - 0.06 * height);
-        for parts in [[&base, &cap], [&cap, &base]] {
-            let err = imprint(&parts, Glue::Off).unwrap_err();
+        for (parts, glue) in [[&base, &cap], [&cap, &base]]
+            .into_iter()
+            .flat_map(|p| GLUES.map(|g| (p, g)))
+        {
+            let err = imprint(&parts, glue).unwrap_err();
             if height > 0.0 {
                 assert!(matches!(err, Error::Unsupported(_)), "{err}");
             } else {
@@ -526,10 +577,9 @@ fn a_weighted_patch_parts_from_a_plane_at_an_interior_knot() {
     let cap = move_faces(&cap, &[(f, Surface::Nurbs(Box::new(patch)))].into()).unwrap();
     close(cap.face(f).surface.eval(0.04, 0.04).z, 2.01);
     for parts in [[&base, &cap], [&cap, &base]] {
-        assert!(matches!(
-            imprint(&parts, Glue::Off),
-            Err(Error::Unsupported(_))
-        ));
+        for glue in GLUES {
+            assert!(matches!(imprint(&parts, glue), Err(Error::Unsupported(_))));
+        }
     }
 }
 
@@ -593,8 +643,11 @@ fn a_gap_an_edge_a_point_and_a_tangent_rod_leave_the_parts_alone() {
     let corner = block(&at(10.0, 10.0, 10.0), size, "corner").unwrap();
     let frame = Frame::from_axis(Vec3::new(2.0, 5.0, 12.0), Vec3::X).unwrap();
     let rod = cylinder(&frame, 2.0, 6.0, "rod").unwrap();
-    for b in [&seat(11.0), &edge, &corner, &rod] {
-        let out = imprint(&[&a, b], Glue::Off).unwrap();
+    for (b, glue) in [&seat(11.0), &edge, &corner, &rod]
+        .into_iter()
+        .flat_map(|b| GLUES.map(|g| (b, g)))
+    {
+        let out = imprint(&[&a, b], glue).unwrap();
         assert!(out.contacts.is_empty());
         assert_eq!(&out.parts[0], &a);
         assert_eq!(&out.parts[1], b);
@@ -629,4 +682,83 @@ fn a_part_fitting_a_void_meets_its_six_faces_but_shares_no_material() {
     assert_eq!(out.parts[0], far);
     assert!(out.contacts.iter().all(|c| (c.a.0, c.b.0) == (1, 2)));
     close(measure::volume(&out.parts[1]), 875.0);
+}
+
+#[test]
+fn full_glue_pairs_only_faces_that_meet_whole() {
+    let a = base();
+    let half = |x| block(&at(x, 0.0, 10.0), Vec3::new(5.0, 10.0, 5.0), "half").unwrap();
+    let (left, right) = (half(0.0), half(5.0));
+    let out = imprint(&[&a, &left, &right], Glue::Full).unwrap();
+    // The two halves meet whole. Each meets the base over only part of its top.
+    assert_eq!(out.contacts.len(), 1);
+    assert_eq!((out.contacts[0].a.0, out.contacts[0].b.0), (1, 2));
+    assert_eq!(out.contacts[0].edges.len(), 4);
+    close(measure::face_area(&out.parts[1], out.contacts[0].a.1), 50.0);
+    assert_eq!(out.parts[0], a);
+
+    for b in [seat(10.0), half(5.0)] {
+        let out = imprint(&[&a, &b], Glue::Full).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(out.parts, [a.clone(), b]);
+    }
+
+    // A shaft fits the whole bore of a sleeve, or runs on past both ends of it.
+    let sleeve = sleeve();
+    let fits = cylinder(&at(0.0, 0.0, 5.0), 3.0, 10.0, "shaft").unwrap();
+    let out = imprint(&[&fits, &sleeve], Glue::Full).unwrap();
+    assert_eq!(out.contacts.len(), 1);
+    close(
+        measure::face_area(&out.parts[0], out.contacts[0].a.1),
+        60.0 * PI,
+    );
+    let long = cylinder(&Frame::WORLD, 3.0, 20.0, "shaft").unwrap();
+    let out = imprint(&[&long, &sleeve], Glue::Full).unwrap();
+    assert!(out.contacts.is_empty());
+    assert_eq!(out.parts, [long, sleeve]);
+}
+
+#[test]
+fn full_glue_splits_a_contact_edge_where_its_mate_has_a_vertex() {
+    // A wedge off the front of the base for x ≥ 5, below the plane y + z = 10, leaves its top
+    // whole with a vertex halfway along the front edge.
+    let mut wedge = block(&at(5.0, -30.0, -20.0), Vec3::new(10.0, 60.0, 30.0), "wedge").unwrap();
+    wedge.transform(&Transform::rotation(Vec3::Z * 10.0, Vec3::X, -PI / 4.0));
+    let notched = difference(&base(), &wedge).unwrap();
+    close(measure::volume(&notched), 750.0);
+    let top = block(&at(0.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0), "top").unwrap();
+    let out = assembly(&[&notched, &top], &[8, 6], &[100.0]);
+    let full = whole(&[&notched, &top], &out);
+    assert_eq!(full.contacts[0].edges.len(), 5);
+    assert_eq!(full.parts[0].edge_ids().count(), notched.edge_ids().count());
+    assert_eq!(full.parts[1].edge_ids().count(), 13);
+}
+
+#[test]
+fn a_false_promise_costs_contacts_and_never_a_valid_part() {
+    let (a, b) = (base(), seat(9.0));
+    for glue in [Glue::Partial, Glue::Full] {
+        let out = imprint(&[&a, &b], glue).unwrap();
+        assert!(out.contacts.is_empty());
+        assert_eq!(out.parts, [a.clone(), b.clone()]);
+    }
+
+    // Two blocks that share material stand on the base, both on the same part of its top.
+    let wide = |x, w| block(&at(x, 0.0, 10.0), Vec3::new(w, 10.0, 5.0), "wide").unwrap();
+    for (p, q) in [
+        (wide(0.0, 6.0), wide(4.0, 6.0)),
+        (wide(0.0, 10.0), wide(0.0, 10.0)),
+    ] {
+        for glue in [Glue::Partial, Glue::Full] {
+            let out = imprint(&[&a, &p, &q], glue).unwrap();
+            for (part, input) in out.parts.iter().zip([&a, &p, &q]) {
+                assert!(check::check(part).is_empty());
+                close(measure::volume(part), measure::volume(input));
+            }
+            for c in &out.contacts {
+                let (x, y) = (&out.parts[c.a.0], &out.parts[c.b.0]);
+                close(measure::face_area(x, c.a.1), measure::face_area(y, c.b.1));
+            }
+        }
+    }
 }

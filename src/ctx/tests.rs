@@ -7,7 +7,8 @@ use std::fmt::Debug;
 use super::{Ctx, Progress, Stage, boolean, edit, mesh, step, sweep};
 use crate::{
     Error, Result,
-    math::{Frame, Vec2, Vec3},
+    boolean::Glue,
+    math::{Frame, Transform, Vec2, Vec3},
     primitive,
     profile::Profile,
     sheet::Corners,
@@ -132,9 +133,14 @@ fn a_boolean_canceled_at_any_poll_is_canceled_or_the_plain_boolean() {
     });
     canceled_anywhere("union", |ctx| boolean::union(ctx, &plate, &ball));
     let post = primitive::cylinder(&at(0.0, 0.0, 8.0), 3.0, 5.0, "post").unwrap();
-    canceled_anywhere("imprint", |ctx| {
-        boolean::imprint(ctx, &[&plate, &post], crate::boolean::Glue::Off)
-    });
+    // The post is seated on part of the plate's top, and the stand is under the whole plate.
+    let mut stand = plate.clone();
+    stand.transform(&Transform::translation(Vec3::Z * -8.0));
+    for glue in [Glue::Off, Glue::Partial, Glue::Full] {
+        canceled_anywhere(&format!("imprint {glue:?}"), |ctx| {
+            boolean::imprint(ctx, &[&plate, &post, &stand], glue)
+        });
+    }
     let parts = chain();
     let parts: Vec<&Brep> = parts.iter().collect();
     canceled_anywhere("union_all", |ctx| boolean::union_all(ctx, &parts));

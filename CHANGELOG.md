@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+`boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
+that the parts share no material, which skips the test for it. `Glue::Partial`
+gives the contacts `Glue::Off` gives. `Glue::Full` gives only those where two
+faces lie on each other whole, and cuts no face. A false promise loses contacts,
+never a part that fails the checker.
+
 ## 2.4.0
 
 `boolean::imprint` cuts the faces of separate parts where they lie on each

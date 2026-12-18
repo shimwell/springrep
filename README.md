@@ -10,7 +10,8 @@ springrep builds solids from exact analytic and swept surfaces. Every operation 
 that passes the validity checker, or an error.
 
 - **Build:** extrude, revolve and sweep planar profiles, along a path or a helix.
-- **Combine:** union, intersection and difference, or imprint planar and curved contacts between separate parts.
+- **Combine:** union, intersection and difference, or imprint planar and curved contacts between
+  separate parts, with partial or full glue for parts known to share no material.
 - **Finish:** chamfers and fillets, of one size or varying along an edge, shells and drafts.
 - **Measure:** area, volume, mass properties, bounding boxes, closest distances and ray crossings,
   from the exact geometry.

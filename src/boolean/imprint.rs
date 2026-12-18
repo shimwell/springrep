@@ -25,11 +25,22 @@ use crate::{
 };
 
 /// What the caller knows of how the parts meet.
+///
+/// [`Glue::Partial`] and [`Glue::Full`] are promises that save the test for shared material. A
+/// promise that turns out false costs contacts that are not found, never a part that fails
+/// [`check`](crate::check::check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Glue {
     /// Nothing. Test for shared material and refuse any pair that shares some.
     Off,
+    /// The parts share no material. Faces of different parts may lie on each other over a
+    /// part of each. The contacts are those of [`Glue::Off`].
+    Partial,
+    /// The parts share no material, and faces that lie on each other do so whole. Only pairs
+    /// of faces that are one point set are contacts, and no face is cut. An edge of a contact
+    /// is still split where its mate's outline has a vertex, so that both use the same edges.
+    Full,
 }
 
 /// Two faces of different parts covering the same region, facing opposite ways.
@@ -75,16 +86,16 @@ pub struct Imprinted {
 /// within a common outline or a partial overlap the splitter cannot place is refused.
 ///
 /// With [`Glue::Off`], shared material is [`Error::InvalidInput`] naming the two part indices.
+/// [`Glue::Partial`] gives the same result without looking for shared material, and
+/// [`Glue::Full`] keeps only the contacts where neither face is cut.
 pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
     twins::imprint(&Ctx::NONE, parts, glue)
 }
 
 pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
     ctx.poll()?;
-    let active = match glue {
-        Glue::Off => candidates(ctx, parts)?,
-    };
-    let out = imprint_parts(ctx, parts, &active)?;
+    let active = candidates(ctx, parts, glue == Glue::Off)?;
+    let out = imprint_parts(ctx, parts, &active, glue)?;
     for (i, b) in out.parts.iter().enumerate() {
         ctx.poll()?;
         let issues = check::check(b);
@@ -100,7 +111,7 @@ pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Impri
     Ok(out)
 }
 
-fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize]) -> Result<Imprinted> {
+fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize], glue: Glue) -> Result<Imprinted> {
     let unchanged = || Imprinted {
         parts: parts.iter().copied().cloned().collect(),
         sources: parts.iter().map(|b| b.face_ids().collect()).collect(),
@@ -111,10 +122,13 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize]) -> Result<Imprint
     }
     let mut w = Work::for_parts(parts, active);
     w.ctx = ctx;
-    let (closed, pairs): (Vec<_>, Vec<_>) = w
+    let (closed, mut pairs): (Vec<_>, Vec<_>) = w
         .opposed_faces()?
         .into_iter()
         .partition(|&(a, b)| w.closed(a) && w.closed(b));
+    if glue == Glue::Full {
+        pairs.retain(|&(a, b)| w.may_coincide(a, b));
+    }
     if pairs.is_empty() && closed.is_empty() {
         return Ok(unchanged());
     }
@@ -136,16 +150,17 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize]) -> Result<Imprint
     }
     w.split_curves();
     w.dedup();
-    let rims = w.contact_rims(&pairs)?;
+    let rims = w.contact_rims(&pairs, glue)?;
     if rims.is_empty() && closed.is_empty() {
         return Ok(unchanged());
     }
-    w.sew_parts(rims, closed)
+    w.sew_parts(rims, closed, glue == Glue::Off)
 }
 
-/// Only boxes whose interiors overlap can share material. Boxes that just meet still have
-/// faces to try, as do boxes apart by at most the modelling tolerance.
-fn candidates(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<usize>> {
+/// Parts whose boxes meet, or are apart by at most the modelling tolerance, have faces to
+/// try. With `test`, a pair whose boxes overlap in their interiors, the only pairs that can
+/// share material, is refused if it does.
+fn candidates(ctx: &Ctx, parts: &[&Brep], test: bool) -> Result<Vec<usize>> {
     let boxes = Bvh::of_boxes(parts.iter().map(|p| measure::loose_bbox(p)).collect());
     let inner = ctx.clone_without_progress();
     let mut active = vec![false; parts.len()];
@@ -160,7 +175,8 @@ fn candidates(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<usize>> {
         for &j in near.iter().filter(|&&j| j > i) {
             ctx.poll()?;
             let b = &boxes.boxes()[j];
-            if (0..3).all(|k| a.min[k] < b.max[k] && b.min[k] < a.max[k])
+            if test
+                && (0..3).all(|k| a.min[k] < b.max[k] && b.min[k] < a.max[k])
                 && twins::intersection_in(&inner, parts[i], parts[j])?
                     .solid_ids()
                     .next()
@@ -255,9 +271,27 @@ impl Work<'_> {
         Ok(pairs)
     }
 
+    /// Two faces that are one point set each have every vertex on the other's outline. A
+    /// vertex of either inside or outside the other face rules out a whole contact before any
+    /// edge is split for it. A seam need not lie on the other face's yet, and a pole bounds
+    /// no area, as in the pairing.
+    fn may_coincide(&self, fa: usize, fb: usize) -> bool {
+        let (a, b) = (&self.faces[fa].dom, &self.faces[fb].dom);
+        let on = |from: &Domain, to: &Domain| {
+            from.trims()
+                .filter(|t| t.curve.is_some())
+                .all(|t| to.on_boundary(t.point(t.t0)))
+        };
+        on(a, b) && on(b, a)
+    }
+
     /// A stretch inside the other face cuts it. On both outlines it bounds common area only
     /// where the faces traverse it opposite ways: then both interiors lie on the same side.
-    fn contact_rims(&mut self, pairs: &[(usize, usize)]) -> Result<Rims> {
+    ///
+    /// Under [`Glue::Full`] a pair is a contact only if each outline is the other's reversed,
+    /// and nothing is cut. Under a promise of no shared material, a stretch with a second mate
+    /// keeps its first: the region it bounds is a contact with the first or with none.
+    fn contact_rims(&mut self, pairs: &[(usize, usize)], glue: Glue) -> Result<Rims> {
         let mut rims = Rims::default();
         for &(fa, fb) in pairs {
             self.ctx.poll()?;
@@ -269,6 +303,11 @@ impl Work<'_> {
                     .map(|t| (t.piece, t.forward))
                     .collect::<HashSet<_>>()
             });
+            if glue == Glue::Full
+                && (a.len() != b.len() || a.iter().any(|&(pi, f)| !b.contains(&(pi, !f))))
+            {
+                continue;
+            }
             for (f, from, g, other) in [(fa, &a, fb, &b), (fb, &b, fa, &a)] {
                 for &(pi, forward) in from {
                     if !other.contains(&(pi, !forward)) {
@@ -278,10 +317,8 @@ impl Work<'_> {
                         self.cut_faces[pi].push(g);
                     }
                     for (here, dir, there) in [(f, forward, g), (g, !forward, f)] {
-                        if rims
-                            .insert((here, pi, dir), there)
-                            .is_some_and(|old| old != there)
-                        {
+                        let old = *rims.entry((here, pi, dir)).or_insert(there);
+                        if old != there && glue == Glue::Off {
                             return Err(Error::Numerical(
                                 "a contact has more than one mate".into(),
                             ));
@@ -347,7 +384,14 @@ impl Work<'_> {
         rebuild
     }
 
-    fn sew_parts(&mut self, mut rims: Rims, closed: Vec<(usize, usize)>) -> Result<Imprinted> {
+    /// With `strict` a region whose outline does not pair is an error. Without it, as under a
+    /// promise that can be false, the region is no contact.
+    fn sew_parts(
+        &mut self,
+        mut rims: Rims,
+        closed: Vec<(usize, usize)>,
+        strict: bool,
+    ) -> Result<Imprinted> {
         let mut rebuild = self.keep_rims(&mut rims);
         for &(fa, fb) in &closed {
             rebuild[self.faces[fa].side] = true;
@@ -364,6 +408,7 @@ impl Work<'_> {
                 .flat_map(|(a, b)| [(a, b), (b, a)])
                 .collect(),
             rims,
+            strict,
             ..Patches::default()
         };
         let mut placed = Vec::new();
@@ -427,9 +472,20 @@ struct Patches {
     waiting: HashMap<(usize, Boundary), usize>,
     closed: HashMap<usize, usize>,
     paired: Vec<(usize, usize)>,
+    /// Whether an outline that does not pair is an error rather than no contact.
+    strict: bool,
 }
 
 impl Patches {
+    /// `msg` as an error where a region must pair, and otherwise no mate.
+    fn unpaired(&self, msg: &str) -> Result<Option<usize>> {
+        if self.strict {
+            Err(Error::Numerical(msg.into()))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Look up the reversed boundary on the same pair of input faces. A cap and
     /// the curved face it closes can have the same edges. Poles bound no area.
     fn mate(&mut self, fi: usize, face: &OutFace) -> Result<Option<usize>> {
@@ -443,10 +499,10 @@ impl Patches {
                     if mate.is_none() {
                         return Ok(None);
                     }
-                    return Err(Error::Numerical("incomplete contact boundary".into()));
+                    return self.unpaired("incomplete contact boundary");
                 };
                 if mate.replace(fb).is_some_and(|prev| prev != fb) {
-                    return Err(Error::Numerical("inconsistent contact boundary".into()));
+                    return self.unpaired("inconsistent contact boundary");
                 }
                 // Read the boundary in the earlier face's direction.
                 key.push((t.piece, if fi < fb { t.forward } else { !t.forward }));
@@ -458,11 +514,10 @@ impl Patches {
         if fi < other {
             self.waiting.insert((other, key), self.faces.len());
             Ok(None)
+        } else if let Some(first) = self.waiting.remove(&(fi, key)) {
+            Ok(Some(first))
         } else {
-            self.waiting
-                .remove(&(fi, key))
-                .map(Some)
-                .ok_or_else(|| Error::Numerical("a contact boundary has no matching face".into()))
+            self.unpaired("a contact boundary has no matching face")
         }
     }
 
@@ -483,7 +538,9 @@ impl Patches {
     }
 
     fn contacts(self, parts: &[Brep], placed: &[(usize, FaceId)]) -> Result<Vec<Contact>> {
-        if !self.rims.is_empty() || !self.closed.is_empty() || !self.waiting.is_empty() {
+        if self.strict
+            && (!self.rims.is_empty() || !self.closed.is_empty() || !self.waiting.is_empty())
+        {
             return Err(Error::Numerical(
                 "a contact boundary has no matching face".into(),
             ));
