@@ -1297,6 +1297,67 @@ fn a_scene_draws_a_grazed_smooth_edge_as_an_outline_and_the_others_only_when_ask
 }
 
 #[test]
+fn a_scene_draws_the_top_edge_of_a_round_along_a_spline_wall_as_an_outline() {
+    let end = 33.9183350265452;
+    let knots = [
+        vec![0.0; 4],
+        vec![11.6619037896906, 21.7117794108115],
+        vec![end; 4],
+    ]
+    .concat();
+    let ctrl = [
+        (0.0, 0.0),
+        (3.1381003110177, 2.2897634726722),
+        (8.98052046389591, 6.55277578336726),
+        (21.2791074422345, 8.50536442719161),
+        (26.9111191528308, 3.01254224878074),
+        (30.0, 0.0),
+    ];
+    let curve = BSpline::new(3, knots, ctrl.map(|(x, y)| Point3::new(x, y, 0.0)).to_vec()).unwrap();
+    let wall = Segment::Spline {
+        curve,
+        reversed: true,
+    };
+    let profile = Profile::outline(vec![
+        NamedSegment::new(wall, "wall"),
+        NamedSegment::line(Vec2::ZERO, Vec2::new(30.0, 0.0), "front"),
+    ]);
+    let prism = extrude(&profile, &Frame::WORLD, 10.0, "prism").unwrap();
+    let picks = [("prism.end", "prism.wall"), ("prism.end", "prism.front")];
+    let rounded = fillet(&prism, &picks, 0.8, "round").unwrap();
+    assert!(check(&rounded).is_empty());
+    // The round takes 0.8 off the top along each wall and nothing stands above the top, so the
+    // view grazes the top and the round all along their edges: seen along −x, the edge on the
+    // spline wall across y = 4; seen along y, that edge and the one on the straight wall at
+    // y = 0.8 across x = 15.
+    for (direction, across, at) in [(-Vec3::X, Vec3::Y, 4.0), (Vec3::Y, Vec3::X, 15.0)] {
+        let cut = |q: Point3| q.dot(across) - at;
+        for smooth in [false, true] {
+            let pieces = scene(&[&rounded], direction, CHORD, smooth).unwrap();
+            let crossings: Vec<(&Piece, f64)> = pieces
+                .iter()
+                .filter_map(|p| {
+                    p.points.windows(2).find_map(|w| {
+                        let on_top = w.iter().all(|q| (q.z - 10.0).abs() <= tol::LINEAR);
+                        (on_top && cut(w[0]) * cut(w[1]) <= 0.0).then_some((p, w[0].y))
+                    })
+                })
+                .collect();
+            assert!(!crossings.is_empty(), "{direction:?} {smooth}");
+            for (p, _) in &crossings {
+                assert!(matches!(p.source, Source::Edge(_)), "{p:?}");
+                assert_eq!((p.kind, p.visible), (Kind::Outline, true), "{smooth} {p:?}");
+            }
+            if direction == Vec3::Y {
+                let straight = |y: f64| (y - 0.8).abs() <= tol::LINEAR;
+                assert!(crossings.iter().any(|&(_, y)| straight(y)));
+                assert!(crossings.iter().any(|&(_, y)| y > 4.0));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_scene_refuses_a_zero_direction_and_a_tolerance_not_finite_and_above_zero() {
     let cube = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "cube").unwrap();
     let refused =

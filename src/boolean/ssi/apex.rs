@@ -28,7 +28,7 @@ use std::f64::consts::FRAC_PI_2;
 use super::Ssi;
 use crate::{
     geom::{Cone, Sphere, Surface},
-    math::{Frame, Point3, Vec3},
+    math::{Aabb, Frame, Point3, Vec3},
     tol,
 };
 
@@ -112,6 +112,57 @@ fn on_apex(c1: &Cone, c2: &Cone) -> bool {
     let phi = angle(u1, u2);
     let gamma = (phi - a1 - a2).max((a1 - a2).abs() - phi) - ANGLE_SLACK;
     gamma > 0.0 && p1.dist(p2) <= REACH * gamma.min(FRAC_PI_2).sin()
+}
+
+/// Transverse generators of two cones with a common apex. On the unit
+/// sphere a generator d satisfies u₁·d = cos α₁ and u₂·d = cos α₂.
+/// Resolve it in the plane of the axes; its remaining component has
+/// either sign. Leave nearly tangent or ill-conditioned pairs to tracing.
+pub(super) fn rays(a: &Cone, b: &Cone, region: &Aabb) -> Option<Ssi> {
+    #[cfg(test)]
+    if super::TRACE_ONLY.get() {
+        return None;
+    }
+    let (p, u, alpha) = apex_of(a)?;
+    let (q, v, beta) = apex_of(b)?;
+    let n = u.cross(v);
+    let sine = n.norm();
+    if sine <= ANGLE_SLACK {
+        return None;
+    }
+    let normal = n / sine;
+    let x = alpha.cos();
+    let y = (beta.cos() - u.dot(v) * x) / sine;
+    let z2 = alpha.sin().powi(2) - y * y;
+    if z2 <= ANGLE_SLACK {
+        return None;
+    }
+    let base = u * x + normal.cross(u) * y;
+    // The normals at either generator cross at sine sin(phi)*z/(sin α sin β).
+    // Allow for rounding in locating the two apexes only when the resulting
+    // transverse displacement stays inside the point budget.
+    let crossing = sine * z2.sqrt() / (alpha.sin() * beta.sin());
+    if p.dist(q) > REACH * crossing {
+        return None;
+    }
+    let mut curves = Vec::new();
+    for sign in [-1., 1.] {
+        let d = (base + normal * (sign * z2.sqrt())).unit()?;
+        if let Some(mut ray) = super::line_curve((p + q) * 0.5, d, region, false) {
+            let length = ray.range.1;
+            if length * (angle(u, d) - alpha).abs().max((angle(v, d) - beta).abs()) > REACH {
+                return None;
+            }
+            ray.range.0 = ray.range.0.max(0.);
+            if ray.range.1 > ray.range.0 {
+                curves.push(ray);
+            }
+        }
+    }
+    Some(Ssi::Curves {
+        curves,
+        points: Vec::new(),
+    })
 }
 
 #[cfg(test)]

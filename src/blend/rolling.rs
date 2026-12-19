@@ -1021,6 +1021,15 @@ fn ring_of(roll: &Roll) -> Option<Ring> {
     }
     // The section at the start, in its half plane, on the link's own faces.
     let sec = roll.raw_section(0.0, None).ok()?;
+    // A transverse rim can hold the starting contact inside the trimmed
+    // face all round without the rotated ball staying tangent to the wall.
+    // A coaxial circular rim, by contrast, turns with the section.
+    if roll.rims.iter().any(|rim| {
+        !matches!(&roll.body.edge(rim.edge).curve, Some(Curve::Circle(c))
+            if along(c.frame.z) && on(c.frame.origin))
+    }) {
+        return None;
+    }
     let local = |p: Point3| {
         let d = p - origin;
         (Vec2::new(d.dot(x), d.dot(z)), d.dot(frame.y))
@@ -1167,7 +1176,8 @@ impl Roll<'_> {
     }
 
     /// The point and unit tangent of link `i`'s edge `d` along it from its start in `s`; `d` past
-    /// either end reads the edge's curve continued past its range.
+    /// either end reads the edge's curve continued past its range, but not on past a corner where
+    /// a closed curve closes, beyond which it goes back along the curve's other end.
     fn on_link(&self, i: usize, d: f64) -> Result<(Point3, Vec3)> {
         let l = &self.links[i];
         let e = self.body.edge(l.edge);
@@ -1176,10 +1186,44 @@ impl Roll<'_> {
         } else {
             e.range.1 - d
         };
-        let (p, dt) = e.curve.as_ref().expect("a picked edge has a curve").d1(t);
+        let curve = e.curve.as_ref().expect("a picked edge has a curve");
+        let (p, dt) = match curve {
+            Curve::Nurbs(n) => n.run_on(t),
+            c => c.d1(t),
+        };
+        if let Curve::Nurbs(n) = curve
+            && let Some(period) = n.period().filter(|_| n.closes_at_a_corner())
+        {
+            let (a, _) = n.domain();
+            let corner = a + period * ((0.5 * (e.range.0 + e.range.1) - a) / period).floor();
+            let slack = tol::param(dt.norm());
+            if t < corner - slack || t > corner + period + slack {
+                return unsupported("that runs on past a corner where its own curve closes");
+            }
+        }
         let Some(along) = (if l.forward { dt } else { -dt }).unit() else {
             return unsupported("on an edge with no tangent");
         };
+        // A bevel stands square to the junction. Differentiating the
+        // fitted intersection magnifies its error at short knot spans;
+        // the two surface normals give the tangent directly. Keep the
+        // curve's sense, and its tangent where the faces only graze.
+        if matches!(self.shape, Shape::Bevel { .. } | Shape::Angled { .. })
+            && matches!(e.curve, Some(Curve::Intersection(_)))
+            && l.faces
+                .iter()
+                .all(|&f| matches!(self.surface(f), Surface::Cylinder(_) | Surface::Cone(_)))
+        {
+            let [u, v] = l.faces.map(|f| self.foot_on(f, p).1);
+            let t = u.cross(v);
+            // Near a graze, normalizing the cross product magnifies
+            // the error in the normals at the fitted point.
+            let sine = t.norm();
+            let sense = t.dot(along);
+            if sine > NEARLY_TANGENT && sense.abs() > tol::ANGULAR {
+                return Ok((p, t * (sense.signum() / sine)));
+            }
+        }
         Ok((p, along))
     }
 
@@ -1622,8 +1666,17 @@ impl Roll<'_> {
     /// began.
     fn foot_there(&self, f: FaceId, n: &NurbsSurface, q: Point3, uv: Vec2) -> (Point3, Vec3, Vec2) {
         let uv = polished_foot(n, q, uv);
-        let nrm = self.surface(f).normal(uv.x, uv.y);
-        let p = n.eval(uv.x, uv.y);
+        let (p, nrm) = if within_domain(n, uv) {
+            (n.eval(uv.x, uv.y), self.surface(f).normal(uv.x, uv.y))
+        } else {
+            let (p, du, dv) = n.d1_by_polys(uv.x, uv.y);
+            (
+                p,
+                du.cross(dv)
+                    .unit()
+                    .unwrap_or_else(|| self.surface(f).normal(uv.x, uv.y)),
+            )
+        };
         (
             p,
             if self.body.face(f).reversed {
@@ -1873,9 +1926,19 @@ impl Roll<'_> {
             {
                 t = u;
             }
-            let (on_curve, along) = c.d1(t);
+            let (mut on_curve, mut along) = c.d1(t);
             if on_curve.dist(near) > r {
                 continue;
+            }
+            if let (Surface::Cylinder(a), Surface::Cylinder(b)) = (surface, self.surface(rim.other))
+                && let Some((p, tangent)) = cylinder_rim_foot(a, b, q, on_curve)
+                && (p.dist(on_curve) <= tol::LINEAR
+                    || nearest_param(c, p, x.range).is_ok_and(|u| {
+                        c.eval(u.clamp(x.range.0, x.range.1)).dist(p) <= tol::LINEAR
+                    }))
+            {
+                on_curve = p;
+                along = tangent;
             }
             let (e, _, uv) = self.foot_near(own, on_curve, near_uv);
             if e.dist(on_curve) > tol::LINEAR {
@@ -2438,7 +2501,7 @@ impl Roll<'_> {
         })
     }
 
-    /// Where both planes give way at once to equal rounds of radius R, the crease
+    /// Where the walls give way to equal rounds of radius R, the crease
     /// scales about the axes' intersection to the crossing of the offset cylinders
     /// of radius R-r. Carry each radial direction over from the crease: near r=R
     /// projecting the centre back to a cylinder loses the direction altogether.
@@ -2461,11 +2524,23 @@ impl Roll<'_> {
         if !self.links[next]
             .faces
             .iter()
-            .all(|&f| matches!(self.surface(f), Surface::Plane(_)))
+            .all(|&f| face.contains(&f) || matches!(self.surface(f), Surface::Plane(_)))
         {
             return None;
         }
         let origin = end.point + (end.centre - end.point) * (a.radius / self.radius);
+        // If one wall has already given way to a round, the scaled
+        // centre must still lie in the next link's end section. At an
+        // oblique join the two parameterizations would jump there.
+        if self.links[next].faces.iter().any(|f| face.contains(f)) {
+            let link = &self.links[next];
+            let (joint, direction) = self
+                .on_link(next, if i == 0 { 0. } else { link.len })
+                .ok()?;
+            if (joint - origin).dot(direction.unit()?).abs() > SETTLED {
+                return None;
+            }
+        }
         let radial = |c: &crate::geom::Cylinder, q: Point3| {
             let d = q - c.frame.origin;
             d - c.frame.z * d.dot(c.frame.z)
@@ -3122,15 +3197,14 @@ impl Roll<'_> {
         f: FaceId,
         d: f64,
     ) -> Result<Point3> {
-        let faces = self.links[i].faces;
-        let (nk, no) = (
-            outward(self.body, faces[k], e),
-            outward(self.body, faces[1 - k], e),
-        );
+        let nk = outward(self.body, self.links[i].faces[k], e);
         let Some(mut m) = along.cross(nk).unit() else {
             return unsupported("along which a face runs square to the edge");
         };
-        if m.dot(no) * self.side < 0.0 {
+        // The chain runs as side zero uses it. Its interior is to the
+        // left on that face, the other face's to the right, even where
+        // their normals coincide and the edge changes convexity.
+        if k == 0 {
             m = -m;
         }
         let mut q = e + m * d;
@@ -3998,6 +4072,65 @@ impl Roll<'_> {
         Ok(Some(if touches { least } else { s }))
     }
 
+    /// Where the section's point at `v` = `k` crosses end `e`'s face twice close by, `s` its
+    /// crossing on the chain's side, how far past that end it would only touch, as the trim
+    /// curve's parameter measures it ([`Grade`]): `None` where, along the blend, the point comes
+    /// nearest the face's surface on the kept side, or back towards the chain, or where that least
+    /// distance does not deepen as `v` leaves the end.
+    ///
+    /// The least lies at the vertex of the parabola through the point's distance a ten thousandth
+    /// of the ball's radius either way along its path, as [`Roll::touch_at`] steps, each vertex
+    /// sought from the last within the ball's radius along the path. As `v` leaves the end it
+    /// deepens at the rate the distance there does (the envelope theorem), read by a one-sided
+    /// difference of second order, and the point would only touch where the least, run back past
+    /// the end at that rate, comes up to the surface: `None` too where that lies a whole section
+    /// or more past it, as no bend is left there to grade.
+    fn near_touch(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
+        let guess = self.section(s, None)?.guess();
+        let point = |t: f64, v: f64| -> Result<Point3> { self.section(t, Some(guess))?.at(v) };
+        let side = |t: f64, v: f64| -> Result<f64> { Ok(e.side(point(t, v)?)) };
+        let (v, step) = (k as f64, 1e-4 * self.radius);
+        // How far `s` runs as the point moves a unit length along its path.
+        let per = 2.0 * step / point(s + step, v)?.dist(point(s - step, v)?);
+        if !per.is_finite() {
+            return Ok(None);
+        }
+        let h = step * per.min(1.0);
+        let mut least = s;
+        let mut moved = f64::INFINITY;
+        for _ in 0..40 {
+            let (lo, mid, hi) = (side(least - h, v)?, side(least, v)?, side(least + h, v)?);
+            let bend = hi - 2.0 * mid + lo;
+            if bend <= 0.0 {
+                break;
+            }
+            moved = 0.5 * h * (hi - lo) / bend;
+            least -= moved;
+            if !least.is_finite() || (least - s).abs() > self.radius * per {
+                return Ok(None);
+            }
+            if moved.abs() <= 1e-3 * h {
+                break;
+            }
+        }
+        let deepest = side(least, v)?;
+        if moved.abs() > 1e-3 * h || deepest >= 0.0 || (least - s) * e.onward <= 0.0 {
+            return Ok(None);
+        }
+        let (inward, dv) = (1.0 - 2.0 * v, 1e-3);
+        let rate = (-3.0 * deepest + 4.0 * side(least, v + inward * dv)?
+            - side(least, v + 2.0 * inward * dv)?)
+            / (2.0 * dv);
+        if rate >= 0.0 {
+            return Ok(None);
+        }
+        let past = deepest / rate;
+        if !past.is_finite() || past >= 1.0 {
+            return Ok(None);
+        }
+        Ok(Some(past + (past * past + past).sqrt()))
+    }
+
     /// The rounding of a distance from the point `at` to a surface: of the point's coordinates,
     /// or of the ball's radius near the origin.
     fn rounding(&self, at: Point3) -> f64 {
@@ -4057,7 +4190,14 @@ fn extended_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
 /// step, or move the point further than the search could have left it short, `uv` stands.
 fn polished_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Vec2 {
     let inside = within_domain(n, uv) && !on_domain_edge(n, uv);
-    let start = n.eval(uv.x, uv.y);
+    let point = |at: Vec2| {
+        if within_domain(n, at) {
+            n.eval(at.x, at.y)
+        } else {
+            n.d1_by_polys(at.x, at.y).0
+        }
+    };
+    let start = point(uv);
     let mut at = uv;
     for _ in 0..4 {
         let [p, su, sv, suu, suv, svv] = n.d2(at.x, at.y);
@@ -4083,7 +4223,7 @@ fn polished_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Vec2 {
             break;
         }
     }
-    if n.eval(at.x, at.y).dist(start) > tol::LINEAR {
+    if point(at).dist(start) > tol::LINEAR {
         return uv;
     }
     at
@@ -4110,7 +4250,11 @@ fn within_domain(n: &NurbsSurface, uv: Vec2) -> bool {
 fn extended_foot_from(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
     let mut uv = uv;
     for _ in 0..40 {
-        let (p, su, sv) = n.d1(uv.x, uv.y);
+        let (p, su, sv) = if within_domain(n, uv) {
+            n.d1(uv.x, uv.y)
+        } else {
+            n.d1_by_polys(uv.x, uv.y)
+        };
         let r = q - p;
         let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
         let det = a * c - b * b;
@@ -4979,16 +5123,23 @@ struct Trim {
 /// There `s*` goes as the square root of `v`'s distance from that end, which no polynomial in `v`
 /// follows; in `t`, that distance growing as the square of `t`'s, it is smooth, and so is the trim
 /// curve.
+///
+/// Where the point crosses the end face twice close by at one end instead ([`Roll::near_touch`]),
+/// `s*` goes as the square root of `v`'s distance from where, a little past that end, it would
+/// only touch, and the second field is how far past it lies in `t`, `c`: `v` then grows from
+/// that end as `t·(t + 2c)/(1 + 2c)`, which makes the distance from the touch `(t + c)²/(1 + 2c)`.
+/// It is 0 where the point only touches.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Grade([bool; 2]);
+struct Grade([bool; 2], f64);
 
 impl Grade {
     /// The section's `v` at the curve's parameter `t`.
     fn v(self, t: f64) -> f64 {
+        let c = self.1;
         match self.0 {
             [false, false] => t,
-            [true, false] => t * t,
-            [false, true] => t * (2.0 - t),
+            [true, false] => t * (t + 2.0 * c) / (1.0 + 2.0 * c),
+            [false, true] => t * (2.0 + 2.0 * c - t) / (1.0 + 2.0 * c),
             [true, true] => t * t * (3.0 - 2.0 * t),
         }
     }
@@ -4996,10 +5147,11 @@ impl Grade {
     /// The curve's parameter at the section's `v`, the inverse of [`Grade::v`].
     fn t(self, v: f64) -> f64 {
         let v = v.clamp(0.0, 1.0);
+        let c = self.1;
         match self.0 {
             [false, false] => v,
-            [true, false] => v.sqrt(),
-            [false, true] => 1.0 - (1.0 - v).sqrt(),
+            [true, false] => (c * c + v * (1.0 + 2.0 * c)).sqrt() - c,
+            [false, true] => 1.0 - ((c * c + (1.0 - v) * (1.0 + 2.0 * c)).sqrt() - c),
             [true, true] => 0.5 - ((1.0 - 2.0 * v).asin() / 3.0).sin(),
         }
     }
@@ -5290,64 +5442,100 @@ fn fit_round_the_cylinder(
     Ok(None)
 }
 
+/// End `e`'s trim, fitted at each count in turn. Where it fits at none, and the section's point
+/// crosses the end face twice close by at one end of it ([`Roll::near_touch`]), it is fitted again
+/// closing up towards that end as [`Grade`] says.
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
+    let grade = |touch: [Option<f64>; 2]| Grade(touch.map(|t| t.is_some()), 0.0);
     let mut touch = [None; 2];
+    let mut ends = (from, from);
     for (i, &n) in SAMPLES.iter().enumerate() {
-        let mut samples = trim_samples(ctx, roll, e, from, touch, n)?;
+        let mut samples = trim_samples(ctx, roll, e, from, touch, grade(touch), n)?;
         // The first count's ends tell where the section's point only touches the end face; a
         // nearly tangent end face is trimmed through the side's crossing instead.
         if i == 0 && e.tangent.is_none() {
-            let ends = (samples[0].1, samples[n].1);
+            ends = (samples[0].1, samples[n].1);
             touch = [roll.touch_at(e, 0, ends.0)?, roll.touch_at(e, 1, ends.1)?];
             if touch != [None; 2] {
-                samples = trim_samples(ctx, roll, e, from, touch, n)?;
+                samples = trim_samples(ctx, roll, e, from, touch, grade(touch), n)?;
             }
         }
-        let grade = Grade(touch.map(|t| t.is_some()));
-        let pts = samples
-            .iter()
-            .map(|&(v, s)| roll.section(s, None)?.at(v))
-            .collect::<Result<Vec<_>>>()?;
-        let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-        let curve = BSpline::interpolate_at(&pts, &ts)?;
-        let mut worst = 0.0f64;
-        for (i, &(_, near)) in samples[..n].iter().enumerate() {
-            ctx.poll()?;
-            let t = (i as f64 + 0.5) / n as f64;
-            let v = grade.v(t);
-            let s = roll.trim_at(e, v, near)?;
-            let miss = if e.tangent.is_some() || grade != Grade::default() {
-                roll.trim_miss(e, v, s, curve.eval(t))?
-            } else {
-                curve.eval(t).dist(roll.section(s, None)?.at(v)?)
-            };
-            worst = worst.max(miss);
+        if let Some(trim) = fitted_trim(ctx, roll, e, samples, grade(touch))? {
+            return Ok(trim);
         }
-        if worst <= FIT * tol::LINEAR {
-            return Ok(Trim {
-                samples,
-                curve,
-                grade,
-            });
+    }
+    if e.tangent.is_none() && touch == [None; 2] {
+        // An end the point does not cross close by may lead its search where no section
+        // settles; that leaves the other end's near touch to stand.
+        let near_touch = |k: usize, s: f64| match roll.near_touch(e, k, s) {
+            Err(Error::Canceled) => Err(Error::Canceled),
+            Err(_) => Ok(None),
+            found => found,
+        };
+        let near = [near_touch(0, ends.0)?, near_touch(1, ends.1)?];
+        if let [Some(c), None] | [None, Some(c)] = near {
+            let grade = Grade(near.map(|c| c.is_some()), c);
+            for &n in &SAMPLES {
+                let samples = trim_samples(ctx, roll, e, from, touch, grade, n)?;
+                if let Some(trim) = fitted_trim(ctx, roll, e, samples, grade)? {
+                    return Ok(trim);
+                }
+            }
         }
     }
     unsupported("whose trim by its end face does not fit within the tolerance")
 }
 
+/// The curve through end `e`'s trim `samples`, spaced as `grade` says: `None` where it strays from
+/// the trim midway between them by more than [`FIT`] of the tolerance.
+fn fitted_trim(
+    ctx: &Ctx,
+    roll: &Roll,
+    e: &End,
+    samples: Vec<(f64, f64)>,
+    grade: Grade,
+) -> Result<Option<Trim>> {
+    let n = samples.len() - 1;
+    let pts = samples
+        .iter()
+        .map(|&(v, s)| roll.section(s, None)?.at(v))
+        .collect::<Result<Vec<_>>>()?;
+    let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    let curve = BSpline::interpolate_at(&pts, &ts)?;
+    let mut worst = 0.0f64;
+    for (i, &(_, near)) in samples[..n].iter().enumerate() {
+        ctx.poll()?;
+        let t = (i as f64 + 0.5) / n as f64;
+        let v = grade.v(t);
+        let s = roll.trim_at(e, v, near)?;
+        let miss = if e.tangent.is_some() || grade != Grade::default() {
+            roll.trim_miss(e, v, s, curve.eval(t))?
+        } else {
+            curve.eval(t).dist(roll.section(s, None)?.at(v)?)
+        };
+        worst = worst.max(miss);
+    }
+    Ok((worst <= FIT * tol::LINEAR).then_some(Trim {
+        samples,
+        curve,
+        grade,
+    }))
+}
+
 /// `n + 1` samples `(v, s*)` of end `e`'s trim, each sought from the last, the first from
-/// `from`: spaced as [`Grade`] says for the ends where `touch` holds the touch's `s*`
-/// ([`Roll::touch_at`]). Where one end touches, it takes that `s*`. Where both do, as a ball
-/// about the corner the two contacts end at touches them, the ends stay on the roots sought
-/// there: on the touches, one lies on the ball's seam, where the face has no single next edge.
+/// `from`, spaced as `grade` says. Where `touch` holds the touch's `s*` at one end
+/// ([`Roll::touch_at`]), that end takes it. Where both do, as a ball about the corner the two
+/// contacts end at touches them, the ends stay on the roots sought there: on the touches, one lies
+/// on the ball's seam, where the face has no single next edge.
 fn trim_samples(
     ctx: &Ctx,
     roll: &Roll,
     e: &End,
     from: f64,
     touch: [Option<f64>; 2],
+    grade: Grade,
     n: usize,
 ) -> Result<Vec<(f64, f64)>> {
-    let grade = Grade(touch.map(|t| t.is_some()));
     let mut samples = Vec::with_capacity(n + 1);
     let mut last = from;
     for i in 0..=n {
@@ -7545,15 +7733,24 @@ fn rolled(
         return tool::solid(ctx, &roll, &segments, names, spec);
     }
 
+    // A trim that lies along a bound's arc, as where an end face stands square to a chain run on
+    // straight and cut at its end, is that arc: the blend ends on the trim's edges there, and
+    // nothing past the bound is kept, though the trim may lie within the tolerance beyond it.
+    let along = |t: &Trim, b: f64| t.samples.iter().all(|&(_, s)| close(s, b));
     // Where each segment is kept: `s` from `lower(v)` to `upper(v)`.
     let start_trim = end_index(&ends, true).map(|ti| &trims[ti]);
     let end_trim = end_index(&ends, false).map(|ti| &trims[ti]);
+    let bound_along = |t: &Trim| bounds.iter().copied().find(|&b| along(t, b));
+    let kept_from = start_trim
+        .and_then(bound_along)
+        .unwrap_or(f64::NEG_INFINITY);
+    let kept_to = end_trim.and_then(bound_along).unwrap_or(f64::INFINITY);
     let lower = |j: usize, v: f64| match start_trim {
-        Some(t) => segments[j].a.max(t.s_at(v)),
+        Some(t) => segments[j].a.max(t.s_at(v)).max(kept_from),
         None => segments[j].a,
     };
     let upper = |j: usize, v: f64| match end_trim {
-        Some(t) => segments[j].b.min(t.s_at(v)),
+        Some(t) => segments[j].b.min(t.s_at(v)).min(kept_to),
         None => segments[j].b,
     };
     let alive: Vec<bool> = (0..m)
@@ -7566,6 +7763,81 @@ fn rolled(
     gone.extend(ends.iter().map(|e| e.vertex));
     gone.extend(dropped_vertices.iter().copied());
     gone.extend(hops.iter().map(|h| h.vertex));
+    // On a torus pierced by this chain alone, both chart seams can
+    // move. Put the new chart centre on the contact so a strip passing
+    // over the old seam crossing leaves one inner loop.
+    let mut charts = HashMap::default();
+    if closed && roll.slides.is_empty() && roll.rims.is_empty() {
+        for (k, &f) in segments[0].face.iter().enumerate() {
+            let Surface::Torus(t) = &body.face(f).surface else {
+                continue;
+            };
+            if t.major <= t.minor
+                || body.face(f).reversed
+                || !segments.iter().all(|s| s.face[k] == f)
+            {
+                continue;
+            }
+            let mut seams = BTreeSet::new();
+            let only_chain = body
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&l| &body.lp(l).coedges)
+                .all(|&c| {
+                    let e = body.coedge(c).edge;
+                    if chain_edges.contains(&e) {
+                        return true;
+                    }
+                    seams.insert(e);
+                    matches!(
+                        body.edge_uses(e),
+                        &[a, b] if body.coedge_face(a) == body.coedge_face(b)
+                    )
+                });
+            // Leave the old chart in place unless a contact passes
+            // the far end of a seam along its circle.
+            let mut past = false;
+            for i in 0..inner {
+                if let (Some(j), Some(s)) = (&roll.joints[i][k], crossing[i][k])
+                    && seams.contains(&j.edge)
+                {
+                    let edge = body.edge(j.edge);
+                    let Some(Curve::Circle(c)) = &edge.curve else {
+                        continue;
+                    };
+                    let starts = edge.start == vertices[i];
+                    let p = roll.section(s, None)?.contact[k];
+                    let q = body
+                        .vertex(if starts { edge.end } else { edge.start })
+                        .point;
+                    let forward = c.frame.z.cross(q - c.frame.origin);
+                    let sign = if starts { 1. } else { -1. };
+                    past |= (p - q).dot(forward) * sign > tol::LINEAR * c.radius
+                        && edge.range.1 - edge.range.0 < PI;
+                }
+            }
+            if !only_chain || !past {
+                continue;
+            }
+            let mid = body
+                .face(f)
+                .surface
+                .project(roll.section(bounds[0], None)?.contact[k]);
+            let corner = mid - Vec2::new(PI, PI);
+            if !matches!(
+                face_domain(body, f).locate(body.face(f).surface.eval(corner.x, corner.y)),
+                Where::Inside(_)
+            ) {
+                continue;
+            }
+            for e in seams {
+                dropped_edges.insert(e);
+                gone.extend([body.edge(e).start, body.edge(e).end]);
+            }
+            charts.insert(f, (k, corner));
+        }
+    }
     let mut vmap: Vec<Option<VertexId>> = vec![None; body.vertex_ids().count()];
     for w in body.vertex_ids() {
         if !gone.contains(&w) {
@@ -7637,6 +7909,9 @@ fn rolled(
     for (ti, t) in trims.iter().enumerate() {
         let mut vs = vec![0.0, 1.0];
         for (bi, &b) in bounds.iter().enumerate() {
+            if along(t, b) {
+                continue;
+            }
             for w in t.samples.windows(2) {
                 let ((v0, s0), (v1, s1)) = (w[0], w[1]);
                 if (s0 - b) * (s1 - b) < 0.0 {
@@ -7674,6 +7949,9 @@ fn rolled(
     // parameter curve on that segment's surface is known: the segment is kept with the arc.
     let mut arcs: Vec<Vec<Arc>> = vec![Vec::new(); bounds.len()];
     for (bi, &b) in bounds.iter().enumerate() {
+        if trims.iter().any(|t| along(t, b)) {
+            continue;
+        }
         let owner = (0..m).find_map(|j| {
             let sg = &segments[j];
             let s = [sg.a, sg.b].into_iter().find(|&s| close(s, b))?;
@@ -8092,12 +8370,31 @@ fn rolled(
                 });
                 // A seam the contact crosses at its far end, as at a sphere's pole, has its face
                 // on both sides: it goes, and the face closes over where it was. A seam cut back
-                // to its end for any other reason, as where the contact runs into a hole the seam
-                // ends on, is refused like any other edge.
+                // to the vertex of a rim ridden through it also goes: both
+                // sides of that rim are stitched afresh, with the riding
+                // contact already sharing the rim vertex.
                 let seam = matches!(body.edge_uses(e), &[a, b] if body.coedge_face(a) == body.coedge_face(b));
+                let ridden_through = |w: VertexId| {
+                    let Some(v) = vmap[w.index()] else {
+                        return false;
+                    };
+                    let mut incident = 0;
+                    for (j, pair) in ridden.iter().enumerate() {
+                        for (k, ri) in pair.iter().enumerate() {
+                            if let Some(ri) = ri
+                                && let Some(edge) = pieces[j][k]
+                                && body.coedge_face(body.edge_uses(e)[0]) == roll.rims[*ri].own
+                            {
+                                let x = out.edge(edge);
+                                incident += usize::from(x.start == v) + usize::from(x.end == v);
+                            }
+                        }
+                    }
+                    incident == 2
+                };
                 if let Some((p, w)) = other
-                    && (faces_go || seam && seam_ends.contains(&w))
                     && p.dist(body.vertex(w).point) <= tol::LINEAR
+                    && (faces_go || seam && (seam_ends.contains(&w) || ridden_through(w)))
                 {
                     dropped_edges.insert(e);
                     continue;
@@ -8206,6 +8503,63 @@ fn rolled(
             });
             *hint = Some(face.surface.project_near(out.vertex(to).point, end_uv));
         };
+        if let Some(&(k, corner)) = charts.get(&f) {
+            let Surface::Torus(t) = &face.surface else {
+                unreachable!()
+            };
+            let id = made(&mut out);
+            let (u, v) = (corner.x, corner.y);
+            let tip = out.add_vertex(face.surface.eval(u, v));
+            let radial = t.frame.radial(u);
+            let circle = |out: &mut Brep, frame, radius| {
+                out.add_edge(Curve::Circle(Circle { frame, radius }), (0., TAU), tip, tip)
+            };
+            let a = circle(
+                &mut out,
+                Frame::new(
+                    t.frame.origin + t.frame.z * (t.minor * v.sin()),
+                    t.frame.z,
+                    radial,
+                )?,
+                t.major + t.minor * v.cos(),
+            );
+            let b = circle(
+                &mut out,
+                Frame::new(
+                    t.frame.origin + radial * t.major,
+                    radial.cross(t.frame.z),
+                    radial * v.cos() + t.frame.z * v.sin(),
+                )?,
+                t.minor,
+            );
+            let x = Vec2::new(1., 0.);
+            let y = Vec2::new(0., 1.);
+            let side = |edge, reversed, origin, dir| CoedgeSpec {
+                edge,
+                reversed,
+                pcurve: PCurve::Affine { origin, dir },
+            };
+            out.add_loop(
+                id,
+                vec![
+                    side(a, false, corner, x),
+                    side(b, false, corner + x * TAU, y),
+                    side(a, true, corner + y * TAU, x),
+                    side(b, true, corner, y),
+                ],
+            );
+            let mut specs = Vec::new();
+            let mut hint = Some(corner + Vec2::new(PI, PI));
+            for i in 0..m {
+                let Some(e) = pieces[if k == 0 { i } else { m - 1 - i }][k] else {
+                    return unsupported("with an incomplete torus contact");
+                };
+                push_new(&mut specs, &mut hint, &out, e, k == 1);
+            }
+            out.add_loop(id, specs);
+            fmap[f.index()] = Some(id);
+            continue;
+        }
         if stitched.contains(&f) {
             // A face a slide's edge or a ridden rim is split on: its loops are walked afresh from
             // every edge it keeps or gains, each with the body's coedge it copies, by the
@@ -8342,6 +8696,22 @@ fn rolled(
                 for i in lp {
                     let (e, reversed, old) = parts[i];
                     match old {
+                        // A retained part of a ridden rim can begin a
+                        // full turn from the original edge's seed. Follow
+                        // the part itself from the preceding contact.
+                        Some(c)
+                            if split.contains_key(&body.coedge(c).edge)
+                                && face.surface.u_period().is_some() =>
+                        {
+                            if hint.is_none() {
+                                let range = out.edge(e).range;
+                                hint = Some(
+                                    body.coedge_uvs(c, &[if reversed { range.1 } else { range.0 }])
+                                        [0],
+                                );
+                            }
+                            push_new(&mut specs, &mut hint, &out, e, reversed);
+                        }
                         Some(c) => push_old(&mut specs, &mut hint, &out, c, e),
                         None => push_new(&mut specs, &mut hint, &out, e, reversed),
                     }
@@ -8623,7 +8993,7 @@ fn rolled(
                     let x = out.edge(e);
                     let mid = trims[ti].grade.v(0.5 * (x.range.0 + x.range.1));
                     let s = trims[ti].s_at(mid);
-                    if s > sg.a + 1e-9 && s < sg.b - 1e-9 {
+                    if (s > sg.a + 1e-9 && s < sg.b - 1e-9) || along(&trims[ti], b_here) {
                         parts.push((v0, on_face(e, !at_start, Vec2::new(s, mid), out)));
                     }
                 }
@@ -9260,6 +9630,39 @@ fn rim_nearest(c: &Curve, points: &[(f64, Point3)], p: Point3, range: (f64, f64)
     t
 }
 
+// A fitted intersection can follow the edge within tolerance while its
+// tangent moves the nearest point too far for a smooth rolling path.
+// Solve the two cylinder equations and (p-q)·(a×b)=0 together, where
+// a and b are the radial vectors and their derivatives are projections.
+fn cylinder_rim_foot(
+    a: &crate::geom::Cylinder,
+    b: &crate::geom::Cylinder,
+    q: Point3,
+    mut p: Point3,
+) -> Option<(Point3, Vec3)> {
+    let flat = |v: Vec3, z: Vec3| v - z * v.dot(z);
+    for _ in 0..8 {
+        let u = flat(p - a.frame.origin, a.frame.z);
+        let v = flat(p - b.frame.origin, b.frame.z);
+        let t = u.cross(v);
+        let d = p - q;
+        let row = t + flat(v.cross(d), a.frame.z) + flat(d.cross(u), b.frame.z);
+        let step = solve3(
+            [u, v, row],
+            [
+                (u.dot(u) - a.radius * a.radius) * 0.5,
+                (v.dot(v) - b.radius * b.radius) * 0.5,
+                d.dot(t),
+            ],
+        )?;
+        if step.norm() <= SETTLED {
+            return Some((p, t));
+        }
+        p -= step;
+    }
+    None
+}
+
 /// The junctions each side's contact passes by way of a far face rather than crossing: two
 /// slides of side `k` onto one far face, each crossed once (`slid`), from the junction's two
 /// faces, whose edges share an end that the junction's edge, a chain vertex's, also ends on. The
@@ -9557,6 +9960,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bevel_and_round_run_past_short_end_spans() {
+        // The same height curve across the slab at either end, with its
+        // first two columns level so the end section lies in the side.
+        let knots = [0., 0., 0., 0., 0.0001, 0.5, 0.9999, 1., 1., 1., 1.];
+        let rows = [0., 0., 0.0001, 0.99980002, 0.0001, 0., 0.]
+            .map(|h| vec![5. + h, 6.5 + h, 7. + h, 6.5 + h]);
+        let body = slab_of(&knots, &rows);
+        let bevel = crate::blend::chamfer(&body, &[("s.top", "s.front")], 1., "r").unwrap();
+        let round = rounded(&body, 1., None).unwrap();
+        for (b, is_bevel) in [(&bevel, true), (&round, false)] {
+            assert!(check::check(b).is_empty());
+            for x in [0., 20.] {
+                let contacts: Vec<_> = b
+                    .vertex_ids()
+                    .map(|v| b.vertex(v).point)
+                    .filter(|p| (p.x - x).abs() < tol::LINEAR && p.y < 2. && p.z > 0.)
+                    .collect();
+                assert_eq!(contacts.len(), 2);
+                if is_bevel {
+                    for p in contacts {
+                        assert!((p.dist(Vec3::new(x, 0., 5.)) - 1.).abs() < tol::LINEAR);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_round_along_an_open_spline_edge_runs_on_its_curve_to_each_trim_in_one_face() {
         // A slab whose top is a bicubic Bézier dome, its edge on the front rounded 1. Run on along
         // the edge's own cubic past each side, the sections turn smoothly through the ends, and
@@ -9585,26 +10016,23 @@ mod tests {
     }
 
     #[test]
-    fn a_round_on_a_top_level_across_runs_on_its_curve_where_straight_does_not_check() {
+    fn a_round_on_a_top_level_across_runs_on_its_curve_or_straight_to_the_same_solid() {
         // A Bézier slab whose top does not vary across, its front edge's heights 10, 10, 10, 40,
         // rounded 1. Run on along the edge's cubic, the round is one face to each trim, the slab's
-        // six faces and it. Run on straight with the ends cut, as before, the pieces past the cuts
-        // leave an edge with one face on it, so the solid fails the checker and the round refused.
+        // six faces and it. Run on straight with the ends cut, the side at x = 0, square to the
+        // edge there, trims the round along the cut, and the round ends on that trim: the same
+        // faces, and the same material to within the fit.
         let rows: Vec<Vec<f64>> = [10.0, 10.0, 10.0, 40.0].map(|h| vec![h; 4]).to_vec();
         let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
         let made = rounded(&body, 1.0, None).unwrap();
         assert!(check::check(&made).is_empty());
         assert_eq!(counts(&made), (1, 7, 15, 10));
         assert!(made == rounded(&body, 1.0, Some(Past::Curve)).unwrap());
-        match rounded(&body, 1.0, Some(Past::Straight)) {
-            Err(Error::Unsupported(m)) => {
-                assert!(
-                    m.contains("does not check") && m.contains("used by 1 coedges"),
-                    "{m}"
-                )
-            }
-            other => panic!("straight: {:?}", other.map(|b| counts(&b))),
-        }
+        let straight = rounded(&body, 1.0, Some(Past::Straight)).unwrap();
+        assert!(check::check(&straight).is_empty());
+        assert_eq!(counts(&straight), (1, 7, 15, 10));
+        let (a, b) = (measure::volume(&made), measure::volume(&straight));
+        assert!((a - b).abs() < 1e-6, "{a} against {b}");
     }
 
     #[test]

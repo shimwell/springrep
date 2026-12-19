@@ -90,6 +90,157 @@ fn a_straight_blend_refuses_to_run_past_a_hollow_its_section_misses() {
 }
 
 #[test]
+fn a_chamfer_filling_under_a_boss_cap_refuses_to_run_past_its_rim() {
+    // A cylinder of radius 4 along y from y = 5, its axis at x = 17 and z = h, stands 1 mm out of
+    // the block's side x = 20, and its cap meets that side along a line. A chamfer of setback d
+    // there fills x − 20 + 5 − y ≤ d out to the cylinder continued past the cap: at t = x − 17,
+    // within s = √(16 − t²) of z = h. Past d = 1 its contact on the cap misses the cap's rim.
+    let r: f64 = 4.0;
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    let filled = |h: f64, seam: Vec3, d: f64| {
+        let at = Frame::new(Point3::new(17.0, 5.0, h), Vec3::Y, seam).unwrap();
+        let boss = primitive::cylinder(&at, r, 10.0, "t").unwrap();
+        let body = boolean::union(&base, &boss).unwrap();
+        let edge = measure::edge_at(&body, Point3::new(20.0, 5.0, h - 1.0))
+            .unwrap()
+            .0;
+        chamfer_edges(&body, &[edge], d, "c")
+            .map(|out| (measure::volume(&out) - measure::volume(&body), out))
+    };
+    // ∫(d + 3 − t)·s dt.
+    let s = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let m = |t: f64| (r * r - t * t).powf(1.5) / 3.0;
+    let f = |d: f64, t: f64| (d + 3.0) * s(t) + m(t);
+    let d = 2.5;
+
+    // With h = 5 the edge ends on the cylinder at both ends, and the fill lies within s of z = 5.
+    let (got, out) = filled(5.0, -Vec3::X, d).unwrap();
+    let want = 2.0 * (f(d, 4.0) - f(d, 3.0));
+    assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+
+    // With h = 8 the edge runs up from the cylinder to the block's top, which the fill stops on
+    // where 8 + s passes it, for t < √12. The seam at x = 21 splits the cap's rim there, and the
+    // strip runs over the arc past it.
+    let (got, out) = filled(8.0, Vec3::X, d).unwrap();
+    let k = 12.0_f64.sqrt();
+    let want = 2.0 * f(d, 4.0) - f(d, 3.0) - f(d, k) + 2.0 * (d + 3.0) * (k - 3.0) - (k * k - 9.0);
+    assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+
+    // With the seam at x = 13 the cap's rim runs from the vertex back past the strip in one edge.
+    for d in [1.5, 2.5] {
+        assert!(
+            matches!(filled(8.0, -Vec3::X, d), Err(Error::Unsupported(_))),
+            "d {d}"
+        );
+    }
+
+    // A cone and a cylinder tilted across the block's front corner, each with its cap's rim
+    // within 2.5 of where the cap meets the block's side.
+    let tilted = |c: Vec3, axis: Vec3| {
+        let n = axis.unit().unwrap();
+        Frame::from_axis(c - n * 15.0, n).unwrap()
+    };
+    let f = tilted(
+        Vec3::new(3.7269228647515096, 8.875110552995094, 4.5647081050145),
+        Vec3::new(-0.30968177494242677, 0.675552462098763, 0.20776478523199327),
+    );
+    let g = tilted(
+        Vec3::new(7.041957221462653, 16.555875509784578, 7.798931600620369),
+        Vec3::new(-0.4511816157009374, 0.5466164446063686, 0.29085004173412266),
+    );
+    for (boss, y, z) in [
+        (
+            primitive::cone(&f, 11.350441249632585, 10.781262438588488, 30.0, "t"),
+            0.294392,
+            1.010139,
+        ),
+        (
+            primitive::cylinder(&g, 6.874042826071718, 30.0, "t"),
+            8.36052,
+            3.790907,
+        ),
+    ] {
+        let body = boolean::union(&base, &boss.unwrap()).unwrap();
+        let edge = measure::edge_at(&body, Point3::new(20.0, y, z)).unwrap().0;
+        assert!(matches!(
+            chamfer_edges(&body, &[edge], 2.5, "c"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn a_chamfer_filling_under_a_boss_cap_is_trimmed_back_to_the_plane_through_the_axis() {
+    // As above, with a cylinder of radius r whose axis lies at x = 20 − c and z = h: at
+    // t = x − 20 + c the fill lies within s = √(r² − t²) of z = h, below the block's top at z = 10.
+    // Each plane through the axis lies farther behind its vertex than the chamfer reaches past it,
+    // and the cylinder ends the fill all along the edge.
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    for (r, c, h, d) in [
+        (4.0_f64, 3.0, 5.0, 1.05),
+        (10.0, 9.0, 5.0, 1.5),
+        (10.0, 9.0, 10.0, 1.5),
+        (50.0, 49.5, 13.0, 1.0),
+    ] {
+        // ∫(d + c − t)·s dt and ∫(d + c − t) dt.
+        let fs = |t: f64| {
+            (d + c) * (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0
+                + (r * r - t * t).powf(1.5) / 3.0
+        };
+        let fl = |t: f64| (d + c) * t - t * t / 2.0;
+        // With the axis below the top, h + s stays below it and the edge ends on the cylinder at
+        // both ends. Otherwise the fill runs from h − s up to the top while h − s lies below it.
+        let e = 10.0 - h;
+        let want = if e > 0.0 {
+            2.0 * (fs(r) - fs(c))
+        } else {
+            let k = (r * r - e * e).sqrt();
+            fs(k) - fs(c) + e * (fl(k) - fl(c))
+        };
+        let foot = h - (r * r - c * c).sqrt();
+        for seam in [Vec3::X, -Vec3::X] {
+            let at = Frame::new(Point3::new(20.0 - c, 5.0, h), Vec3::Y, seam).unwrap();
+            let boss = primitive::cylinder(&at, r, 10.0, "t").unwrap();
+            let body = boolean::union(&base, &boss).unwrap();
+            let mid = Point3::new(20.0, 5.0, (foot + h.min(10.0)) / 2.0);
+            let edge = measure::edge_at(&body, mid).unwrap().0;
+            let out = chamfer_edges(&body, &[edge], d, "c").unwrap();
+            let got = measure::volume(&out) - measure::volume(&body);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "r {r}, h {h}, seam {seam:?}: added {got}, want {want}"
+            );
+            assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        }
+    }
+}
+
+#[test]
+fn a_blend_on_the_cap_of_a_steep_cone_still_ends_on_it_short_of_the_apex() {
+    // A cone of radius 10 along y from y = 5, narrowing at 45° to radius 1 at y = 14, its axis at
+    // x = 15 and z = 10. Its cap crosses the block's side x = 20 along a chord whose ends lie
+    // √75 either side of the plane through the axis, and blends of either kind on that chord,
+    // filled at the union or cut at the intersection, reach the cone well short of its apex.
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "b").unwrap();
+    let at = Frame::new(Point3::new(15.0, 5.0, 10.0), Vec3::Y, -Vec3::X).unwrap();
+    let boss = primitive::cone(&at, 10.0, 1.0, 9.0, "t").unwrap();
+    for body in [
+        boolean::union(&base, &boss).unwrap(),
+        boolean::intersection(&base, &boss).unwrap(),
+    ] {
+        let edge = measure::edge_at(&body, Point3::new(20.0, 5.0, 10.0))
+            .unwrap()
+            .0;
+        for blend in [chamfer_edges, fillet_edges] {
+            let out = blend(&body, &[edge], 0.5, "c").unwrap();
+            assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        }
+    }
+}
+
+#[test]
 fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
     let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
 
@@ -1002,6 +1153,106 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twi
     }
 }
 
+/// A quarter disc of radius 10, 6 high, its rim the circle's arc or the rational quadratic,
+/// standing on a 4 high slab, less an upright hole of radius `rho` about (10, 0).
+fn boss_by_a_hole(spline: bool, rho: f64) -> Brep {
+    let slab = extrude(
+        &Profile::rect(Vec2::new(15.0, 15.0), 30.0, 30.0),
+        &Frame::WORLD,
+        4.0,
+        "b",
+    )
+    .unwrap();
+    let mut disc = quarter_disc(10.0, 6.0, spline);
+    disc.transform(&Transform::translation(Vec3::Z * 4.0));
+    let frame = Frame::WORLD.translated(-Vec3::Z);
+    let circle = Profile::circle(Vec2::new(10.0, 0.0), 2.0 * rho);
+    let hole = extrude(&circle, &frame, 12.0, "h").unwrap();
+    boolean::difference(&boolean::union(&slab, &disc).unwrap(), &hole).unwrap()
+}
+
+/// The angle round the origin the hole of radius `rho` about (10, 0) leaves of the quarter
+/// circle of radius `q` about it.
+fn left_by_the_hole(q: f64, rho: f64) -> f64 {
+    PI / 2.0 - ((q * q + 100.0 - rho * rho) / (20.0 * q)).acos()
+}
+
+#[test]
+fn bevels_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
+    // The boss of radius 10 on its slab, less a hole of radius ρ a little over 1 about (10, 0),
+    // built and read back from STEP. Bevelled by 1 along the boss's top rim, the top contact, the
+    // circle of radius 9, crosses the hole twice close by (9, 0); along its foot, the contact on
+    // the slab, the circle of radius 11, crosses it twice close by (11, 0). At radius q the angle
+    // the hole leaves is A(q) = π/2 − acos((q² + 100 − ρ²)/(20q)), and the bevel is
+    // 1 − |q − 10| deep: the rim's takes `∫ q·A(q)·(q − 9) dq` over 9 to 10, and the foot's adds
+    // `∫ q·A(q)·(11 − q) dq` over 10 to 11, integrated in q = 10 ∓ (1 − t²), which eases the
+    // crossings' near touch. The fit holds each bevel to a tenth of the tolerance, so the volume
+    // to that times the bevel's area.
+    let mid = FRAC_1_SQRT_2 * 10.0;
+    for rho in [1.0 + 1e-7, 1.0 + 1e-6, 1.0 + 1e-3, 1.1] {
+        let rim = |t: f64| {
+            let q = 9.0 + t * t;
+            q * left_by_the_hole(q, rho) * t * t * 2.0 * t
+        };
+        let foot = |t: f64| {
+            let q = 11.0 - t * t;
+            q * left_by_the_hole(q, rho) * t * t * 2.0 * t
+        };
+        let rim = adaptive_simpson(&rim, 0.0, 1.0, 1e-13);
+        let foot = -adaptive_simpson(&foot, 0.0, 1.0, 1e-13);
+        for (spline, kind) in [(false, "arc"), (true, "rational quadratic")] {
+            let body = boss_by_a_hole(spline, rho);
+            for (name, z, want, area) in [("rim", 10.0, rim, 9.5), ("foot", 4.0, foot, 10.5)] {
+                let what = format!("{kind} ρ {rho} {name}");
+                let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * area;
+                for got in bevelled(&body, Point3::new(mid, mid, z), 1.0, true, &what) {
+                    assert!(
+                        (got - want).abs() < allowed,
+                        "{what}: removed {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounds_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
+    // The same bosses rounded by 1 along their rim and foot. The rim's round has its centres on
+    // the circle of radius 9 at height 9, and at radius q = 9 + sin φ takes 1 − cos φ off the
+    // top; the foot's has them on the circle of radius 11 at height 5, and at q = 11 − sin φ adds
+    // 1 − cos φ to the slab. So each takes or adds `∫ q·A(q)·(1 − cos φ)·cos φ dφ` over a
+    // quarter turn, integrated in φ = πt²/2, which eases the crossings' near touch at φ = 0.
+    let mid = FRAC_1_SQRT_2 * 10.0;
+    for rho in [1.0 + 1e-6, 1.0 + 1e-3] {
+        let round = |from: f64, way: f64| {
+            let f = |t: f64| {
+                let phi = PI / 2.0 * t * t;
+                let q = from + way * phi.sin();
+                q * left_by_the_hole(q, rho) * (1.0 - phi.cos()) * phi.cos() * PI * t
+            };
+            adaptive_simpson(&f, 0.0, 1.0, 1e-13)
+        };
+        let (rim, foot) = (round(9.0, 1.0), -round(11.0, -1.0));
+        for (spline, kind) in [(false, "arc"), (true, "rational quadratic")] {
+            let body = boss_by_a_hole(spline, rho);
+            for (name, z, want, area) in [("rim", 10.0, rim, 9.5), ("foot", 4.0, foot, 10.5)] {
+                let what = format!("{kind} ρ {rho} {name}");
+                let edge = measure::edge_at(&body, Point3::new(mid, mid, z)).unwrap().0;
+                let out = fillet_edges(&body, &[edge], 1.0, "f")
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(check::check(&out).is_empty(), "{what}");
+                let got = measure::volume(&body) - measure::volume(&out);
+                let allowed = 0.1 * tol::LINEAR * PI / 2.0 * PI / 2.0 * area;
+                assert!(
+                    (got - want).abs() < allowed,
+                    "{what}: removed {got}, want {want}"
+                );
+            }
+        }
+    }
+}
+
 /// A plate on `frame` whose straight rim, `len` long up to the origin, turns `kink` away from the
 /// plate into a hollow of radius `r`, and the hollow's centre.
 fn rim_into_a_hollow(frame: &Frame, kink: f64, r: f64, len: f64) -> (Brep, Vec2) {
@@ -1071,4 +1322,114 @@ fn a_straight_bevel_turned_across_the_trim_ends_on_the_hollow_alike() {
     let x = Vec3::new(1.0, 1.0, 0.0);
     let frame = Frame::new(Point3::ZERO, Vec3::Z, x).unwrap();
     bevels_into_hollows(&frame, &[(30.0, 15.0, 20.0, 2.0), (6.0, 100.0, 30.0, 0.51)]);
+}
+
+/// A quarter disc of radius 10, 12 high, grooved across its top by a cylinder of radius 7 along
+/// x whose axis lies 18 up over y = 0, the volume left once the groove's edge on the round wall
+/// is filleted `r`. A ball touching the wall from inside and the groove from outside has its
+/// centre at y = t at `C = (√(a² − t²), t, 18 − √(b² − t²))`, with `a = 10 − r` and `b = 7 + r`,
+/// out to `t = √(b² − 36)`, where its wall contact reaches the top.
+///
+/// By the divergence theorem the volume is `∮ x·n_x dA`, and only the wall and the fillet add to
+/// it. The wall at angle ψ is kept up to the wall contact there, `t = a·sin ψ`, and to the top
+/// past where that reaches it. The fillet at `t` is the shorter arc of the ball from
+/// `u₀ = (C_x, t, 0)/a` to `u₁ = (0, −t, 18 − C_z)/b`, the angle φ apart, in the plane square to
+/// `C′`; at `u` its area element is `r·φ·(|C′| − r·u·C″/|C′|) dθ dt`. It is kept below the top,
+/// where `sin θφ ≤ k = (12 − C_z)·sin φ/(r·u₁_z)`: θ up to `asin k/φ`, and from `(π − asin k)/φ`.
+/// The integral over `t` is split where `k` comes down to 1 and where the groove contact
+/// reaches the top, `t = b·√13/7`.
+fn grooved_and_filleted(r: f64) -> f64 {
+    let (a, b) = (10.0 - r, 7.0 + r);
+    let end = (b * b - 36.0).sqrt();
+    let reach = (end / a).asin();
+    let wall = adaptive_simpson(
+        &|p: f64| 100.0 * p.cos().powi(2) * (18.0 - (b * b - (a * p.sin()).powi(2)).sqrt()),
+        0.0,
+        reach,
+        1e-12,
+    ) + 600.0 * (PI / 2.0 - reach - reach.sin() * reach.cos());
+    let ball = |t: f64| {
+        let (cx, d) = ((a * a - t * t).sqrt(), (b * b - t * t).sqrt());
+        let (u0, u1) = (Vec3::new(cx / a, t / a, 0.0), Vec3::new(0.0, -t / b, d / b));
+        let phi = u0.dot(u1).acos();
+        let k = (d - 6.0) * phi.sin() / (r * u1.z);
+        (cx, d, u0, u1, phi, k)
+    };
+    let arc = |t: f64, from: f64, to: f64| {
+        let (cx, d, u0, u1, phi, _) = ball(t);
+        let speed = Vec3::new(-t / cx, 1.0, t / d).norm();
+        let bend = Vec3::new(-a * a / cx.powi(3), 0.0, b * b / d.powi(3));
+        let along = |th: f64| {
+            let u = (u0 * ((1.0 - th) * phi).sin() + u1 * (th * phi).sin()) / phi.sin();
+            (cx + r * u.x) * u.x * r * phi * (speed - r * u.dot(bend) / speed)
+        };
+        adaptive_simpson(&along, from, to, 1e-13)
+    };
+    let kept = |t: f64| {
+        let (.., phi, k) = ball(t);
+        if k >= 1.0 {
+            return arc(t, 0.0, 1.0);
+        }
+        let past = (PI - k.asin()) / phi;
+        arc(t, 0.0, k.asin() / phi) + if past < 1.0 { arc(t, past, 1.0) } else { 0.0 }
+    };
+    let top = b * 13f64.sqrt() / 7.0;
+    let (mut lo, mut hi) = (0.0, top);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if ball(mid).5 >= 1.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let sweep = [(0.0, lo), (lo, top), (top, end)]
+        .into_iter()
+        .map(|(p, q)| adaptive_simpson(&kept, p, q, 1e-11))
+        .sum::<f64>();
+    wall + sweep
+}
+
+#[test]
+fn a_fillet_where_a_groove_meets_a_round_wall_runs_on_to_the_top_past_the_groove() {
+    // From 2.31 the balls do not settle run on along the edge's curve, which turns back 7 across,
+    // and the fillet runs on straight instead, cut at both ends of the edge: at the one on the
+    // plane y = 0, square to the edge, the plane trims it along that cut. Turned 30° about x, the
+    // trim lies only within the tolerance of the cut, a little past it here and short of it
+    // there: the round ends on it all the same, one edge shared with the plane.
+    let turn = Transform::rotation(Point3::ZERO, Vec3::X, PI / 6.0);
+    for turned in [false, true] {
+        let mut disc = quarter_disc(10.0, 12.0, false);
+        let at = Frame::new(Point3::new(-2.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let mut groove =
+            extrude(&Profile::circle(Vec2::new(0.0, 18.0), 14.0), &at, 20.0, "g").unwrap();
+        let mut on_edge = Point3::new(96f64.sqrt(), 2.0, 18.0 - 45f64.sqrt());
+        if turned {
+            disc.transform(&turn);
+            groove.transform(&turn);
+            on_edge = turn.point(on_edge);
+        }
+        let body = boolean::difference(&disc, &groove).unwrap();
+        let edge = measure::edge_at(&body, on_edge).unwrap().0;
+        for r in [2.3, 2.4, 2.5] {
+            let out = fillet_edges(&body, &[edge], r, "f")
+                .unwrap_or_else(|e| panic!("{turned} {r}: {e}"));
+            assert!(
+                check::check(&out).is_empty(),
+                "{turned} {r}: {:?}",
+                check::check(&out)
+            );
+            // The disc's six faces and the round, whole or cut at the edge's end on the top.
+            let counts = (out.face_count(), out.edge_ids().count());
+            assert!(
+                matches!(counts, (7, 15) | (8, 18)),
+                "{turned} {r}: {counts:?}"
+            );
+            let (got, want) = (measure::volume(&out), grooved_and_filleted(r));
+            assert!(
+                (got - want).abs() < 1e-7,
+                "{turned} {r}: {got}, want {want}"
+            );
+        }
+    }
 }

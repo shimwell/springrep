@@ -511,7 +511,7 @@ fn ring_section_blends_refuse_what_they_cannot_build() {
     refused(fillet_conic(&holed, &[rim], 7.5, 0.5, "k"), "runs past");
     assert!(fillet_conic(&holed, &[rim], 6.5, 0.5, "k").is_ok());
     // On the ball's rim, a conic so full it is flatter at its contact than the sphere it leaves
-    // would pass outside the sphere there; and a G2 section, flat at its ends, would too.
+    // would pass outside the sphere there.
     let ball = sphere(&Frame::WORLD, 5.0, "s").unwrap();
     let above = Frame::new(Point3::new(-10.0, -10.0, 3.0), Vec3::Z, Vec3::X).unwrap();
     let cut = difference(
@@ -521,8 +521,34 @@ fn ring_section_blends_refuse_what_they_cannot_build() {
     .unwrap();
     let rim = edge(&cut, Point3::new(4.0, 0.0, 3.0));
     refused(fillet_conic(&cut, &[rim], 2.0, 0.95, "k"), "leaves a face");
-    match fillet_g2(&cut, &[rim], 0.5, 0.6, "k") {
-        Err(Error::Unsupported(m)) => assert!(m.contains("other than a conic"), "{m}"),
-        other => panic!("{:?}", other.map(|b| measure::volume(&b))),
-    }
+    // A G2 section must instead bend with the sphere at that end.
+    // Its sizing ball's centre is on the radius 4.5 sphere at z = 2.5.
+    let out = fillet_g2(&cut, &[rim], 0.5, 0.6, "k").unwrap();
+    valid(&out);
+    let x = 14_f64.sqrt();
+    let plane = Vec3::new(x, 0., 3.);
+    let skin = Vec3::new(x, 0., 2.5) * (5. / 4.5);
+    let f = out
+        .face_ids()
+        .find(|&f| out.face(f).names.iter().any(|n| n.feature == "k"))
+        .unwrap();
+    let s = &out.face(f).surface;
+    let [a, b] = [plane, skin].map(|p| {
+        let uv = s.project(p);
+        assert!(s.eval(uv.x, uv.y).dist(p) < 1e-7);
+        uv
+    });
+    let curvature = |v| {
+        let (_, _, d) = s.d1(a.x, v);
+        let (_, _, dd) = s.d2(a.x, v);
+        d.cross(dd).norm() / d.norm().powi(3)
+    };
+    assert!(curvature(a.y) < 1e-7);
+    near("sphere curvature", curvature(b.y), 1. / 5., 1e-7);
+    near(
+        "middle curvature",
+        curvature((a.y + b.y) * 0.5),
+        1. / 0.6,
+        1e-7,
+    );
 }

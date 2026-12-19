@@ -39,15 +39,44 @@ fn assert_solid(b: &Brep, volume: f64, area: f64, what: &str) {
 /// turn about the axis.
 fn sector(r: f64, half: f64, axis: Vec3) -> Brep {
     let up = Frame::from_axis(Vec3::ZERO, axis).unwrap();
+    sector_in(r, half, up)
+}
+
+fn sector_in(r: f64, half: f64, up: Frame) -> Brep {
     // The meridian plane holds the axis: its x runs out from it, its y along it.
-    let plane = Frame::new(Vec3::ZERO, -up.y, up.x).unwrap();
+    let plane = Frame::new(up.origin, -up.y, up.x).unwrap();
     let rim = Vec2::new(r * half.sin(), r * half.cos());
     let meridian = Profile::outline(vec![
         NamedSegment::line(Vec2::ZERO, rim, "cone"),
         NamedSegment::arc(Vec2::ZERO, r, PI / 2.0 - half, half, "cap"),
         NamedSegment::line(Vec2::new(0.0, r), Vec2::ZERO, "axis"),
     ]);
-    revolve(&meridian, &plane, Vec3::ZERO, axis, TAU, "sector").unwrap()
+    revolve(&meridian, &plane, up.origin, up.z, TAU, "sector").unwrap()
+}
+
+#[test]
+fn unequal_sectors_with_a_translated_apex_meet_on_two_rays() {
+    let p = Vec3::new(3.370071432186675, -0.39325548947028466, 1.0218598007819368);
+    let f = Frame::new(
+        p,
+        Vec3::new(-0.4749953471235765, 0.6992507112649413, -0.5342544927339652),
+        Vec3::new(-0.4889955599031788, 0.2950156274957938, 0.8208831353659541),
+    )
+    .unwrap();
+    let tilt = 1.3f64;
+    let (s, c) = tilt.sin_cos();
+    let g = Frame::new(p, f.z * c + f.x * s, f.x * c - f.z * s).unwrap();
+    let (a, b) = (sector_in(5., 1., f), sector_in(5., 0.6, g));
+    let (v, area) = common(5., 1., 0.6, tilt);
+    let (va, aa) = whole(5., 1.);
+    let (vb, ab) = whole(5., 0.6);
+    assert_solid(&intersection(&a, &b).unwrap(), v, area, "intersection");
+    assert_solid(
+        &union(&a, &b).unwrap(),
+        va + vb - v,
+        aa + ab - area,
+        "union",
+    );
 }
 
 /// The volume and area of the sector of the ball of radius `r` within `half` of its axis: the cone

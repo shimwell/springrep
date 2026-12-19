@@ -720,7 +720,12 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
         let face = b.face(faces[f]);
         let id = out.add_face(face.surface.clone(), face.reversed, face.names.clone());
         for l in &loops[f] {
-            let mut last: Option<Vec2> = None;
+            // Keep the original side of a periodic seam. Projecting its
+            // first vertex alone may choose the other end of the period.
+            let mut last = l.first().map(|&(_, _, c)| {
+                let ts = crate::check::coedge_params(b, c, 1);
+                b.coedge_uvs(c, &ts[..1])[0]
+            });
             let mut specs = Vec::new();
             for &(e, reversed, c) in l {
                 let edge = edges[&e];
@@ -730,12 +735,14 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
                     None => b.coedge(c).pcurve.clone(),
                     Some(cv) => {
                         let from = if reversed { x.end } else { x.start };
-                        let seed = near_uv(&face.surface, out.vertex(from).point, last);
                         let (t0, t1) = if reversed {
                             (x.range.1, x.range.0)
                         } else {
                             x.range
                         };
+                        let hint =
+                            last.unwrap_or_else(|| face.surface.project(out.vertex(from).point));
+                        let seed = crate::topo::pcurve::project_on(&face.surface, cv, t0, t1, hint);
                         let mut uv = seed;
                         for k in 1..=32 {
                             let p = cv.eval(t0 + (t1 - t0) * k as f64 / 32.0);
@@ -745,6 +752,10 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
                         PCurve::Projected { seed }
                     }
                 };
+                if let PCurve::Affine { origin, dir } = &pcurve {
+                    let t = if reversed { x.range.0 } else { x.range.1 };
+                    last = Some(*origin + *dir * t);
+                }
                 specs.push(CoedgeSpec {
                     edge,
                     reversed,

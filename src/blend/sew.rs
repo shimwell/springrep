@@ -420,6 +420,21 @@ fn sewn_parts(
             continue;
         }
         let Some(curve) = &edge.curve else {
+            // At a pole in the middle of a selected chain the degenerate
+            // edge only connects the two sides of the surface's chart.
+            // Both contacts leave the pole, so no part of that edge remains.
+            if edge.start == edge.end
+                && near[&edge.start].len() == 2
+                && body.edge_ids().all(|d| {
+                    let x = body.edge(d);
+                    d == e
+                        || (x.start != edge.start && x.end != edge.start)
+                        || picked_of.contains_key(&d)
+                })
+            {
+                dropped.insert(e);
+                continue;
+            }
             return Err(refused("a degenerate edge at a blend's end".into()));
         };
         if edge.start == edge.end {

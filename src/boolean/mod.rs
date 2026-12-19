@@ -2656,7 +2656,7 @@ impl<'a> Work<'a> {
             }
             let (d, t) = csi::curve_distance(curve, base.range, p);
             let within = tol::between(base.tol, self.vtol[vi]).max(grazing(vi));
-            if d <= within || (d <= GRAZE_REACH && self.branch_point(cut, vi, d)) {
+            if tol::within(d, within, p) || (d <= GRAZE_REACH && self.branch_point(cut, vi, d)) {
                 out.push((t, vi, d));
                 // A curve that crosses itself, as where a plane cuts a swept sheet trimmed where
                 // it runs into itself, passes such a vertex twice, as does a loop at its corner.

@@ -26,6 +26,48 @@ use springrep::{
 const R: f64 = 1.0;
 const BORE: f64 = 2.0;
 
+#[test]
+fn a_turned_wall_rides_through_the_vertex_on_its_seam() {
+    let frame = |p| Frame::new(p, Vec3::Z, Vec3::X).unwrap();
+    let drum = cylinder(&frame(Vec3::ZERO), 8., 9., "drum").unwrap();
+    let bar = cylinder(
+        &Frame::new(Vec3::new(-12., 0., 3.25), Vec3::X, Vec3::Y).unwrap(),
+        2.5,
+        24.,
+        "bar",
+    )
+    .unwrap();
+    let plate = block(
+        &frame(Vec3::new(-12., -12., -4.)),
+        Vec3::new(24., 24., 4.),
+        "plate",
+    )
+    .unwrap();
+    for (body, side) in [
+        (
+            difference(&union(&plate, &drum).unwrap(), &bar).unwrap(),
+            1.,
+        ),
+        (union(&drum, &bar).unwrap(), -1.),
+    ] {
+        let e = measure::edge_at(&body, Vec3::Y * 8.).unwrap().0;
+        let out = fillet_edges(&body, &[e], 1.5, "round").unwrap();
+        assert!(check::check(&out).is_empty());
+        // In the symmetry plane the ball centre is 1.5 above the floor
+        // and 1.5 from the rim's low point. Away from the transverse
+        // cylinder it stays the full radius from the upright wall.
+        let shift = (1.5_f64.powi(2) - (1.5_f64 - 0.75).powi(2)).sqrt();
+        for x in [-8., 8.] {
+            let p = Vec3::new(x, 0., 3.25 - 2.5);
+            assert!(measure::edge_at(&out, p).unwrap().1 < 1e-7);
+            let floor = Vec3::X * (x + x.signum() * side * shift);
+            assert!(measure::edge_at(&out, floor).unwrap().1 < 1e-7);
+        }
+        let floor = Vec3::Y * (8. + side * 1.5);
+        assert!(measure::edge_at(&out, floor).unwrap().1 < 1e-7);
+    }
+}
+
 /// The wall the bore runs through.
 #[derive(Clone, Copy)]
 enum Wall {

@@ -110,16 +110,22 @@ fn rounded_volume(c: f64, back: f64) -> f64 {
 }
 
 #[test]
-fn a_fillet_that_would_round_the_plate_again_past_a_gap_at_its_end_wall_is_refused() {
+fn a_fillet_stops_at_its_spline_end_wall_short_of_a_gap_past_which_the_wall_comes_back() {
     // With the peak 0.005 above the round's top, the gap runs from x = 0.06974 to −0.07175, and
-    // the wall is back at y = 0.83895 at x = −0.45. With 0.0001, it is about 0.02 wide. Stepped,
-    // the rim's other end is a concave corner, which another way of rolling the round takes.
+    // the wall is back at y = 0.83895 at x = −0.45. With 0.0001, it is about 0.02 wide. The round
+    // stops where its top contact first meets the wall and leaves the plate past the gap as it
+    // is, taking its section. Stepped, the rim's other end is a concave corner, which another way
+    // of rolling the round takes, and the plate holds the step's 2 by 4 more, 4 thick.
     for c in [1.005, 1.0001] {
         for stepped in [false, true] {
-            let made = round_rim(&plate(c, -0.5, stepped)).map(|_| ());
+            let out = round_rim(&plate(c, -0.5, stepped))
+                .unwrap_or_else(|e| panic!("{c}, {stepped}: {e}"));
+            assert!(check::check(&out).is_empty());
+            let want = rounded_volume(c, -0.5) + if stepped { 32.0 } else { 0.0 };
+            let got = measure::volume(&out);
             assert!(
-                matches!(made, Err(Error::Unsupported(_))),
-                "{c}, {stepped}: {made:?}"
+                (got - want).abs() <= 1e-9 * want,
+                "{c}, {stepped}: {got} {want}"
             );
         }
     }

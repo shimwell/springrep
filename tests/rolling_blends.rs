@@ -541,6 +541,90 @@ fn a_rolling_ball_round_a_closed_junction_across_a_seam_matches_one_clear_of_it(
 }
 
 #[test]
+fn an_unequal_bevel_on_two_cones_meets_both_generators_at_the_seam() {
+    use springrep::primitive::cone;
+    let a = cone(&Frame::WORLD, 5., 0., 10., "a").unwrap();
+    let axis = Vec3::new(3_f64.sqrt() / 2., 0., 0.5);
+    let radial = Vec3::new(0.5000000000000002, 0., -axis.x);
+    let tip = Vec3::new(0., 0., 3.);
+    let tool = cone(
+        &Frame::new(tip + axis * 10., -axis, radial).unwrap(),
+        5.,
+        0.,
+        10.,
+        "b",
+    )
+    .unwrap();
+    let s = difference(&a, &tool).unwrap();
+    let f = measure::face_at(&s, Vec3::new(-2.5, 0., 5.)).unwrap().0;
+    // At the lower crossing in y=0 the outer generator is 2x+z=10,
+    // the cutter's ray from its tip is axis + radial/2.
+    let ray = axis + radial * 0.5;
+    let at = tip + ray * (7. / (2. * ray.x + ray.z));
+    let outer = at + Vec3::new(1., 0., -2.) / 5_f64.sqrt();
+    let inner = at - ray.unit().unwrap() * 0.5;
+    let mut picks = 0;
+    for e in s
+        .edge_ids()
+        .filter(|&e| matches!(s.edge(e).curve, Some(Curve::Intersection(_))))
+    {
+        let b = springrep::blend::chamfer_two_edges(&s, e, f, 1., 0.5, "bevel").unwrap();
+        assert!(check::check(&b).is_empty());
+        for p in [outer, inner] {
+            let (_, d) = measure::edge_at(&b, p).unwrap();
+            assert!(d < 1e-7, "{p:?}: {d}");
+        }
+        picks += 1;
+    }
+    assert_eq!(picks, 2);
+}
+
+#[test]
+fn a_tee_bevel_stands_square_to_the_cylinders_junction() {
+    use springrep::primitive::cylinder;
+    let bar = cylinder(
+        &Frame::new(
+            Vec3::new(-15., 0., 0.),
+            Vec3::X,
+            Vec3::new(0., FRAC_PI_2.cos(), -1.),
+        )
+        .unwrap(),
+        6.,
+        30.,
+        "bar",
+    )
+    .unwrap();
+    let r = 0.8 * 6.;
+    for seam in [
+        Vec3::X,
+        Vec3::new(0.2841700787311104, -0.9587738869795915, 0.),
+    ] {
+        let stem = cylinder(
+            &Frame::new(Vec3::ZERO, Vec3::Z, seam).unwrap(),
+            r,
+            14.,
+            "stem",
+        )
+        .unwrap();
+        let tee = union(&bar, &stem).unwrap();
+        let junction = measure::edge_at(&tee, Vec3::new(r, 0., 6.)).unwrap().0;
+        let b = springrep::blend::chamfer_edges(&tee, &[junction], 1., "bevel").unwrap();
+        assert!(check::check(&b).is_empty());
+        // At y = 0 the section is the xz plane. The contacts
+        // are one unit out along the bar and one up the stem.
+        for sign in [-1., 1.] {
+            for p in [
+                Vec3::new(sign * (r + 1.), 0., 6.),
+                Vec3::new(sign * r, 0., 7.),
+            ] {
+                let (_, d) = measure::edge_at(&b, p).unwrap();
+                assert!(d < 1e-7, "{p:?}: {d}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rolling_ball_round_a_junction_from_where_a_seam_crosses_it_is_the_same_at_any_turn() {
     use springrep::primitive::cylinder;
     // A tee: the bar of radius 6 along x joined by the stem of radius 4.8 up z, the saddle

@@ -134,8 +134,33 @@ fn a_floor_blend_is_refused_where_its_step_comes_back_over_it_or_leans() {
             "ramp",
         ),
     );
+    // The same shelf beside a wall that ends at x = 12.5 up to z = 10.8 and steps back to 12.2
+    // above: the wall's end edge below the step lies inside the strip, but the blend would still
+    // run on past the wall above it.
+    let stepped_back = union(
+        &union(
+            &boxed((0.0, 0.0, 0.0), (20.0, 20.0, 10.0), "base"),
+            &union(
+                &boxed((0.0, 12.0, 10.0), (12.5, 8.0, 0.8), "foot"),
+                &boxed((0.0, 12.0, 10.8), (12.2, 8.0, 9.2), "wall"),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        &under_the_wall(
+            &[(12.0, 10.0), (20.0, 10.0), (20.0, 10.5), (12.5, 10.5)],
+            "ramp",
+        ),
+    )
+    .unwrap();
     let edge = |b: &Brep| measure::edge_at(b, Point3::new(6.0, 12.0, 10.0)).unwrap().0;
     for blend in [chamfer_edges, fillet_edges] {
+        let out = blend(&stepped_back, &[edge(&stepped_back)], 1.0, "b");
+        assert!(
+            matches!(out, Err(Error::Unsupported(_))),
+            "stepped back: {:?}",
+            out.map(|o| measure::volume(&o) - measure::volume(&stepped_back))
+        );
         let out = blend(&overhang, &[edge(&overhang)], 1.0, "b");
         assert!(
             matches!(out, Err(Error::InvalidInput(_))),

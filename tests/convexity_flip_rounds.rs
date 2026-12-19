@@ -75,6 +75,24 @@ fn rounded_on(body: &Brep, y: f64) -> Brep {
 }
 
 #[test]
+fn a_bevel_keeps_both_contacts_as_the_edge_changes_convexity() {
+    for f in [-2.0, 2.0] {
+        let body = base_flush_at(f);
+        // At y the saddle has slope m. The two unit setbacks put the
+        // contacts at x = -1 and x = 1/√(1+m²). The signed area added
+        // between them is m/(2√(1+m²)), with m = K(y-f).
+        let integral = |y: f64| (1.0 + (K * (y - f)).powi(2)).sqrt() / (2.0 * K);
+        let want = 4000.0 - K * 50.0 * 20.0 * f + integral(10.) - integral(-10.);
+        for y in [-5., 5.] {
+            let (e, _) = measure::edge_at(&body, Point3::new(0., y, 10.)).unwrap();
+            let out = springrep::blend::chamfer_edges(&body, &[e], 1., "bevel").unwrap();
+            assert!(check::check(&out).is_empty());
+            assert!((measure::volume(&out) - want).abs() <= 1e-7 * want);
+        }
+    }
+}
+
+#[test]
 fn a_round_whose_edge_flips_convexity_takes_what_it_adds() {
     for y in [-5.0, 5.0] {
         let out = rounded(y);

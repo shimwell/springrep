@@ -8,12 +8,28 @@ representation named `material name` of a property of the product's definition
 or of its shape. The descriptive item's name is the `id` and its description the
 `name`; where one of the two is empty, both are the other (#562).
 
+## 2.5.0
+
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
 that the parts share no material, which skips the test for it. `Glue::Partial`
 gives the contacts `Glue::Off` gives. `Glue::Full` gives only those where two
 faces lie on each other whole, and cuts no face. A false promise is not detected,
 but faces of two parts that share material lying on the same stretch of a third
 are still an error (#454).
+
+Chamfers follow the intersection of two cylinders or cones across a seam.
+Fillets and chamfers can run past short spline spans, but not past a corner
+where a closed spline meets itself (#734, #736, #731, #716).
+
+Fillets can cross both ends of an earlier round, meet across the flats of
+a double-D rim, and fill a groove where a straight wall meets a round post
+(#755, #717, #753).
+
+`move_faces_by` can move an end inward into a bore that splits the end in
+two. `offset_faces` can move a spline wall with a rounded rim (#726, #721).
+
+Booleans find both rays of intersection of two transverse cones that
+share an apex (#728).
 
 Nearest-point searches on spline surfaces use fewer temporary arrays when
 bounding the distance and subdividing patches (#690).

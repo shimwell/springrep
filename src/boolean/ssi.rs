@@ -787,6 +787,11 @@ pub(crate) fn intersect_in(
     if let Some(r) = apex::intersect(a, b) {
         return Ok(r);
     }
+    if let (Surface::Cone(c), Surface::Cone(d)) = (a, b)
+        && let Some(r) = apex::rays(c, d, region)
+    {
+        return Ok(r);
+    }
     let seeds = seeds();
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {

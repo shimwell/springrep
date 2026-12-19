@@ -23,6 +23,48 @@ use springrep::{
 const R: f64 = 0.2;
 const TOP: f64 = 5.0;
 
+#[test]
+fn a_leaning_wall_gives_way_to_the_floor_rounds_one_at_a_time() {
+    let frame = |o| Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+    let base = block(
+        &frame(Vec3::new(-4., -4., -4.)),
+        Vec3::new(24., 24., 14.),
+        "base",
+    )
+    .unwrap();
+    let t = 6_f64.to_radians();
+    let up = Vec3::new(t.sin(), 0., t.cos());
+    let end = block(
+        &Frame::new(-up * 10., up, Vec3::new(t.cos(), 0., -t.sin())).unwrap(),
+        Vec3::new(60., 60., 60.),
+        "end",
+    )
+    .unwrap();
+    let floor = block(&frame(-Vec3::X * 10.), Vec3::new(34., 24., 14.), "floor").unwrap();
+    let room = difference(
+        &base,
+        &springrep::boolean::intersection(&end, &floor).unwrap(),
+    )
+    .unwrap();
+    let ids = [Vec3::X, Vec3::Y].map(|d| measure::edge_at(&room, d * 10.).unwrap().0);
+    let body = fillet_edges(&room, &ids, 2., "floor_round").unwrap();
+    let edge = measure::edge_at(&body, up * 6.).unwrap().0;
+    for r in [1., 1.5] {
+        let out = fillet_edges(&body, &[edge], r, "upright").unwrap();
+        assert!(check::check(&out).is_empty());
+        // The two axes meet at z=2, distance 2 from each wall. Halfway
+        // round the quarter turn, the centre lies on both cylinders
+        // of radius 2-r. The feet extend those radii to 2.
+        let origin = Vec3::new(2. * (1. + t.sin()) / t.cos(), 2., 2.);
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        let centre = origin - Vec3::new(1., 1., 1.) * ((2. - r) * d);
+        for axis in [Vec3::X, Vec3::Y] {
+            let foot = centre - (axis + Vec3::Z) * (r * d);
+            assert!(measure::edge_at(&out, foot).unwrap().1 < 1e-7);
+        }
+    }
+}
+
 /// The pocket's wall toward x at `y`, and its wall toward y at `x`: each a cubic bulging `bulge`
 /// out of its plane, x = 15 or y = 15, between 5 and 15 along it.
 fn wall(along: f64, bulge: f64) -> f64 {

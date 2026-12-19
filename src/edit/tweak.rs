@@ -1315,6 +1315,60 @@ pub(crate) fn offset_surface(s: &Surface, d: f64) -> Result<Surface> {
     })
 }
 
+/// The edge `old` over `range` of a face on `from`, carried to `to`, which is `from` moved along
+/// its normal keeping its parameters: on a plane, `old` moved with the plane; on an extrusion,
+/// where `old` is a line of one `v`, the moved extrusion's curve at that `v`. Returned with its
+/// run, which is increasing, and whether it goes the way `old` did. `None` for any other surface,
+/// or where `old` is no such line.
+fn carried_line(
+    from: &Surface,
+    to: &Surface,
+    old: &Curve,
+    (t0, t1): (f64, f64),
+) -> Option<(Curve, (f64, f64), bool)> {
+    match (from, to) {
+        (Surface::Plane(p), Surface::Plane(q)) => {
+            let shift =
+                Transform::translation(p.frame.z * p.frame.z.dot(q.frame.origin - p.frame.origin));
+            let c = match old {
+                // The other surface it was cut from did not move with the plane.
+                Curve::Intersection(ic) => Curve::BSpline(ic.approx.transformed(&shift)),
+                _ => old.transformed(&shift),
+            };
+            Some((c, (t0, t1), true))
+        }
+        (Surface::Extrusion(e), Surface::Extrusion(m)) if e.dir == m.dir => {
+            let at = |k: usize| old.eval(t0 + (t1 - t0) * k as f64 / 8.0);
+            let uvs: Vec<Vec2> = (0..=8).map(|k| from.project(at(k))).collect();
+            let v = uvs[0].y;
+            if uvs.iter().enumerate().any(|(k, uv)| {
+                (uv.y - v).abs() * e.dir.norm() > tol::LINEAR
+                    || from.eval(uv.x, uv.y).dist(at(k)) > tol::LINEAR
+            }) {
+                return None;
+            }
+            // The run of `u` the edge makes, taken the short way round a period at each step.
+            let steps: Vec<f64> = uvs
+                .windows(2)
+                .map(|w| {
+                    let d = w[1].x - w[0].x;
+                    e.curve
+                        .period()
+                        .map_or(d, |p| (d + 0.5 * p).rem_euclid(p) - 0.5 * p)
+                })
+                .collect();
+            let along = steps.iter().all(|&d| d > 0.0);
+            if !along && !steps.iter().all(|&d| d < 0.0) {
+                return None;
+            }
+            let (u0, u1) = (uvs[0].x, uvs[0].x + steps.iter().sum::<f64>());
+            let c = m.curve.transformed(&Transform::translation(m.dir * v));
+            Some((c, (u0.min(u1), u0.max(u1)), along))
+        }
+        _ => None,
+    }
+}
+
 /// The seam `old` over `range` of a surface of revolution `from` moved to the revolution `to`,
 /// where it is a meridian, a line of one `u`: the same parameter line of `to`, which keeps the
 /// parameters, as its meridian curve turned to that `u` over the seam's run of `v`. Where the old
@@ -1434,7 +1488,7 @@ fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
         // move by one distance: their rows say the same, and one of them is kept.
         let mut kept: Vec<(Vec3, f64)> = Vec::new();
         for r in rows {
-            if !kept.iter().any(|q| q.0.cross(r.0).norm() <= 1e-9) {
+            if !kept.iter().any(|q| q.0.cross(r.0).norm() <= tol::TANGENT) {
                 kept.push(r);
             }
         }
@@ -1617,7 +1671,8 @@ pub fn move_faces(b: &Brep, moved: &std::collections::HashMap<FaceId, Surface>) 
 }
 
 /// `b` with each face of `faces` carried by the rigid motion `motion`, as [`move_faces`] puts
-/// each on its moved surface.
+/// each on its moved surface. As for [`offset_faces`], an end translated
+/// inward between perpendicular walls can split across a hole.
 pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<Brep> {
     let r = motion.r;
     let dot = |i: usize, j: usize| (0..3).map(|k| r[k][i] * r[k][j]).sum::<f64>();
@@ -1633,7 +1688,26 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         .iter()
         .map(|&f| (f, b.face(f).surface.transformed(motion)))
         .collect();
-    move_faces_carried(b, &moved, &HashMap::default(), Some(motion))
+    move_faces_carried(b, &moved, &HashMap::default(), Some(motion)).or_else(|err| {
+        // Translating one plane moves its supporting surface by the normal
+        // component alone. A cut through a hole needs a change of topology;
+        // use the same wall and travel checks as for an inward offset.
+        if let [f] = *faces
+            && motion.r == Transform::IDENTITY.r
+            && let Surface::Plane(plane) = &b.face(f).surface
+        {
+            let normal = if b.face(f).reversed {
+                -plane.frame.z
+            } else {
+                plane.frame.z
+            };
+            let d = motion.t.dot(normal);
+            if d < 0.0 && matches!(err, Error::InvalidResult(_)) {
+                return slabbed(&Ctx::NONE, b, &HashMap::from_iter([(f, d)])).map_err(|_| err);
+            }
+        }
+        Err(err)
+    })
 }
 
 /// [`move_faces`], with each vertex of `pins` put at its point where that lies on every new surface
@@ -1723,10 +1797,17 @@ fn move_faces_carried(
             continue;
         }
         let on: Vec<&Surface> = faces.iter().map(|&f| surface_of(f)).collect();
-        let pinned = pins.get(&v).or(poles.get(&v)).copied().filter(|&q| {
-            on.iter()
-                .all(|s| crate::boolean::csi::signed_distance(s, q).abs() <= 1e-2 * tol::LINEAR)
-        });
+        // A rigidly carried corner can still lie on all the fixed faces,
+        // notably where a moved round stays tangent to a stationary wall.
+        let pinned = pins
+            .get(&v)
+            .or(poles.get(&v))
+            .copied()
+            .or_else(|| motion.map(|m| m.point(p)))
+            .filter(|&q| {
+                on.iter()
+                    .all(|s| crate::boolean::csi::signed_distance(s, q).abs() <= 1e-2 * tol::LINEAR)
+            });
         let fixed: Vec<FaceId> = faces
             .iter()
             .copied()
@@ -1912,6 +1993,32 @@ fn move_faces_carried(
                 edges.push(out.add_edge(c, (0.0, end), s, t));
                 continue;
             }
+        }
+        // Two faces tangent along the edge, moved by one distance, carry each of its points along
+        // their shared normal. A plane, or an extrusion the edge is a line of one `v` on, keeps its
+        // parameters as it moves and carries the edge with it. The moved surfaces only touch
+        // there, where an intersection finds no curve or a stray piece of one.
+        let ends = |along: bool| if along { (s, t) } else { (t, s) };
+        let carried = || {
+            faces.iter().find_map(|&f| {
+                carried_line(&b.face(f).surface, surface_of(f), old, x.range).filter(
+                    |(c, (lo, hi), along)| {
+                        let (start, end) = ends(*along);
+                        c.eval(*lo).dist(out.vertex(start).point) <= tol::LINEAR
+                            && c.eval(*hi).dist(out.vertex(end).point) <= tol::LINEAR
+                            && lies_on(c, (*lo, *hi))
+                    },
+                )
+            })
+        };
+        if tangent()
+            && alike()
+            && let Some((c, range, along)) = carried()
+        {
+            let (start, end) = ends(along);
+            flipped[e.index()] = !along;
+            edges.push(out.add_edge(c, range, start, end));
+            continue;
         }
         let mut region = old.bbox(x.range.0, x.range.1);
         region.add(a);

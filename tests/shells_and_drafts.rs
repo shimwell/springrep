@@ -635,15 +635,89 @@ fn a_shell_opens_at_a_curved_face_its_walls_run_into_through_rounds() {
     };
     assert!((measure::volume(&b) - section(0.0) * length).abs() < 1e-6);
     let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
-    let shell = edit::shell(&b, &open, t, Wall::Inward, "wall").unwrap();
-    assert!(check::check(&shell).is_empty());
-    let mouth = lean * (r * r - (r - t).powi(2));
-    let want = section(0.0) * length - (section(t) + mouth) * (length - 2.0 * t);
-    assert!(
-        (measure::volume(&shell) - want).abs() < 1e-5,
-        "{} vs {want}",
-        measure::volume(&shell)
-    );
+    // Outward the section moves t out over a bar 2t longer, and the mouth runs from r out to r + t.
+    let inner = FaceName::new("wall", FaceName::INNER);
+    for wall in [Wall::Inward, Wall::Outward] {
+        let shell = edit::shell(&b, &open, t, wall, "wall").unwrap();
+        assert!(check::check(&shell).is_empty(), "{wall:?}");
+        let want = match wall {
+            Wall::Inward => {
+                let mouth = lean * (r * r - (r - t).powi(2));
+                section(0.0) * length - (section(t) + mouth) * (length - 2.0 * t)
+            }
+            Wall::Outward => {
+                let mouth = lean * ((r + t).powi(2) - r * r);
+                (section(-t) - mouth) * (length + 2.0 * t) - section(0.0) * length
+            }
+        };
+        assert!(
+            (measure::volume(&shell) - want).abs() < 1e-5,
+            "{wall:?}: {} vs {want}",
+            measure::volume(&shell)
+        );
+        // The ends meet the top square, so the wall there ends in a rim on the top's own surface,
+        // one at each end, which keeps the top's name and is no part of the cavity.
+        let rim = faces_named(&shell, "bar.top");
+        assert_eq!(rim.len(), 2, "{wall:?}");
+        assert!(
+            rim.iter().all(|&f| !shell.face(f).names.contains(&inner)),
+            "{wall:?}"
+        );
+    }
+}
+
+#[test]
+fn a_shell_either_way_opens_at_the_flat_top_of_a_box_rounded_all_round() {
+    // A 30 × 20 × 10 box with every edge rounded R2: a 26 × 16 × 6 core grown by a ball of radius
+    // 2. Moved by a distance, it is the same core grown by the radius moved, whose volume is the
+    // core, six slabs, twelve quarter cylinders and eight eighths of a ball. The top stays 26 × 16
+    // however far it moves, and the opening takes that much of the wall's thickness out.
+    let (a, b, c) = (26.0, 16.0, 6.0);
+    let grown = |r: f64| {
+        a * b * c
+            + 2.0 * r * (a * b + b * c + c * a)
+            + PI * r * r * (a + b + c)
+            + 4.0 * PI * r.powi(3) / 3.0
+    };
+    let size = Vec3::new(30.0, 20.0, 10.0);
+    let part = springrep::primitive::block(&Frame::WORLD, size, "box").unwrap();
+    let edges: Vec<_> = part.edge_ids().collect();
+    let part = springrep::blend::fillet_edges(&part, &edges, 2.0, "round").unwrap();
+    let open: Vec<_> = picked(&part, &["box.end"]).into_iter().collect();
+    let t = 0.6;
+    for (wall, inside, outside) in [(Wall::Inward, 2.0 - t, 2.0), (Wall::Outward, 2.0, 2.0 + t)] {
+        let shell = edit::shell(&part, &open, t, wall, "wall").unwrap();
+        assert!(check::check(&shell).is_empty(), "{wall:?}");
+        let want = grown(outside) - grown(inside) - a * b * t;
+        assert!(
+            (measure::volume(&shell) - want).abs() < 1e-6,
+            "{wall:?}: {} vs {want}",
+            measure::volume(&shell)
+        );
+    }
+    // Outward, the part's faces but the top are the wall's inside, each keeping its names beside
+    // `inner`. Moved out, they are its outside and name nothing, and the four strips the opening is
+    // cut through are `inner` alone.
+    let shell = edit::shell(&part, &open, t, Wall::Outward, "wall").unwrap();
+    let inner = FaceName::new("wall", FaceName::INNER);
+    let mut want: Vec<BTreeSet<FaceName>> = part
+        .face_ids()
+        .filter(|f| !open.contains(f))
+        .map(|f| {
+            let mut names = part.face(f).names.clone();
+            names.insert(inner.clone());
+            names
+        })
+        .collect();
+    want.extend(std::iter::repeat_n(BTreeSet::from([inner]), 4));
+    want.extend(std::iter::repeat_n(BTreeSet::new(), 25));
+    let mut got: Vec<_> = shell
+        .face_ids()
+        .map(|f| shell.face(f).names.clone())
+        .collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -679,8 +753,13 @@ fn a_shell_open_where_a_leaning_wall_meets_the_opening_sharp_is_not_cut_square()
     };
     let b = extrude(&outline, &up(0.0), 20.0, "bar").unwrap();
     let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
-    let shell = edit::shell(&b, &open, 0.5, Wall::Inward, "wall");
-    assert!(matches!(shell, Err(springrep::Error::Unsupported(_))));
+    for wall in [Wall::Inward, Wall::Outward] {
+        let shell = edit::shell(&b, &open, 0.5, wall, "wall");
+        assert!(
+            matches!(shell, Err(springrep::Error::Unsupported(_))),
+            "{wall:?}"
+        );
+    }
 }
 
 #[test]

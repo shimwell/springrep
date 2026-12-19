@@ -16,7 +16,8 @@ use super::{
 };
 use crate::{
     geom::Surface,
-    math::{Point3, Vec3},
+    math::{Frame, Point3, Vec3},
+    profile::Profile,
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, VertexId},
 };
@@ -47,6 +48,9 @@ pub(super) struct Beyond {
     pub sunk: bool,
     /// Whether a contact curve ends on a vertex past the edge, which sewing cannot place.
     pub on_vertex: bool,
+    /// What lies past the walls that end a pocket's fill turned on into them by `run`, cut from the
+    /// piece: a prism on the frame's plane over the outline, as high as given.
+    pub behind: Option<(Frame, Profile, f64)>,
 }
 
 impl Beyond {
@@ -437,6 +441,22 @@ fn spills_over(body: &Brep, s: &Section, c: CoedgeId, step: usize) -> bool {
     !s.convex && step > 1 && convex(body, c) == Some(true)
 }
 
+/// Whether the face across the edge of coedge `c` is the wall of a round hole: a cylinder with
+/// the body outside it.
+fn hole_rim(body: &Brep, c: CoedgeId) -> bool {
+    let edge = body.edge(body.coedge(c).edge);
+    let (Some(f), Some(curve)) = (across(body, c), edge.curve.as_ref()) else {
+        return false;
+    };
+    let Surface::Cylinder(cy) = &body.face(f).surface else {
+        return false;
+    };
+    let p = curve.eval(0.5 * (edge.range.0 + edge.range.1));
+    let off = p - cy.frame.origin;
+    let radial = off - cy.frame.z * off.dot(cy.frame.z);
+    outward(body, f, p).dot(radial) < 0.0
+}
+
 /// What the convex piece of `pk` takes off past its end at `v`, where the face at `v` other than
 /// its own two is `end_face`; empty when each contact curve meets the first edge of its face past
 /// `v`. An error says why the end cannot be sewn.
@@ -500,35 +520,42 @@ pub(super) fn beyond(
                 out.sunk = true;
                 break;
             }
+            let crosses = (0..=SAMPLES)
+                .map(|i| f(near + (far - near) * i as f64 / SAMPLES as f64))
+                .any(|x| x > tol::LINEAR);
+            let mut round_hole = false;
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
                 // A concave piece fills, and is joined to the body: where its strip runs off its
                 // face over a concave edge, it runs into the body under the face across, which
                 // takes in what lies there, as an end wall past a narrow corner chamfer does.
                 let into_body = !s.convex && convex(body, c) == Some(false);
-                if !into_body && !runs_on(body, *walked.last().expect("a step past the first"), c) {
+                if into_body || runs_on(body, *walked.last().expect("a step past the first"), c) {
+                    out.overhung = true;
+                    break;
+                }
+                // Over the whole rim of a round hole through its face, as a relief drilled through
+                // a pocket's floor, it goes on round the hole as round the foot of a blind
+                // relief's wall, and the hole's wall trims it.
+                round_hole = !crosses && spills_over(body, s, c, step) && hole_rim(body, c);
+                if !round_hole {
                     return Err(
                         "a blend whose strip runs off the face it rolls on, past the \
                                 edges beyond its end"
                             .into(),
                     );
                 }
-                out.overhung = true;
-                break;
             }
-            let crosses = (0..=SAMPLES)
-                .map(|i| f(near + (far - near) * i as f64 / SAMPLES as f64))
-                .any(|x| x > tol::LINEAR);
             walked.push(c);
             // A contact that ends on the edge's far vertex leaves that vertex where it is, on the
             // contact; the trims are the same, but sewing has no point to cut the edge back to.
-            if f_far.abs() <= tol::LINEAR {
+            if tol::within(f_far.abs(), tol::LINEAR, curve.eval(far)) {
                 out.on_vertex = true;
                 break;
             }
             if crosses {
                 break;
             }
-            if spills_over(body, s, c, step) {
+            if spills_over(body, s, c, step) && !round_hole {
                 break;
             }
             let w = if forward {

@@ -50,8 +50,13 @@ impl Graph<'_> {
                 tr.uv_along(self.surface, tr.param(fraction_at(tr, reach)))
             }
         };
+        // Read from the trim's own start where that lies within a node's gap of its node: an end
+        // merged into a vertex a hair off it would turn a short chord by the hair.
+        let start = Some(tr.uv(self.surface, tr.t0, tr.uv0))
+            .filter(|&uv| self.metric(uv, tr.uv0) <= NODE_GAP)
+            .unwrap_or(tr.uv0);
         let chord = chord_uv
-            .and_then(|uv| direction_angle(self.oriented(uv - tr.uv0)))
+            .and_then(|uv| direction_angle(self.oriented(uv - start)))
             .or(tangent)
             .unwrap_or(0.0);
         let tangent = tangent.unwrap_or(chord);
@@ -212,6 +217,11 @@ fn clockwise_turn(back: Departure, c: Departure) -> f64 {
         } else {
             BEND * 1e-9
         };
+    }
+    if d2.abs() <= 1e-13 {
+        // Chords that agree to the last bits, as two that run just past the edge of the surface's
+        // domain and both project onto it, say nothing of the order: the tangents decide it.
+        return d;
     }
     if d2 > 0.0 { d2 * BEND } else { TAU + d2 * BEND }
 }
@@ -764,6 +774,24 @@ mod tests {
         let cut = dep(0.5 * PI - 1.6e-6, 0.5 * PI + 9e-3);
         assert_eq!(order(back, cut, edge), Ordering::Less);
         assert_eq!(order(back, edge, cut), Ordering::Greater);
+    }
+
+    #[test]
+    fn departures_whose_chords_agree_with_the_arrival_s_are_ordered_by_their_tangents() {
+        // Each runs along the arrival's chord, bent 0.1 rad either way off its tangent, as two
+        // that run just past the edge of the surface's domain both project onto it: a tangent a
+        // hair clockwise of the arrival's is met first and a hair counter-clockwise last, each
+        // turn within (0, 2π].
+        let across = dep(PI, PI);
+        for chord in [0.1, -0.1] {
+            let back = dep(0.0, chord);
+            let (cw, ccw) = (dep(-1e-10, chord), dep(1e-10, chord));
+            let (first, last) = (clockwise_turn(back, cw), clockwise_turn(back, ccw));
+            assert!(first > 0.0 && first < 1e-9, "{chord}: {first}");
+            assert!(last <= TAU && last > TAU - 1e-9, "{chord}: {last}");
+            assert_eq!(order(back, cw, across), Ordering::Less);
+            assert_eq!(order(back, ccw, across), Ordering::Greater);
+        }
     }
 
     #[test]

@@ -71,16 +71,46 @@ fn unsupported<T>(why: &str) -> Result<T> {
 
 /// Face `f`'s surface as a spline surface, where it is one or is a spline stood along a line (an
 /// extrusion, over its face's extent along the line), carried on past its edges within `reach`
-/// of the point `about` ([`carried_on`]). None of a surface closed round a parameter: no solid
-/// lies beside the whole of it ([`beside`]).
+/// of the point `about` ([`carried_on`]). A trimmed periodic extrusion is opened
+/// about the corner: no solid lies beside the whole period ([`beside`]).
 fn spline_of(body: &Brep, f: FaceId, about: Option<(Point3, f64)>) -> Option<NurbsSurface> {
     let own = match &body.face(f).surface {
         Surface::Nurbs(n) => {
             (n.u_period().is_none() && n.v_period().is_none()).then(|| (**n).clone())?
         }
         Surface::Extrusion(e) => {
+            let (lo, hi) = crate::measure::face_uv_bounds(body, f);
             let (degree, knots, ctrl, weights): (usize, Vec<f64>, Vec<Point3>, Option<Vec<f64>>) =
                 match &e.curve {
+                    Curve::BSpline(b) if b.is_periodic() => {
+                        let width = hi.x - lo.x;
+                        let period = b.period()?;
+                        if !(width > 0. && width < period) {
+                            return None;
+                        }
+                        // Keep the original spans on both sides of the tip,
+                        // including those beyond the trimmed wall. Opening
+                        // opposite it leaves either end clear of the seam.
+                        let (t, half) = if let Some((point, reach)) = about {
+                            let (a, z) = b.domain();
+                            let t = b.nearest(point, Some(e.dir), a, z);
+                            (t, reach / b.eval_ders(t, 1)[1].norm())
+                        } else {
+                            (0.5 * (lo.x + hi.x), width / 2.)
+                        };
+                        if 2. * half >= period {
+                            return None;
+                        }
+                        let open = b.opened_at(t - period / 2.).ok()?;
+                        let mid = open.domain().0 + period / 2.;
+                        let piece = open.segment(mid - half, mid + half).ok()?;
+                        (
+                            piece.degree(),
+                            piece.knots().to_vec(),
+                            piece.control_points().to_vec(),
+                            None,
+                        )
+                    }
                     Curve::BSpline(b) if !b.is_periodic() => (
                         b.degree(),
                         b.knots().to_vec(),
@@ -95,8 +125,12 @@ fn spline_of(body: &Brep, f: FaceId, about: Option<(Point3, f64)>) -> Option<Nur
                     ),
                     _ => return None,
                 };
-            let (lo, hi) = crate::measure::face_uv_bounds(body, f);
-            let (v0, v1) = (lo.y, hi.y);
+            let pad = if e.curve.period().is_some() {
+                about.map_or(0., |(_, r)| r)
+            } else {
+                0.
+            };
+            let (v0, v1) = (lo.y - pad, hi.y + pad);
             if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
                 return None;
             }
@@ -106,14 +140,18 @@ fn spline_of(body: &Brep, f: FaceId, about: Option<(Point3, f64)>) -> Option<Nur
                 .flat_map(|&p| [p + e.dir * v0, p + e.dir * v1])
                 .collect();
             let weights = weights.map(|w| w.iter().flat_map(|&x| [x, x]).collect());
-            NurbsSurface::new(
+            let wall = NurbsSurface::new(
                 (degree, 1),
                 (knots, vec![v0, v0, v1, v1]),
                 (n, 2),
                 net,
                 weights,
             )
-            .ok()?
+            .ok()?;
+            if e.curve.period().is_some() {
+                return Some(wall);
+            }
+            wall
         }
         _ => return None,
     };
@@ -340,7 +378,9 @@ pub(super) fn beside_wall(
     // line the spline of it runs: the solid's face is given the wall's own surface, so the
     // two are known for one where a piece's cut face lies on the wall's.
     let own = match (&body.face(f).surface, spline_of(body, f, None)) {
-        (s @ Surface::Extrusion(_), Some(plain)) if plain.domain().0 == wall.domain().0 => {
+        (s @ Surface::Extrusion(e), Some(plain))
+            if e.curve.period().is_some() || plain.domain().0 == wall.domain().0 =>
+        {
             Some(s.clone())
         }
         _ => None,
@@ -887,7 +927,7 @@ pub(super) fn blend(
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
     // The creases whose first run's piece holds what the two runs share past them.
     let mut whole: BTreeSet<VertexId> = BTreeSet::new();
-    // Whether a straight run crosses one along a spline's wall.
+    // Whether a run crosses one along a spline's wall.
     let mut beside_spline = false;
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
@@ -974,16 +1014,18 @@ pub(super) fn blend(
                         _ => {
                             let trim = |x: &Brep| clip_at_wall(x, f, p, -side);
                             let cut = trim(&piece).map_err(|e| refused("its piece", v, e))?;
-                            // A spline's wall, run on behind the corner, can cut a straight run
-                            // past the other run's end, where nothing the two share puts it back.
-                            // The straight run is then cut only half as far back.
+                            // A spline's wall, run on behind the corner, can cut a run past the
+                            // other run's end, where nothing the two share puts it back: a
+                            // straight run, or one whose wall meets it at so slight a kink that
+                            // it stays within the run's strip that far. The run is then cut only
+                            // half as far back.
                             let back = leaving(body, picked[i].edge, v).expect("checked above");
                             let end = plans[run_index(j)].2.run;
                             let beyond = |x: &Brep| {
                                 let off = |w| (x.vertex(w).point - p).dot(back);
                                 x.vertex_ids().filter(|&w| off(w) > end).count()
                             };
-                            let here = straight(r) && spline(f);
+                            let here = spline(f);
                             beside_spline |= here;
                             if here && beyond(&cut) != beyond(&piece) {
                                 let o = p + back * (0.5 * end);
@@ -1287,7 +1329,10 @@ pub(super) fn blend(
         out.rename_faces(|n| (*n != round).then(|| n.clone()));
     }
     // A wall can cut a run again beyond its corner.
-    if group.iter().any(|&i| remains(body, picked[i].edge, &out)) {
+    if group
+        .iter()
+        .any(|&i| remains(body, picked[i].edge, &out).is_some())
+    {
         return unsupported("whose cut leaves part of a picked edge sharp");
     }
     let problems = check::check(&out);

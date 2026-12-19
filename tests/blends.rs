@@ -2599,6 +2599,22 @@ fn foot_blends_of_a_post_off_the_centre_of_a_ball_cross_past_its_corners() {
 }
 
 #[test]
+fn a_post_wall_through_the_pole_rounds_across_it() {
+    // The west wall lies on x = 0, from y = -2 to 14, so the pole
+    // splits its foot into two arcs of the same great circle.
+    let (c, s) = (Vec2::new(8., 6.), Vec2::new(16., 16.));
+    let stops = [0, 1, 2, 3].map(|w| under(c, s, w));
+    assert_foot_with(
+        (c, s),
+        Size::Round(1.5),
+        &[0, 1, 2, 3],
+        &stops,
+        &[[0, 1], [1, 2], [2, 3], [3, 0]],
+        false,
+    );
+}
+
+#[test]
 fn foot_fillets_a_hair_off_the_centre_of_a_ball_build_on_both_sides_of_one_level() {
     // A post ε off the ball's centre brings two foot rounds of 5.92 to its edge 0.147·ε apart.
     // Within 1.5e-7 of each other they share one corner on the edge; farther apart the higher
@@ -2775,6 +2791,25 @@ fn a_foot_round_whose_contact_passes_through_the_pole_of_its_ball_is_built() {
 }
 
 #[test]
+fn a_hole_rim_round_must_reach_the_upright_on_both_walls() {
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let foot = Profile::rect(Vec2::new(12., -2.), POST.x, POST.y);
+    let post = extrude(&foot, &at_z(0.), TOP, "post").unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let pairs = [("post.u_max", "ball.skin"), ("post.v_min", "ball.skin")];
+    // At the upright the centre on the x wall would have to lie
+    // at (26.25+r, -16.25, z), outside the offset sphere for every z.
+    for r in [5.92, 6.5] {
+        assert!((26.25_f64 + r).hypot(16.25) > BALL - r);
+        assert!(
+            matches!(fillet(&body,&pairs,r,"rim"),Err(Error::InvalidInput(m)) if m.contains("cannot reach"))
+        );
+    }
+    let small = fillet(&body, &pairs, 1., "rim").unwrap();
+    assert!(check::check(&small).is_empty());
+}
+
+#[test]
 fn rim_rounds_whose_crease_leaves_no_room_between_its_ends_are_built_or_refused() {
     // A hole 28.5 square at (−6, −2) through the ball, its rim rounded at 5.92: at one corner a
     // line across the lower round's strip leaves the box between the crease's two ends at the
@@ -2898,6 +2933,37 @@ fn rim_rounds_of_a_hole_whose_contact_crosses_the_seam_of_its_ball_take_its_end_
     // A hole 8 by 30 at (−5, 3), its wall `u_max` at x = −1: the round of 2 there reaches over
     // the pole and crosses the seam beyond it, and the seam from there to the pole goes with it.
     assert_rims(Vec2::new(-5.0, 3.0), Vec2::new(8.0, 30.0), 2.0);
+}
+
+#[test]
+fn wall_and_round_post_feet_miter_inside_the_groove() {
+    let slab = |y, z, depth, h, name| {
+        let frame = Frame::new(Vec3::new(-10., y, z), Vec3::Z, Vec3::X).unwrap();
+        primitive::block(&frame, Vec3::new(20., depth, h), name).unwrap()
+    };
+    let plate = slab(-10., -3., 16., 3., "plate");
+    let wall = slab(0., -1., 3., 11., "wall");
+    let frame = Frame::new(Vec3::new(0., -1., -1.), Vec3::Z, Vec3::X).unwrap();
+    let post = primitive::cylinder(&frame, 2., 11., "post").unwrap();
+    let body = union(&union(&plate, &wall).unwrap(), &post).unwrap();
+    let edges =
+        [Vec3::X * 5., -Vec3::X * 5., -Vec3::Y * 3.].map(|p| measure::edge_at(&body, p).unwrap().0);
+    let r = 0.8;
+    let out = fillet_edges(&body, &edges, r, "foot").unwrap();
+    assert!(check::check(&out).is_empty());
+    // Horizontal section: wall widened by d and the segment of the
+    // enlarged disc below y=-d. The quarter circle gives d at height z.
+    let area = |d: f64| {
+        let radius = 2. + d;
+        let h = 1. - d;
+        20. * (3. + d)
+            + radius * radius * (-h / radius).acos()
+            + h * (radius * radius - h * h).sqrt()
+    };
+    let volume = 20. * 16. * 3.
+        + (10. - r) * area(0.)
+        + gauss(0., FRAC_PI_2, |t| r * t.sin() * area(r * (1. - t.sin())));
+    assert!((measure::volume(&out) - volume).abs() < 1e-9 * volume);
 }
 
 #[test]
@@ -3299,12 +3365,12 @@ fn rim_rounds_whose_crease_leaves_its_end_along_the_strip_are_fitted_through_the
 
 #[test]
 fn rim_rounds_whose_contacts_pass_without_meeting_are_refused_so_however_far_one_runs_on() {
-    // A hole 28.5 square at (12, −2), the rims of `v_min` and `u_max` rounded at 5.92: past their
-    // corner the round of `u_max` runs on most of a half turn round its circle, and its far end
-    // came round to the side of its near one. Each end is read off the turn swept, and the corner
-    // is refused for what it is: the contacts lie on the planes x = 37.6 and y = −25.9, which
-    // meet outside the ball.
-    let (c, r) = (Vec2::new(12.0, -2.0), 5.92);
+    // Both balls can reach the upright, unlike the 5.92 case above.
+    // Their contacts run past one another: the two contact planes meet
+    // outside the ball, so crossing the two pieces cannot close the corner.
+    let (c, r) = (Vec2::new(12.0, -2.0), 5.3);
+    assert!((26.25_f64 + r).hypot(16.25) < BALL - r);
+    assert!(26.25_f64.hypot(16.25 + r) < BALL - r);
     let plane = |w: usize| (wall_place(c, POST, w).0 + r) * BALL / (BALL - r);
     assert!(plane(0).hypot(plane(1)) > BALL);
     let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
@@ -4306,5 +4372,46 @@ fn a_ball_swung_round_a_corner_whose_contact_dips_as_near_an_end_as_the_toleranc
             .filter(|&f| b.face(f).surface.kind() == "nurbs")
             .count();
         assert_eq!(patches, 2, "off {off}");
+    }
+}
+
+#[test]
+fn a_chamfer_that_leaves_part_of_a_picked_edge_sharp_names_where() {
+    // A plate's top at z = 13 with a pocket 3 deep over x 7.75 to 10.25 and y 14.75 to 18.5, and
+    // a boss standing on it from x = 11, 0.75 past the pocket's side, its foot along x = 11 from
+    // y = 13.5 to 22.5. A 2 mm chamfer of the foot, alone or with the pocket's corner nearest it,
+    // is refused as leaving part of the foot sharp, across the pocket's width. The refusal names
+    // the foot by its faces and gives a point of it there.
+    use springrep::{blend::chamfer_edges, measure::edge_at};
+    let v = Vec3::new;
+    let plate = springrep::primitive::block(&Frame::WORLD, v(20.0, 39.0, 13.0), "b").unwrap();
+    let corner = Frame::WORLD.translated(v(7.75, 14.75, 10.0));
+    let pocket = springrep::primitive::block(&corner, v(2.5, 3.75, 5.0), "p").unwrap();
+    let corner = Frame::WORLD.translated(v(11.0, 13.5, 9.0));
+    let boss = springrep::primitive::block(&corner, v(6.0, 9.0, 7.0), "r").unwrap();
+    let body = union(&difference(&plate, &pocket).unwrap(), &boss).unwrap();
+    let [pocket, foot] = [v(10.25, 18.5, 11.5), v(11.0, 18.0, 13.0)].map(|p| {
+        let (e, d) = edge_at(&body, p).unwrap();
+        assert!(d < 1e-9);
+        e
+    });
+    for picks in [&[pocket, foot][..], &[foot]] {
+        let why = match chamfer_edges(&body, picks, 2.0, "c") {
+            Err(Error::Unsupported(why)) => why,
+            other => panic!("{:?}", other.map(|b| measure::volume(&b))),
+        };
+        assert!(
+            why.contains("picked edge between faces b.end and r.u_min sharp"),
+            "{why}"
+        );
+        let at: Vec<f64> = why
+            .rsplit_once("at (")
+            .and_then(|(_, p)| p.strip_suffix(')'))
+            .map(|p| p.split(", ").filter_map(|c| c.parse().ok()).collect())
+            .unwrap_or_default();
+        assert!(
+            matches!(at[..], [x, y, z] if x == 11.0 && z == 13.0 && (14.75..=18.5).contains(&y)),
+            "{why}"
+        );
     }
 }

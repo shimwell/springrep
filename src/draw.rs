@@ -537,7 +537,7 @@ fn grazed_all_along(
     d: Vec3,
     tolerance: f64,
 ) -> bool {
-    let seen_end_on = matches!(c, Curve::Line(l) if l.dir.cross(d).norm() <= tol::ANGULAR);
+    let seen_end_on = matches!(c, Curve::Line(l) if l.dir.cross(d).norm() <= tol::TANGENT);
     let between_planes = faces
         .iter()
         .all(|&f| matches!(b.face(f).surface, Surface::Plane(_)));
@@ -551,7 +551,7 @@ fn grazed_all_along(
         let p = c.eval(t);
         faces
             .iter()
-            .all(|&f| outward(b, f, p).dot(d).abs() <= tol::ANGULAR)
+            .all(|&f| outward(b, f, p).dot(d).abs() <= tol::TANGENT)
     })
 }
 

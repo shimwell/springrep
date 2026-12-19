@@ -1,6 +1,6 @@
 [package]
 name = "springrep"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "An exact boundary-representation geometry kernel, in safe Rust"

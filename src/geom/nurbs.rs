@@ -998,6 +998,36 @@ impl NurbsCurve {
         (c, d1)
     }
 
+    /// Run a polynomial cubic on from its end by Horner's rule. Far
+    /// outside a narrow span the basis values themselves are very large
+    /// and cancel in the point and its derivative.
+    pub(crate) fn run_on(&self, t: f64) -> (Point3, Vec3) {
+        let (lo, hi) = self.domain();
+        if self.period.is_some()
+            || self.degree() != 3
+            || self.weights.is_some()
+            || (lo..=hi).contains(&t)
+        {
+            return self.d1(t);
+        }
+        let i = self.basis.span(t);
+        let knots = self.knots();
+        let basis = span_series::<4>(3, knots, i, t > hi);
+        let h = knots[i + 1] - knots[i];
+        let s = (t - if t > hi { hi } else { lo }) / h;
+        let mut p = Vec3::ZERO;
+        let mut d = Vec3::ZERO;
+        for k in (0..4).rev() {
+            let c = basis
+                .iter()
+                .enumerate()
+                .fold(Vec3::ZERO, |a, (j, row)| a + self.ctrl[i - 3 + j] * row[k]);
+            d = d * s + p;
+            p = p * s + c;
+        }
+        (p, d / h)
+    }
+
     /// The curve's denominator at `t`, the blend of its weights there: 1 on a polynomial curve.
     /// The curve times it is a polynomial over each piece, where the curve itself is not.
     pub(crate) fn weight(&self, t: f64) -> f64 {
@@ -1031,6 +1061,26 @@ impl NurbsCurve {
                 })
                 .collect()
         })
+    }
+
+    /// Whether the curve is periodic, its ends meeting, but turns where they meet: the direction it
+    /// leaves its start in is not the one it reaches its end in, within [`tol::TANGENT`].
+    pub(crate) fn closes_at_a_corner(&self) -> bool {
+        if self.period.is_none() {
+            return false;
+        }
+        let (a, b) = self.domain();
+        let (p, i) = (self.basis.degree, self.basis.span(b));
+        // The last span's own derivative at the end, which `d1` would take at the start instead.
+        let (_, arriving, _) = self
+            .basis
+            .ders_then(i, b, 1, |n| self.ders_from(n, p, i, 1));
+        match (self.d1(a).1.unit(), arriving.unit()) {
+            (Some(leaving), Some(arriving)) => {
+                leaving.dot(arriving) <= 0.0 || leaving.cross(arriving).norm() > tol::TANGENT
+            }
+            _ => true,
+        }
     }
 
     pub fn transformed(&self, t: &Transform) -> NurbsCurve {

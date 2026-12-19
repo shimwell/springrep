@@ -619,6 +619,26 @@ fn lens_boss_chamfers_meet_at_both_tips() {
 }
 
 #[test]
+fn lens_pocket_rounds_miter_at_both_tips() {
+    let (base, prism, curve) = lens(-4.0);
+    let pocket = difference(&base, &prism).unwrap();
+    let p = curve.eval(6.0);
+    let edges = [p, Vec3::X * 10.0 - p].map(|q| measure::edge_at(&pocket, q).unwrap().0);
+    for r in [0.75, 1.0] {
+        let out = springrep::blend::fillet_edges(&pocket, &edges, r, "round").unwrap();
+        // At height r sin(t) above the wall contact the horizontal cut
+        // is the lens bounded by the two outward offsets r(1-cos(t)).
+        let want = 26.0 * 20.0 * 8.0
+            - (4.0 - r) * lens_area(&curve, 0.0, 0.0)
+            - integral(0.0, PI / 2.0, |t| {
+                let s = r * (t.cos() - 1.0);
+                r * t.cos() * lens_area(&curve, s, s)
+            });
+        assert_volume(&out, want, 1e-7, "mitered pocket");
+    }
+}
+
+#[test]
 fn lens_pocket_chamfer_ends_on_the_other_wall_continued() {
     let (base, prism, curve) = lens(-4.0);
     let pocket = difference(&base, &prism).unwrap();

@@ -67,6 +67,79 @@ fn conic_clear_of(ctrl: &[Vec2], weights: &[f64], c: Vec2, r: f64, side: f64) ->
     at.into_iter().all(|t| q(t) > margin)
 }
 
+/// A quintic with each end tangent to its trace and sharing its curvature.
+/// With first control step h the normal component of the second difference
+/// is 5/4 times |h|² times the curvature vector (B' = 5h, B'' = 20Δ²).
+fn curved_g2(t: [Vec2; 2], apex: Vec2, traces: &[Trace; 2], center: f64) -> Result<Segment> {
+    let controls = |fraction: f64| {
+        let end = |k: usize| {
+            let h = (apex - t[k]) * fraction;
+            let bend = match traces[k] {
+                Trace::Line => Vec2::ZERO,
+                Trace::Circle { centre, radius } => {
+                    (centre - t[k]) * (1.25 * h.dot(h) / (radius * radius))
+                }
+            };
+            [t[k], t[k] + h, t[k] + h * 2. + bend]
+        };
+        let [a, b, c] = end(1);
+        let [f, e, d] = end(0);
+        [a, b, c, d, e, f]
+    };
+    // Evaluate the first and second difference polygons at one half.
+    let residual = |s| {
+        let p = controls(s);
+        let [a, b, c, d, e] = std::array::from_fn(|i| p[i + 1] - p[i]);
+        let v = (a + b * 4. + c * 6. + d * 4. + e) * (5. / 16.);
+        let acc = (e - a + (d - b) * 2.) * (20. / 8.);
+        v.norm().powi(3) - center * v.cross(acc).abs()
+    };
+    let (mut lo, mut hi) = (0., 0.5);
+    if residual(hi) > 0. {
+        return Err(Error::Unsupported(
+            "a curved G2 section whose middle radius is out of reach".into(),
+        ));
+    }
+    for _ in 0..54 {
+        let m = (lo + hi) * 0.5;
+        if residual(m) > 0. {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    let ctrl = controls(hi);
+    let chord = t[0] - t[1];
+    if ctrl.windows(2).any(|w| (w[1] - w[0]).dot(chord) <= 0.)
+        || ctrl[1..5]
+            .iter()
+            .any(|&p| chord.cross(p - t[1]) * chord.cross(apex - t[1]) <= 0.)
+    {
+        return Err(Error::Unsupported(
+            "a curved G2 section that folds or crosses its chord".into(),
+        ));
+    }
+    Ok(Segment::Bezier {
+        ctrl: ctrl.to_vec(),
+        weights: vec![1.; 6],
+    })
+}
+
+/// Bernstein coefficients of |B-c|²-r², apart from positive divisors.
+/// The first three vanish by second order contact at the start.
+fn quintic_clear_of(ctrl: &[Vec2], c: Vec2, r: f64, side: f64) -> bool {
+    let w = [1., 5., 10., 10., 5., 1.];
+    (3usize..=10).all(|k| {
+        let sum: f64 = (k.saturating_sub(5)..=5.min(k))
+            .map(|i| {
+                let j = k - i;
+                w[i] * w[j] * ((ctrl[i] - c).dot(ctrl[j] - c) - r * r)
+            })
+            .sum();
+        side * sum > 0.
+    })
+}
+
 /// Points whose hull holds the section loop `segments`, in its half plane: a line's ends, an arc's
 /// ends and the meeting of its end tangents, a conic's control points.
 fn hull(segments: &[Segment]) -> Option<Vec<Vec2>> {
@@ -198,7 +271,18 @@ pub(super) fn tool(
     let (o, axis) = (circle.origin, circle.z);
     let p = sec.p;
     let alpha = sec.m[0].dot(sec.m[1]).clamp(-1.0, 1.0).acos();
-    let d = back(alpha, faces);
+    let curved = sec
+        .trace
+        .iter()
+        .any(|tr| matches!(tr, Trace::Circle { .. }));
+    let d = match back {
+        super::Setbacks::G2 { offset, .. } if curved => {
+            crate::blend::outline(&sec, crate::blend::Kind::Fillet { radius: offset })?
+                .reach
+                .map(|(_, d)| d)
+        }
+        _ => back.distances(alpha, faces),
+    };
     if !(d[0] > tol::LINEAR && d[1] > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a section blend's setbacks must be positive".into(),
@@ -275,10 +359,6 @@ pub(super) fn tool(
         }
     }
     // The legs: each face's tangent at its contact, back to where they meet.
-    let curved = sec
-        .trace
-        .iter()
-        .any(|tr| matches!(tr, Trace::Circle { .. }));
     let apex = if curved {
         let cr = ut[0].cross(ut[1]);
         let r = t[0] - t[1];
@@ -292,7 +372,10 @@ pub(super) fn tool(
     } else {
         p
     };
-    let section_seg = blend(t[1], apex, t[0]);
+    let section_seg = match back {
+        super::Setbacks::G2 { center, .. } if curved => curved_g2(t, apex, &sec.trace, center)?,
+        _ => blend(t[1], apex, t[0]),
+    };
     if curved {
         // The section must keep to the material side of each curved face past its contact at a
         // convex edge, and to the air's at a concave one.
@@ -301,7 +384,8 @@ pub(super) fn tool(
                 "a section other than a conic against a face curved in its section".into(),
             ));
         };
-        if ctrl.len() != 3 {
+        let quintic = matches!(back, super::Setbacks::G2 { .. });
+        if !quintic && ctrl.len() != 3 {
             return Err(Error::Unsupported(
                 "a section other than a conic against a face curved in its section".into(),
             ));
@@ -319,7 +403,12 @@ pub(super) fn tool(
                     )
                 };
                 let side = if convex { -away } else { away };
-                if !conic_clear_of(&c, &w, centre, radius, side) {
+                let clear = if quintic {
+                    quintic_clear_of(&c, centre, radius, side)
+                } else {
+                    conic_clear_of(&c, &w, centre, radius, side)
+                };
+                if !clear {
                     return Err(Error::InvalidInput(
                         "a section blend whose section leaves a face it is set back on".into(),
                     ));

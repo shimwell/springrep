@@ -224,6 +224,35 @@ pub(super) fn grown_polytope(s: &Brep, d: f64, feature: &str) -> Result<Brep> {
     checked(out)
 }
 
+/// The union of balls of radius `r` inside a convex polyhedron. Their
+/// centres fill the intersection of its half spaces moved in by `r`.
+/// Only use this when that move preserves every edge and its index.
+pub(crate) fn rounded_polytope(
+    s: &Brep,
+    r: f64,
+    feature: &str,
+    names: impl Fn(EdgeId) -> std::collections::BTreeSet<FaceName>,
+) -> Result<Brep> {
+    let p = polytope(s)?;
+    let mut moved = HashMap::default();
+    for &f in &p.faces {
+        let Surface::Plane(plane) = &s.face(f).surface else {
+            unreachable!()
+        };
+        moved.insert(f, plane.frame.translated(-p.normal[&f].0 * r));
+    }
+    let core = super::tweak::move_planes(s, &moved)?;
+    let inner = polytope(&core)?;
+    let (mut out, faces, _) = grown_faces(&core, &inner, r, feature)?;
+    // The planes precede the cylinders in the order of the core's edges.
+    for (&(_, e), &f) in inner.edges.iter().zip(&faces[inner.faces.len()..]) {
+        out.face_mut(f).names = names(e);
+    }
+    let shell = out.add_shell(faces);
+    out.add_solid(vec![shell]);
+    checked(out)
+}
+
 /// The faces of polyhedron `p` of `s` grown by `d`, as [`grown_polytope`] builds them, in no shell
 /// yet: the solid built, its faces, and the moved face built for each face of `p`.
 pub(super) fn grown_faces(

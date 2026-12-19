@@ -2,7 +2,7 @@
 use springrep::{
     boolean::{difference, union},
     check, edit,
-    math::{Frame, Vec3},
+    math::{Frame, Transform, Vec3},
     measure,
     mesh::{self, MeshOptions},
     pick::faces_named,
@@ -28,33 +28,39 @@ fn shorten(body: &Brep, distance: f64) -> springrep::Result<Brep> {
 fn the_end_splits_on_either_side_of_the_bore_axis() {
     let stock = drilled();
     for x in [28., 32.] {
-        let body = shorten(&stock, 40. - x).unwrap();
-        // The notch removes a circular segment of angle 2 alpha and half-chord h.
-        let d = 30. - x;
-        let alpha = (d / 5.).acos();
-        let h = (25. - d * d).sqrt();
-        let base = 30. * x - (25. * alpha - d * h);
-        let perimeter = 2. * (30. + x) - 2. * h + 10. * alpha;
-        let ends = faces_named(&body, "stock.u_max");
-        assert_eq!(ends.len(), 2);
-        for f in ends {
-            assert!((measure::face_area(&body, f) - 10. * (15. - h)).abs() < 1e-7);
-        }
-        for name in ["stock.start", "stock.end"] {
-            let faces = faces_named(&body, name);
-            assert_eq!(faces.len(), 1);
-            assert_eq!(body.face(*faces.first().unwrap()).loops.len(), 1);
-        }
-        let text = step::write(&body, "notch").unwrap();
-        let back = step::read_part(text.as_bytes(), "back").unwrap();
-        for b in [&body, &back] {
-            assert!(check::check(b).is_empty());
-            assert_eq!(b.solid_ids().count(), 1);
-            let (a, v) = measure::area_and_volume(b);
-            assert!((v - 10. * base).abs() < 1e-6);
-            assert!((a - (2. * base + 10. * perimeter)).abs() < 1e-6);
-            let mesh = mesh::tessellate(b, &MeshOptions::new(0.01, 0.2)).unwrap();
-            assert!(mesh::report(b, &mesh, b.solid_ids().next().unwrap()).watertight());
+        let end = *faces_named(&stock, "stock.u_max").first().unwrap();
+        let shift = Transform::translation(Vec3::X * (x - 40.));
+        for body in [
+            shorten(&stock, 40. - x).unwrap(),
+            edit::move_faces_by(&stock, &[end], &shift).unwrap(),
+        ] {
+            // The notch removes a circular segment of angle 2 alpha and half-chord h.
+            let d = 30. - x;
+            let alpha = (d / 5.).acos();
+            let h = (25. - d * d).sqrt();
+            let base = 30. * x - (25. * alpha - d * h);
+            let perimeter = 2. * (30. + x) - 2. * h + 10. * alpha;
+            let ends = faces_named(&body, "stock.u_max");
+            assert_eq!(ends.len(), 2);
+            for f in ends {
+                assert!((measure::face_area(&body, f) - 10. * (15. - h)).abs() < 1e-7);
+            }
+            for name in ["stock.start", "stock.end"] {
+                let faces = faces_named(&body, name);
+                assert_eq!(faces.len(), 1);
+                assert_eq!(body.face(*faces.first().unwrap()).loops.len(), 1);
+            }
+            let text = step::write(&body, "notch").unwrap();
+            let back = step::read_part(text.as_bytes(), "back").unwrap();
+            for b in [&body, &back] {
+                assert!(check::check(b).is_empty());
+                assert_eq!(b.solid_ids().count(), 1);
+                let (a, v) = measure::area_and_volume(b);
+                assert!((v - 10. * base).abs() < 1e-6);
+                assert!((a - (2. * base + 10. * perimeter)).abs() < 1e-6);
+                let mesh = mesh::tessellate(b, &MeshOptions::new(0.01, 0.2)).unwrap();
+                assert!(mesh::report(b, &mesh, b.solid_ids().next().unwrap()).watertight());
+            }
         }
     }
 }

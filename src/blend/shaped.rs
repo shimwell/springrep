@@ -360,12 +360,31 @@ fn section_blend(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    section_blend_by(ctx, s, edges, &|alpha, _| [setback(alpha); 2], blend)
+    section_blend_by(
+        ctx,
+        s,
+        edges,
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
+        blend,
+    )
 }
 
 /// The setbacks of a section blend along its edge's two faces, in the order the edge's coedges
 /// come, from the angle between the faces and the faces themselves.
-type Setbacks<'a> = &'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2];
+#[derive(Clone, Copy)]
+enum Setbacks<'a> {
+    Chord(&'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2]),
+    G2 { offset: f64, center: f64 },
+}
+
+impl Setbacks<'_> {
+    fn distances(self, alpha: f64, faces: [FaceId; 2]) -> [f64; 2] {
+        match self {
+            Self::Chord(back) => back(alpha, faces),
+            Self::G2 { offset, .. } => [offset / (alpha / 2.).tan(); 2],
+        }
+    }
+}
 
 /// [`section_blend`] set back `setback(α, faces)` along each edge's two faces.
 fn section_blend_by(
@@ -510,7 +529,7 @@ fn section_cut(
         mark,
         from,
         None,
-        &|alpha, _| [setback(alpha); 2],
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
         blend,
     )
 }
@@ -545,7 +564,14 @@ fn section_tool(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
-    section_tool_ending(s, mark, from, None, &|alpha, _| [setback(alpha); 2], blend)
+    section_tool_ending(
+        s,
+        mark,
+        from,
+        None,
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
+        blend,
+    )
 }
 
 /// [`section_tool`] ending on the planes `ends` where given, in place of those its edge ends on in
@@ -595,7 +621,7 @@ fn section_tool_ending(
         sec.frame.origin += z * (ahead - back);
     }
     let faces = fit::faces_of(s, e)?;
-    let d = setback(along[0].dot(along[1]).clamp(-1.0, 1.0).acos(), faces);
+    let d = setback.distances(along[0].dot(along[1]).clamp(-1.0, 1.0).acos(), faces);
     if !(d[0] > tol::LINEAR && d[1] > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a section blend's setbacks must be positive".into(),
@@ -744,7 +770,7 @@ fn fillet_conic_raw(
         ctx,
         s,
         edges,
-        &|_, faces| faces.map(straight),
+        Setbacks::Chord(&|_, faces| faces.map(straight)),
         &|a, apex, b| Segment::Bezier {
             ctrl: vec![a, apex, b],
             weights: vec![1.0, w, 1.0],
@@ -826,13 +852,13 @@ fn fillet_conic_two_edges_raw(
         ctx,
         s,
         &[edge],
-        &|_, faces| {
+        Setbacks::Chord(&|_, faces| {
             if faces[0] == first {
                 [along_first, along_other]
             } else {
                 [along_other, along_first]
             }
-        },
+        }),
         &|a, apex, b| Segment::Bezier {
             ctrl: vec![a, apex, b],
             weights: vec![1.0, w, 1.0],
@@ -1004,7 +1030,9 @@ fn g2_section(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Segment {
 ///
 /// An edge may also be a circle, whole or an arc, between a plane square to its axis and a
 /// cylinder or cone about it, or two such: the blend is then the section turned about the axis.
-/// A setback that runs past a face is refused. Each blend ends as [`fillet_conic`]'s does.
+/// For a circular trace of a sphere or torus, a quintic shares the sizing
+/// ball's contacts and each trace's curvature there. A setback that runs
+/// past a face is refused. Each blend ends as [`fillet_conic`]'s does.
 pub fn fillet_g2(
     s: &Brep,
     edges: &[EdgeId],
@@ -1036,11 +1064,11 @@ fn fillet_g2_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], offset: f64, center: f64
             "a G2 fillet's sizes must be positive".into(),
         ));
     }
-    section_blend(
+    section_blend_by(
         ctx,
         s,
         edges,
-        &|alpha| offset / (alpha / 2.0).tan(),
+        Setbacks::G2 { offset, center },
         &|a, apex, b| {
             let (da, db) = (a - apex, b - apex);
             let alpha = (da.dot(db) / (da.norm() * db.norm()))
@@ -1664,7 +1692,8 @@ fn chamfer_distances_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result
     out.ok_or_else(|| Error::InvalidInput("no edges to chamfer".into()))
 }
 
-/// `s` with the three edges at a corner of three square planes rounded at `radius`, each round
+/// Round the selected edges at `radius`. Where no three selected edges
+/// meet this is an ordinary fillet. At a corner of three square planes, each round is
 /// held whole until `setback` from the corner and the corner between them a patch tangent to
 /// them all.
 ///
@@ -1695,6 +1724,25 @@ pub(in crate::blend) fn fillet_setback_in(
     (setback, fallback): (f64, Fallback),
     feature: &str,
 ) -> Result<Brep> {
+    if !(radius > 0.0 && setback > radius) {
+        return Err(Error::InvalidInput(
+            "a corner set back no further than its radius".into(),
+        ));
+    }
+    // Count distinct named edges, before following tangent chains. A
+    // closed edge contributes only once at its seam.
+    let named: std::collections::BTreeSet<_> = edges.iter().copied().collect();
+    let mut degree = std::collections::BTreeMap::new();
+    for id in s.edge_ids().filter(|id| named.contains(id)) {
+        let e = s.edge(id);
+        *degree.entry(e.start).or_insert(0) += 1;
+        if e.end != e.start {
+            *degree.entry(e.end).or_insert(0) += 1;
+        }
+    }
+    if degree.values().all(|&n| n < 3) {
+        return super::fillet_edges_falling(ctx, s, edges, radius, fallback, feature);
+    }
     Ok(named_made(
         fillet_setback_falling(ctx, s, edges, radius, setback, fallback)?,
         feature,
@@ -1863,6 +1911,25 @@ fn corner_cube(at: Point3, a: &[Vec3; 3], size: f64) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setback_needs_three_named_edges_at_the_same_vertex() {
+        let b = crate::primitive::block(&Frame::WORLD, Vec3::new(10., 10., 10.), "box").unwrap();
+        let edges = [(0., 0.), (10., 0.), (10., 10.)].map(|(x, y)| {
+            crate::measure::edge_at(&b, Point3::new(x, y, 5.))
+                .unwrap()
+                .0
+        });
+        for n in 1..=3 {
+            let out = fillet_setback(&b, &edges[..n], 1., 3., "f").unwrap();
+            let removed = 10. * (1. - PI / 4.) * n as f64;
+            assert!((crate::measure::volume(&out) - (1000. - removed)).abs() < 1e-7);
+        }
+        assert!(matches!(
+            fillet_setback(&b, &edges[..1], 1., 1., "f"),
+            Err(Error::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn a_set_back_corner_whose_rounds_cross_shallowly_keeps_each_corner_once() {

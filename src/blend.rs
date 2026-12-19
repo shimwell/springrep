@@ -1444,8 +1444,8 @@ fn blend_selected(
     // `Vanish`), the concave one first, as below. Picked by id, the piece cut off takes a new id:
     // the pick after the cut finds both pieces from the first pick, as after a concave cut. Only
     // one such point a chain is built so: with more, convex and concave pieces alternate along
-    // it, and that is refused below. A chamfer does not die out to a point, and is refused as
-    // between faces that meet tangentially.
+    // it, and that is refused below. A chamfer stays full width where the
+    // faces come flush: its section runs straight through without a split.
     let flips: Vec<(EdgeId, Vec<f64>)> = picked
         .iter()
         .filter(|_| matches!(kind, Kind::Fillet { .. }))
@@ -1498,12 +1498,7 @@ fn blend_selected(
         let bare = crate::edit::twins::delete_faces(ctx, body, &gone)?;
         let again = pick(&bare, pairs, skip, false)?;
         let out = redo(ctx, &make(&bare, again)?, body, &earlier)?;
-        if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
-            return Err(Error::Unsupported(
-                "a blend that leaves part of a picked edge sharp".into(),
-            ));
-        }
-        return Ok(out);
+        return none_left_sharp(body, &picked, out);
     }
     let made = if sense.values().any(|s| s[0] && s[1]) {
         let concave: Vec<Picked> = picked
@@ -1525,6 +1520,53 @@ fn blend_selected(
     };
     let out = made.or_else(|e| {
         if matches!(e, Error::Unsupported(_))
+            && let Kind::Fillet { radius } = kind
+            && spines.is_empty()
+            && pairs.2 == Rims::RIDE
+            && convex.iter().all(|&c| c == Some(true))
+            && let Some(round) = crossed_tube(body, &picked, radius)
+        {
+            let rebuild = || -> Result<Brep> {
+                let bare = crate::edit::twins::delete_faces(ctx, body, &[round.face])?;
+                let edge = round.edge(&bare)?;
+                let mut again = pick(&bare, pairs, skip, false)?;
+                let ends = picked_at_vertices(&bare, &again);
+                if ![bare.edge(edge).start, bare.edge(edge).end]
+                    .iter()
+                    .all(|v| ends.get(v).is_some_and(|at| at.len() == 2))
+                {
+                    return Err(Error::Unsupported(
+                        "fillets that do not meet at both ends of the restored edge".into(),
+                    ));
+                }
+                // As for simultaneous convex rounds of different radii,
+                // intersect the two cuts. At equality all three edges
+                // meet one corner ball; keep the old tube's names.
+                if radius > round.radius {
+                    return boolean::twins::intersection_in(ctx, body, &make(&bare, again)?);
+                }
+                let index = pairs.0.len();
+                let mut extra = Edges::Ids(&[edge]).selected(&bare)?;
+                extra[0].pairs = BTreeSet::from([index]);
+                again.extend(extra);
+                let mut out = make(&bare, again)?;
+                let mark = kind.face_name(feature, index);
+                out.rename_faces(|n| {
+                    if n == &mark {
+                        body.face(round.face).names.iter().cloned().collect()
+                    } else {
+                        vec![n.clone()]
+                    }
+                });
+                Ok(out)
+            };
+            match rebuild() {
+                Ok(out) if check::check(&out).is_empty() => return Ok(out),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                _ => {}
+            }
+        }
+        if matches!(e, Error::Unsupported(_))
             && matches!(kind, Kind::Fillet { .. })
             && spines.is_empty()
             && pairs.2.other == RimOther::Ride
@@ -1540,12 +1582,7 @@ fn blend_selected(
         Err(too_big(body, &picked, kind, e))
     })?;
     // A wall that trims a piece at its end can meet it again along the picked edge.
-    if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
-        return Err(Error::Unsupported(
-            "a blend that leaves part of a picked edge sharp".into(),
-        ));
-    }
-    Ok(out)
+    none_left_sharp(body, &picked, out)
 }
 
 /// A fillet's refusal `e` as what it is where the ball is too big for a face it must roll on
@@ -1636,26 +1673,56 @@ fn carried(body: &Brep, e: EdgeId, out: &Brep) -> Option<EdgeId> {
     })
 }
 
-/// Whether part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
+/// Where part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
 /// trim keeps its curve, and one a cut ends on can leave a new edge along its line, either way
-/// round.
-fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
+/// round. The point is midway along the part left.
+fn remains(body: &Brep, e: EdgeId, out: &Brep) -> Option<Point3> {
     let rim = body.edge(e);
-    out.edge_ids().any(|id| {
+    let curve = rim.curve.as_ref()?;
+    out.edge_ids().find_map(|id| {
         let left = out.edge(id);
-        if left.curve == rim.curve {
-            return left.range.0 < rim.range.1 && rim.range.0 < left.range.1;
-        }
-        let (Some(Curve::Line(a)), Some(Curve::Line(b))) = (&left.curve, &rim.curve) else {
-            return false;
+        let [s, t] = if left.curve == rim.curve {
+            if !(left.range.0 < rim.range.1 && rim.range.0 < left.range.1) {
+                return None;
+            }
+            [left.range.0, left.range.1]
+        } else {
+            let (Some(Curve::Line(a)), Curve::Line(b)) = (&left.curve, curve) else {
+                return None;
+            };
+            let off = a.origin - b.origin;
+            if !parallel(a.dir, b.dir) || (off - b.dir * off.dot(b.dir)).norm() > tol::LINEAR {
+                return None;
+            }
+            let [s, t] =
+                [left.start, left.end].map(|v| (out.vertex(v).point - b.origin).dot(b.dir));
+            if !(s.min(t) < rim.range.1 - tol::LINEAR && rim.range.0 + tol::LINEAR < s.max(t)) {
+                return None;
+            }
+            [s, t]
         };
-        let off = a.origin - b.origin;
-        if !parallel(a.dir, b.dir) || (off - b.dir * off.dot(b.dir)).norm() > tol::LINEAR {
-            return false;
-        }
-        let [s, t] = [left.start, left.end].map(|v| (out.vertex(v).point - b.origin).dot(b.dir));
-        s.min(t) < rim.range.1 - tol::LINEAR && rim.range.0 + tol::LINEAR < s.max(t)
+        let (from, to) = (s.min(t).max(rim.range.0), s.max(t).min(rim.range.1));
+        Some(curve.eval(0.5 * (from + to)))
     })
+}
+
+/// `out`, unless it leaves part of one of the `picked` edges of `body` sharp ([`remains`]).
+fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
+    let Some((pk, p)) = picked
+        .iter()
+        .find_map(|pk| Some((pk, remains(body, pk.edge, &out)?)))
+    else {
+        return Ok(out);
+    };
+    Err(Error::Unsupported(format!(
+        "a blend that leaves part of the picked edge between faces {} and {} sharp, at ({:.3}, \
+         {:.3}, {:.3})",
+        face_label(body, pk.faces[0]),
+        face_label(body, pk.faces[1]),
+        p.x,
+        p.y,
+        p.z
+    )))
 }
 
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
@@ -1965,7 +2032,11 @@ fn blend_settled(
                         match parts {
                             // An edge only the chain reached has no name to pick it again by once
                             // the first pass has taken the edge it runs on from.
-                            Ok(out) if !picked.iter().any(|pk| remains(body, pk.edge, &out)) => {
+                            Ok(out)
+                                if !picked
+                                    .iter()
+                                    .any(|pk| remains(body, pk.edge, &out).is_some()) =>
+                            {
                                 return Ok(out);
                             }
                             Err(Error::Canceled) => return Err(Error::Canceled),
@@ -2099,6 +2170,8 @@ fn blend_settled(
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
     let mut flats: Vec<flat_corner::Flat> = Vec::new();
+    // The ends of rings that meet the end of another across a flat, with the flat's plane.
+    let mut across = Vec::new();
     let mut vertices: Vec<&VertexId> = by_vertex.keys().collect();
     vertices.sort();
     for &v in vertices {
@@ -2142,6 +2215,30 @@ fn blend_settled(
                 let (s, o) = (&sections[*i], &outlines[*i]);
                 let spline = matches!(s.path, Path::Prism { .. });
                 ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
+                if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
+                    && let Some((clip, j, far)) = meets_across_flat(
+                        body,
+                        &picked,
+                        (&sections, &outlines),
+                        *i,
+                        v,
+                        (origin, keep),
+                    )
+                {
+                    // The flat still trims the ring, which runs on past it only into air.
+                    ends[*i][end] = End::Trim(clip);
+                    beyonds[*i][end] = Ok(run::Beyond {
+                        extra: vec![flat],
+                        run: body.vertex(v).point.dist(body.vertex(far).point),
+                        ..Default::default()
+                    });
+                    across.push((
+                        (*i, end),
+                        (j, end_index(body, picked[j].edge, far)),
+                        (origin, keep),
+                    ));
+                    continue;
+                }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
                 let plain = beyonds[*i][end]
                     .as_ref()
@@ -2179,6 +2276,12 @@ fn blend_settled(
                         ring_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, b)
                 {
                     b.run = run;
+                } else if let Ok(b) = &mut beyonds[*i][end]
+                    && let Some((run, behind)) =
+                        fill_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, v)
+                {
+                    b.run = run;
+                    b.behind = Some(behind);
                 }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
@@ -2361,6 +2464,15 @@ fn blend_settled(
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
                 // the other, the two blend surfaces cross on a curve of their own.
                 if crosses_past(body, &picked, &sections, (*i, *j), v) {
+                    if let Kind::Fillet { radius } = kind
+                        && sections[*i].convex
+                        && bend_between(body, &picked, (*i, *j), v) == Some(false)
+                        && rim_cannot_reach(body, &picked[*i], &picked[*j], v, radius)
+                    {
+                        return Err(Error::InvalidInput(format!(
+                            "a fillet of radius {radius} whose ball cannot reach the corner of the hole"
+                        )));
+                    }
                     if check_room && straight_crossing {
                         let trims = corner_spills(body, &picked, &sections, &outlines, [*i, *j]);
                         check_miter_footprint(
@@ -2413,6 +2525,26 @@ fn blend_settled(
                     continue;
                 }
                 {
+                    // A straight and a circular foot can each be swept,
+                    // yet their walls close the groove without mirroring
+                    // one another. Roll each run into the other wall as
+                    // for a groove with a leaning wall.
+                    if let Kind::Fillet { radius } = kind
+                        && spines.is_empty()
+                        && let [group] = groups.as_slice()
+                        && !sections[*i].convex
+                        && !sections[*j].convex
+                        && matches!(sections[*i].path, Path::Prism { .. })
+                            != matches!(sections[*j].path, Path::Prism { .. })
+                    {
+                        match rolled_mixed::blend(
+                            ctx, body, &picked, group, radius, kind, pairs.2, feature,
+                        ) {
+                            Ok(Some(out)) => return Ok(out),
+                            Ok(None) | Err(Error::Unsupported(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let at = body.vertex(v).point;
                     let walls = |pk: &Picked| {
                         pk.faces
@@ -2477,6 +2609,28 @@ fn blend_settled(
                         let Some(split) =
                             ridge::find(body, &picked, &sections, at, v, radius, feature)?
                         else {
+                            // A skew corner's ball can project behind a vertex.
+                            // The edges of the inner polyhedron still join the
+                            // centres, even when a strip cannot be cut back.
+                            if matches!(why, Error::Unsupported(_))
+                                && picked.len() == body.edge_ids().count()
+                                && spines.is_empty()
+                            {
+                                ctx.poll()?;
+                                let picks: HashMap<_, _> =
+                                    picked.iter().map(|pk| (pk.edge, &pk.pairs)).collect();
+                                if picks.len() == picked.len()
+                                    && let Ok(out) =
+                                        crate::edit::rounded_polytope(body, radius, feature, |e| {
+                                            picks[&e]
+                                                .iter()
+                                                .map(|&p| kind.face_name(feature, p))
+                                                .collect()
+                                        })
+                                {
+                                    return Ok(out);
+                                }
+                            }
                             return Err(why);
                         };
                         for (i, end, e) in ridge::ends(body, &picked, &split, v)? {
@@ -2494,6 +2648,22 @@ fn blend_settled(
                 corners.push((at.clone(), ball));
             }
         }
+    }
+    for i in 0..picked.len() {
+        if (0..2).any(|k| fills_past_rim(&sections[i], &outlines[i], ends[i], k, &spills[i])) {
+            return Err(Error::Unsupported(
+                "a straight blend whose contact misses the cylinder or cone it ends on".into(),
+            ));
+        }
+    }
+
+    // A ring ends on the plane between it and the arc across a flat only where that arc ends there
+    // too.
+    if across
+        .iter()
+        .any(|&(a, b, _)| !across.iter().any(|&(c, d, _)| (c, d) == (b, a)))
+    {
+        return Err(Error::InvalidInput(UNDER_END.into()));
     }
 
     // Balls within the tolerance of taking an edge whole take it whole: a strip no wider than the
@@ -2908,6 +3078,12 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
+    if across.iter().any(|&(_, _, wall)| {
+        let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
+        n > m || a > b + tol::LINEAR * (1.0 + b)
+    }) {
+        return Err(Error::InvalidInput(UNDER_END.into()));
+    }
     if left_on(body, &out, &run_ends) {
         return Err(Error::Unsupported(
             "a blend on a circle whose end section never clears the cylinder or cone it ends on"
@@ -4100,6 +4276,51 @@ struct Redo {
     between: [BTreeSet<FaceName>; 2],
 }
 
+/// A convex toroidal round crossed at both ends by the selected chains.
+/// At or beyond its tube radius the ball cannot trace the old round.
+fn crossed_tube(body: &Brep, picked: &[Picked], radius: f64) -> Option<Redo> {
+    let mut tubes: BTreeSet<_> = picked
+        .iter()
+        .flat_map(|pk| pk.faces)
+        .filter(|&f| {
+            let face = body.face(f);
+            matches!(&face.surface, Surface::Torus(t) if radius >= t.minor && !face.reversed)
+        })
+        .collect();
+    if tubes.len() != 1 {
+        return None;
+    }
+    let f = tubes.pop_first()?;
+    let ends = picked.iter().filter(|pk| pk.faces.contains(&f)).count();
+    if ends != 2 {
+        return None;
+    }
+    round_of(body, f)
+}
+
+impl Redo {
+    /// The unique edge where the two supports meet after removing this round.
+    fn edge(&self, body: &Brep) -> Result<EdgeId> {
+        let mut edges = body.edge_ids().filter(|&edge| {
+            let &[c, d] = body.edge_uses(edge) else {
+                return false;
+            };
+            let names = |c| &body.face(body.coedge_face(c)).names;
+            (names(c) == &self.between[0] && names(d) == &self.between[1])
+                || (names(c) == &self.between[1] && names(d) == &self.between[0])
+        });
+        if let Some(edge) = edges.next()
+            && edges.next().is_none()
+        {
+            return Ok(edge);
+        }
+        Err(Error::Unsupported(
+            "an earlier round run on round a later one, whose faces do not meet again along one edge"
+                .into(),
+        ))
+    }
+}
+
 /// The earlier rounds a fillet of `radius` must be made before, where its chain `picked` runs on
 /// at an end, straight on, into an edge both of whose faces are rounds no larger than the ball
 /// ([`edge_too_tight`]): the crease where two earlier rounds meet. No ball that large rolls down
@@ -4179,30 +4400,9 @@ fn redo(ctx: &Ctx, out: &Brep, body: &Brep, earlier: &[Redo]) -> Result<Brep> {
             .iter()
             .filter(|r| (r.radius - radius).abs() <= tol::LINEAR)
             .collect();
-        let named = |f: FaceId, names: &BTreeSet<FaceName>| &out.face(f).names == names;
         let mut edges = Vec::with_capacity(group.len());
         for r in &group {
-            let between: Vec<EdgeId> = out
-                .edge_ids()
-                .filter(|&e| {
-                    let fs: Vec<FaceId> = out
-                        .edge_uses(e)
-                        .iter()
-                        .map(|&c| out.coedge_face(c))
-                        .collect();
-                    let [a, b] = fs[..] else { return false };
-                    (named(a, &r.between[0]) && named(b, &r.between[1]))
-                        || (named(a, &r.between[1]) && named(b, &r.between[0]))
-                })
-                .collect();
-            let [e] = between[..] else {
-                return Err(Error::Unsupported(
-                    "an earlier round run on round a later one, whose faces do not meet again \
-                     along one edge"
-                        .into(),
-                ));
-            };
-            edges.push(e);
+            edges.push(r.edge(&out)?);
         }
         let made = fillet_edges_in(ctx, &out, &edges, radius, AGAIN)?;
         let mut named_again = made.clone();
@@ -4597,12 +4797,9 @@ fn earlier_rounds(body: &Brep, pk: &Picked) -> Vec<Earlier> {
 const ONTO: &str = "onto_";
 
 /// `s` with its side `k` run on over the edge of coedge `c`, which its plane face meets the next
-/// face tangentially along, onto that face ([`Onto`]): none unless the edge is straight, along
-/// `s`'s own, and the next face a cylinder along it, so one section holds all along.
+/// face tangentially along, onto that face ([`Onto`]). One section must
+/// hold all along a straight extrusion or a full turn about the same axis.
 fn run_onto(body: &Brep, pk: &Picked, s: &Section, k: usize, c: CoedgeId) -> Option<Section> {
-    let Path::Prism { frame, .. } = s.path else {
-        return None;
-    };
     if s.onto[k].is_some() || !matches!(s.trace[k], Trace::Line) {
         return None;
     }
@@ -4611,6 +4808,38 @@ fn run_onto(body: &Brep, pk: &Picked, s: &Section, k: usize, c: CoedgeId) -> Opt
         return None;
     }
     let edge = body.edge(body.coedge(c).edge);
+    if let Path::Ring {
+        circle, full: true, ..
+    } = s.path
+    {
+        let Some(Curve::Circle(joint)) = &edge.curve else {
+            return None;
+        };
+        if !parallel(joint.frame.z, circle.z)
+            || (joint.frame.origin - circle.origin).cross(circle.z).norm() > tol::LINEAR
+            || (edge.range.1 - edge.range.0 - TAU).abs() > tol::ANGULAR
+        {
+            return None;
+        }
+        let (rho, level, radius) =
+            circle_meridian(&body.face(face).surface, circle.origin, circle.z)?;
+        let mut next = *s;
+        next.onto[k] = Some(Onto {
+            joint: Vec2::new(
+                joint.radius,
+                (joint.frame.origin - circle.origin).dot(circle.z),
+            ),
+            face,
+            trace: Trace::Circle {
+                centre: Vec2::new(rho, (level - circle.origin).dot(circle.z)),
+                radius,
+            },
+        });
+        return Some(next);
+    }
+    let Path::Prism { frame, .. } = s.path else {
+        return None;
+    };
     let Some(Curve::Line(l)) = &edge.curve else {
         return None;
     };
@@ -5251,9 +5480,26 @@ fn check_width(
         let whole = turn(contact);
         for &lp in &body.face(onto.face).loops {
             for &c in &body.lp(lp).coedges {
+                // A meridian seam is not a boundary of the support.
+                if run::across(body, c) == Some(onto.face) {
+                    continue;
+                }
                 let edge = body.edge(body.coedge(c).edge);
                 let Some(cv) = &edge.curve else { continue };
                 let (t0, t1) = edge.range;
+                // An earlier concave round may end flush on a plane
+                // across the run. A convex cut continues with the same
+                // section there, taking only what lies inside the body.
+                if s.convex
+                    && body.face(onto.face).reversed
+                    && let Path::Prism { frame, .. } = s.path
+                    && let Some(f) = run::across(body, c)
+                    && let Surface::Plane(p) = &body.face(f).surface
+                    && parallel(p.frame.z, frame.z)
+                    && run::convex(body, c) == Some(true)
+                {
+                    continue;
+                }
                 if past.iter().any(|&(o, n)| {
                     (0..=SAMPLES).all(|i| {
                         let q = cv.eval(t0 + (t1 - t0) * i as f64 / SAMPLES as f64);
@@ -5687,7 +5933,25 @@ fn overlap(
                     continue;
                 };
                 let (dir, wa) = outlines[i].reach[k];
-                let wb = outlines[j].reach[l].1;
+                let (dir_b, wb) = outlines[j].reach[l];
+                // On a face straight across both sections the strips share one line, and one
+                // running the same way as this one starts at its edge and reaches away from it.
+                let dir_b = match (sections[i].path, sections[j].path) {
+                    (Path::Prism { frame: fa, .. }, Path::Prism { frame: fb, .. }) => {
+                        let v = fb.x * dir_b.x + fb.y * dir_b.y;
+                        Vec2::new(v.dot(fa.x), v.dot(fa.y))
+                    }
+                    (Path::Ring { circle: ca, .. }, Path::Ring { circle: cb, .. }) => {
+                        Vec2::new(dir_b.x, dir_b.y * cb.z.dot(ca.z))
+                    }
+                    _ => Vec2::ZERO,
+                };
+                let straight = matches!(
+                    (sections[i].touched(k).0, sections[j].touched(l).0),
+                    (Trace::Line, Trace::Line)
+                );
+                let away = straight && dir_b.dot(dir) > 0.0;
+                let toward = if away { 0.0 } else { wb };
                 let (t0, t1) = eb.range;
                 let Some(cv) = &eb.curve else { continue };
                 for n in 0..=SAMPLES {
@@ -5698,7 +5962,7 @@ fn overlap(
                     // Strips that overlap by the tolerance meet, however the overlap rounds: read
                     // with its few ulps to spare, as the sewing reads the gap between their
                     // contacts, which it joins in one vertex.
-                    let over = wa + wb - reach;
+                    let over = wa + toward - reach;
                     if inside
                         && reach > tol::LINEAR
                         && !tol::within(over, tol::LINEAR, q)
@@ -5892,6 +6156,108 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
         Surface::Nurbs(s) => behind::nurbs_behind(s, at, n, reach),
         _ => false,
     }
+}
+
+/// The end at `v` of ring `i` on a flat parallel to its axis, its plane through `origin` keeping
+/// the side `keep`, that part of its section lies nearer the axis than, with air past the flat,
+/// where the flat's straight edge across the ring's plane face runs to the vertex `far` of picked
+/// arc `j` of the same circle with the same section, as across a flat of a double-D shaft, or to
+/// the far end of the ring's own arc, as across a D shaft's one flat (`j` is then `i`). The pieces
+/// make one ring, and each end lies on the plane through the axis square to the flat, where they
+/// meet. None at any other end.
+fn meets_across_flat(
+    body: &Brep,
+    picked: &[Picked],
+    (sections, outlines): (&[Section], &[Outline]),
+    i: usize,
+    v: VertexId,
+    (origin, keep): (Point3, Vec3),
+) -> Option<(Clip, usize, VertexId)> {
+    let (s, o) = (&sections[i], &outlines[i]);
+    let Path::Ring { circle, .. } = s.path else {
+        return None;
+    };
+    if !s.convex
+        || keep.dot(circle.z).abs() > tol::ANGULAR
+        || nearest_axis(&o.profile.loops[0].segments)
+            >= (circle.origin - origin).dot(keep) - tol::LINEAR
+    {
+        return None;
+    }
+    let mine = cap_points(o);
+    let within = |a: &[Vec2], b: &[Vec2]| {
+        a.iter()
+            .all(|&p| b.iter().any(|&q| p.dist(q) <= tol::LINEAR))
+    };
+    let same = |j: usize| {
+        let Path::Ring { circle: c, .. } = sections[j].path else {
+            return false;
+        };
+        let theirs: Vec<Vec2> = cap_points(&outlines[j])
+            .into_iter()
+            .map(|q| Vec2::new(q.x, q.y * c.z.dot(circle.z)))
+            .collect();
+        sections[j].convex
+            && c.origin.dist(circle.origin) <= tol::LINEAR
+            && parallel(c.z, circle.z)
+            && within(&mine, &theirs)
+            && within(&theirs, &mine)
+    };
+    let near = body.vertex(v).point;
+    let pk = &picked[i];
+    for &face in &pk.faces {
+        if !matches!(body.face(face).surface, Surface::Plane(_)) {
+            continue;
+        }
+        for &l in &body.face(face).loops {
+            for &c in &body.lp(l).coedges {
+                let id = body.coedge(c).edge;
+                let e = body.edge(id);
+                let far = match (e.start == v, e.end == v) {
+                    (true, false) => e.end,
+                    (false, true) => e.start,
+                    _ => continue,
+                };
+                if id == pk.edge || !matches!(e.curve, Some(Curve::Line(_))) {
+                    continue;
+                }
+                let flat = body.coedge_face(body.partner(c)?);
+                if outward(body, flat, near).dot(keep) >= 0.0 {
+                    return None;
+                }
+                let j = picked.iter().enumerate().position(|(j, other)| {
+                    let e = body.edge(other.edge);
+                    (e.start == far || e.end == far) && other.faces.contains(&face) && same(j)
+                })?;
+                let clip = Clip::Plane {
+                    origin: circle.origin,
+                    keep: (near - body.vertex(far).point).unit()?,
+                };
+                return Some((clip, j, far));
+            }
+        }
+    }
+    None
+}
+
+/// How many faces of `b` lie on the plane through `origin` square to `keep` and face along `keep`,
+/// and their area. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) takes nothing
+/// past the flat and adds nothing short of it, so these faces only grow: where the flat stops short
+/// of the section, as over a shoulder, the trim leaves a step that is a new such face or widens one
+/// it joins, and material past the flat stays.
+fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
+    b.face_ids()
+        .filter(|&f| {
+            let Surface::Plane(p) = &b.face(f).surface else {
+                return false;
+            };
+            parallel(p.frame.z, keep)
+                && (p.frame.origin - origin).dot(keep).abs() <= tol::LINEAR
+                && outward(b, f, origin).dot(keep) > 0.0
+        })
+        .fold((0, 0.0), |(n, a), f| {
+            (n + 1, a + crate::measure::face_area(b, f))
+        })
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
@@ -6243,6 +6609,41 @@ fn meets_over_hollow(
         Some((false, upright)) => Some(upright),
         _ => None,
     }
+}
+
+/// At a concave wall junction the ball rounding the convex rim has to
+/// reach the upright on each wall before turning about it. Its centre
+/// then lies on the upright shifted one radius into the material, and on
+/// the inward offset of the sphere. Even the infinite line must reach it.
+fn rim_cannot_reach(body: &Brep, a: &Picked, b: &Picked, v: VertexId, radius: f64) -> bool {
+    let Some(common) = a.faces.into_iter().find(|f| b.faces.contains(f)) else {
+        return false;
+    };
+    let face = body.face(common);
+    let Surface::Sphere(s) = &face.surface else {
+        return false;
+    };
+    if face.reversed {
+        return false;
+    }
+    let p = body.vertex(v).point;
+    let [u, w] = [a, b].map(|pk| {
+        outward(
+            body,
+            if pk.faces[0] == common {
+                pk.faces[1]
+            } else {
+                pk.faces[0]
+            },
+            p,
+        )
+    });
+    let Some(axis) = u.cross(w).unit() else {
+        return false;
+    };
+    [u, w].into_iter().any(|normal| {
+        (p - s.frame.origin - normal * radius).cross(axis).norm() > s.radius - radius + tol::LINEAR
+    })
 }
 
 /// Whether the edge at `v` between the walls of pieces `i` and `j`, the faces they do not share,
@@ -6721,6 +7122,207 @@ fn ring_past_short_edge(
     (need < end_need).then_some(on * s.p.x)
 }
 
+/// The run past end `k`, at `v`, of a concave ring along a plane floor that ends on a plane
+/// parallel to its axis that its section never clears, as a pocket's floor fill past a short
+/// bevel: the walls past the bevel end it instead. Each circle about the axis through the section
+/// leaves the floor where it first meets the floor's edge on from `v`, up to where the section's
+/// nearest circle meets that edge, so the ring turns on just past the farthest of those points,
+/// and what it takes past them is cut away again: the frame, outline and height of the prism over
+/// the floor past that stretch of its edge, within the turn. Measured at the edge as [`piece`]
+/// turns it. None unless that stretch is straight, between plane walls parallel to the axis that
+/// stand on the floor to above the section, and comes nearer the axis all the way, so that each
+/// circle meets it once, without turning back behind `v`; and None where another edge of the floor
+/// lies outside the nearest circle within that turn, as at a boss in the fill's way.
+fn fill_past_short_edge(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    o: &Outline,
+    end: End,
+    k: usize,
+    v: VertexId,
+) -> Option<(f64, (Frame, Profile, f64))> {
+    let (
+        Path::Ring {
+            circle,
+            t0,
+            span,
+            full: false,
+        },
+        End::Trim(clip @ Clip::Plane { .. }),
+    ) = (s.path, end)
+    else {
+        return None;
+    };
+    if s.convex || ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0).is_some() {
+        return None;
+    }
+    let floor = (0..2).find(|&j| {
+        matches!(&body.face(pk.faces[j]).surface, Surface::Plane(p) if parallel(p.frame.z, circle.z))
+    })?;
+    let segments = &o.profile.loops[0].segments;
+    let inner = nearest_axis(segments);
+    // How far the section stands off the floor, and which way along the axis.
+    let off = segments
+        .iter()
+        .map(|sg| sg.segment.start().y - s.p.y)
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+    let (top, up) = (off.abs(), off.signum());
+    let height = |w: VertexId| ((body.vertex(w).point - circle.origin).dot(circle.z) - s.p.y) * up;
+    let flat = |p: Point3| {
+        let d = p - circle.origin;
+        Vec2::new(d.dot(circle.x), d.dot(circle.y))
+    };
+    // Whether the face across `c` is a plane wall that stands on the floor along it to above the
+    // section: each of its edges straight, and on the floor, above the section, or up the axis.
+    let upright = |c: CoedgeId| {
+        let Some(f) = run::across(body, c) else {
+            return false;
+        };
+        let Surface::Plane(p) = &body.face(f).surface else {
+            return false;
+        };
+        let stands = |x: &CoedgeId| {
+            let edge = body.edge(body.coedge(*x).edge);
+            let Some(Curve::Line(line)) = &edge.curve else {
+                return false;
+            };
+            let [a, b] = [edge.start, edge.end].map(height);
+            a >= -tol::LINEAR
+                && b >= -tol::LINEAR
+                && (parallel(line.dir, circle.z)
+                    || a.max(b) <= tol::LINEAR
+                    || a.min(b) >= top - tol::LINEAR)
+        };
+        p.frame.z.dot(circle.z).abs() <= tol::ANGULAR
+            && body
+                .face(f)
+                .loops
+                .iter()
+                .all(|&l| body.lp(l).coedges.iter().all(stands))
+    };
+    let way = if k == 0 { -1.0 } else { 1.0 };
+    let c0 = pk.coedges[floor];
+    let lp = body.lp(body.coedge(c0).lp);
+    let n = lp.coedges.len();
+    let at = lp.coedges.iter().position(|&c| c == c0)?;
+    let forward = body.coedge_end(c0) == v;
+    let start = flat(body.vertex(v).point);
+    let mut path = vec![start];
+    let (mut turn, mut farthest) = (0.0, 0.0_f64);
+    let mut walked = Vec::new();
+    let mut rest = None;
+    for step in 1..n {
+        let c = lp.coedges[if forward {
+            (at + step) % n
+        } else {
+            (at + n - step) % n
+        }];
+        if !matches!(body.edge(body.coedge(c).edge).curve, Some(Curve::Line(_))) || !upright(c) {
+            return None;
+        }
+        walked.push(c);
+        let w = if forward {
+            body.coedge_end(c)
+        } else {
+            body.coedge_start(c)
+        };
+        let a = path[path.len() - 1];
+        let b = flat(body.vertex(w).point);
+        let length = a.dist(b);
+        if length <= tol::LINEAR {
+            return None;
+        }
+        // Where the nearest circle, from outside it, first meets the edge.
+        let u = (b - a) / length;
+        let gap = inner * inner - a.cross(u).powi(2);
+        let meets = (gap >= 0.0)
+            .then(|| -a.dot(u) - gap.sqrt())
+            .filter(|t| (0.0..=length).contains(t));
+        let e = meets.map_or(b, |t| a + u * t);
+        if (e - a).dot(e) > tol::LINEAR * length {
+            return None;
+        }
+        turn += way * a.cross(e).atan2(a.dot(e));
+        if turn < -tol::ANGULAR {
+            return None;
+        }
+        farthest = farthest.max(turn);
+        path.push(e);
+        if meets.is_some() {
+            rest = Some((c, b));
+            break;
+        }
+    }
+    let (last, b) = rest?;
+    let m = path[path.len() - 1];
+    let stop = farthest + 1e-2;
+    if stop >= PI {
+        return None;
+    }
+    let turned = |t: f64, r: f64| {
+        let (sin, cos) = (way * t).sin_cos();
+        Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos) * (r / start.norm())
+    };
+    let close = turned(stop, 1.0);
+    // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
+    let within = |mut p: Vec2, mut q: Vec2| {
+        for side in [start.perp() * way, close.perp() * -way] {
+            let (fp, fq) = (side.dot(p), side.dot(q));
+            if fp < 0.0 && fq < 0.0 {
+                return false;
+            }
+            if fp < 0.0 {
+                p = p.lerp(q, fp / (fp - fq));
+            } else if fq < 0.0 {
+                q = q.lerp(p, fq / (fq - fp));
+            }
+        }
+        p.norm().max(q.norm()) > inner + tol::LINEAR
+    };
+    for &l in &body.face(pk.faces[floor]).loops {
+        for &c in &body.lp(l).coedges {
+            if c == c0 || (c != last && walked.contains(&c)) {
+                continue;
+            }
+            let edge = body.edge(body.coedge(c).edge);
+            if !matches!(edge.curve, Some(Curve::Line(_))) {
+                return None;
+            }
+            let (p, q) = if c == last {
+                (m, b)
+            } else {
+                (
+                    flat(body.vertex(edge.start).point),
+                    flat(body.vertex(edge.end).point),
+                )
+            };
+            if within(p, q) {
+                return None;
+            }
+        }
+    }
+    // Past the walked edge within the turn, inside the nearest circle back from where it meets
+    // the edge, and out beyond the section.
+    let far = 2.0 * (s.p.x + top) / (0.25 * stop).cos();
+    path.extend([
+        m * 0.5,
+        turned(stop, 0.5 * inner),
+        turned(stop, far),
+        turned(0.5 * stop, far),
+        turned(0.0, far),
+    ]);
+    let area: f64 = (0..path.len())
+        .map(|i| path[i].cross(path[(i + 1) % path.len()]))
+        .sum();
+    if area < 0.0 {
+        path.reverse();
+    }
+    let frame = circle.translated(circle.z * (s.p.y - 2.0 * top));
+    let behind = Profile::polygon(&path, &["behind"]);
+    Some((stop * s.p.x, (frame, behind, 4.0 * top)))
+}
+
 /// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
 fn ring_point(s: &Section, k: usize, turn: f64, q: Vec2) -> Point3 {
     let Path::Ring {
@@ -7006,6 +7608,15 @@ fn trimmed(
                 ));
             }
         }
+        if let Some((frame, outline, height)) = &bk.behind {
+            let cut = sweep::extrude(outline, frame, *height, &format!("{feature}_behind_{k}"))?;
+            tool = boolean::difference(&tool, &cut)?;
+            if tool.solid_ids().count() != 1 {
+                return Err(Error::Unsupported(
+                    "a pocket fill not cut once by the walls past its end".into(),
+                ));
+            }
+        }
         if bk.extra.is_empty() {
             continue;
         }
@@ -7021,6 +7632,12 @@ fn trimmed(
 /// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end
 /// `k`. That surface then ends only part of the strip, and the rest runs on to the tool's own end.
 fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
+    matches!(end, End::Trim(Clip::About { inside: false, .. })) && misses_round(s, o, end, k)
+}
+
+/// Whether a contact line of a straight piece passes wholly outside the cylinder or cone that
+/// trims end `k`.
+fn misses_round(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     let (
         Path::Prism { frame, .. },
         End::Trim(Clip::About {
@@ -7028,7 +7645,7 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
             axis,
             r0,
             slope,
-            inside: false,
+            ..
         }),
     ) = (s.path, end)
     else {
@@ -7038,6 +7655,91 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
         let p = s.path.place(s.p + dir * width, k == 1) - origin;
         let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
         a > 0.0 && c - b * b / a > slack
+    })
+}
+
+/// Whether a straight piece that fills, and ends at end `k` on a cylinder or cone kept inside
+/// whose axis lies square to it, is left standing past that surface: its contact misses the
+/// surface, as one under a boss's cap misses the cap's rim. The lines along the piece beyond a
+/// tangent plane of the surface along it lie on the side the surface takes away all along, but
+/// [`piece`] trims them only up to the plane through the axis behind the vertex. Past that plane
+/// the far end, and the planes the strip spills onto, may keep them. Where each keeps a line is
+/// linear across the section, so the corners of the section's part beyond the tangent plane are
+/// the points to ask. A piece that ends on the surface at both ends is trimmed by it all along,
+/// and a strip that spills onto the surface itself is left to that spill's trim.
+fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[Spill]) -> bool {
+    let (
+        Path::Prism { frame, length },
+        End::Trim(
+            clip @ Clip::About {
+                origin,
+                axis,
+                r0,
+                slope,
+                inside: true,
+            },
+        ),
+    ) = (s.path, ends[k])
+    else {
+        return false;
+    };
+    let onward = if k == 1 { frame.z } else { -frame.z };
+    let b = (s.path.place(s.p, k == 1) - origin).dot(onward);
+    if s.convex
+        || ends[1 - k] == ends[k]
+        || onward.dot(axis).abs() > tol::ANGULAR
+        || b <= 0.0
+        || !misses_round(s, o, ends[k], k)
+    {
+        return false;
+    }
+    let trims: Vec<Clip> = spills
+        .iter()
+        .filter_map(|sp| match sp.clip {
+            Bound::Clip(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    if trims.contains(&clip) {
+        return false;
+    }
+    let (far, end) = match ends[1 - k] {
+        End::Trim(c @ Clip::Plane { .. }) => (Some(c), f64::INFINITY),
+        End::Short(d) => (None, length - d),
+        _ => (None, length),
+    };
+    // Whether the far end and the planes the strip spills onto keep part of the line through `p`
+    // past the plane through the axis.
+    let kept = |p: Point3| {
+        let (mut from, mut to) = (b, end);
+        for c in trims.iter().chain(&far) {
+            if let Clip::Plane { origin, keep } = *c {
+                let (at, rate) = ((p - origin).dot(keep), onward.dot(keep));
+                if rate > 0.0 {
+                    to = to.min(at / rate);
+                } else if rate < 0.0 {
+                    from = from.max(at / rate);
+                } else if at < 0.0 {
+                    return false;
+                }
+            }
+        }
+        to > from + tol::LINEAR
+    };
+    let across = axis.cross(onward);
+    let beyond = |p: Point3, side: f64| {
+        let q = p - origin;
+        side * q.dot(across) - (r0 + slope * q.dot(axis))
+    };
+    let cap: Vec<Point3> = cap_points(o)
+        .into_iter()
+        .map(|q| s.path.place(q, k == 1))
+        .collect();
+    cap.iter().zip(cap.iter().cycle().skip(1)).any(|(&p, &q)| {
+        [-1.0, 1.0].into_iter().any(|side| {
+            let (bp, bq) = (beyond(p, side), beyond(q, side));
+            bp >= 0.0 && kept(p) || bp * bq < 0.0 && kept(p + (q - p) * (bp / (bp - bq)))
+        })
     })
 }
 
@@ -7418,6 +8120,12 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 }
                 _ => None,
             });
+            // Ends on one plane through the axis a whole turn apart close the ring on itself,
+            // unless its section reaches the axis.
+            let full = full
+                || (inner > tol::LINEAR
+                    && matches!(meridians, [Some(m0), Some(m1)]
+                        if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR));
             let (a0, total) = if full {
                 (t0, TAU)
             } else {
@@ -7527,6 +8235,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 // either side of the plane through the axis at the same distance. The near
                 // crossings are the surface's far side, which the edge's run up to the vertex
                 // keeps.
+                // A fill whose contact misses the surface lies past it all the way back to that
+                // plane.
+                let misses = !s.convex && misses_round(s, o, ends[k], k);
                 let axial = match (s.path, clip) {
                     (
                         Path::Prism { .. },
@@ -7539,14 +8250,23 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     ) if onward.dot(axis).abs() <= tol::ANGULAR => {
                         // The trim's box, square to the axis, reaches √2·reach behind the vertex
                         // at its corners.
-                        Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < 1.5 * reach)
+                        Some((ats[k] - origin).dot(onward))
+                            .filter(|&b| b > 0.0 && (misses || b < 1.5 * reach))
                     }
                     _ => None,
                 };
+                // Across the axis, the trim's box reaches that plane, or the piece's far end
+                // short of it, from every point of the section.
+                let across = match (axial, s.path) {
+                    (Some(b), Path::Prism { length, .. }) if misses => {
+                        reach.max(b.min(length + ext[1 - k]) + o.radius)
+                    }
+                    _ => reach,
+                };
                 let past = if enters {
-                    axial.map(|b| (onward, b))
+                    axial.map(|b| (onward, b, across))
                 } else {
-                    Some((onward, 0.0))
+                    Some((onward, 0.0, reach))
                 };
                 clipped_past(&tool, &clip, ats[k], past, reach, feature)?
             };
@@ -7658,20 +8378,20 @@ fn clipped(tool: &Brep, clip: &Clip, at: Point3, reach: f64, feature: &str) -> R
     clipped_past(tool, clip, at, None, reach, feature)
 }
 
-/// [`clipped`], and with `onward` `(d, b)` only what lies past the plane square to `d` that lies
-/// `b` behind `at`.
+/// [`clipped`], and with `onward` `(d, b, w)` only what lies past the plane square to `d` that
+/// lies `b` behind `at`, within `w` of `at` across the axis of a cylinder or cone.
 fn clipped_past(
     tool: &Brep,
     clip: &Clip,
     at: Point3,
-    onward: Option<(Vec3, f64)>,
+    onward: Option<(Vec3, f64, f64)>,
     reach: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
     match *clip {
         Clip::Plane { origin, keep } => {
             let o = at - keep * (at - origin).dot(keep);
+            let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
             let wrong = sweep::extrude(&square, &Frame::from_axis(o, -keep)?, reach, feature)?;
             boolean::difference(tool, &wrong)
         }
@@ -7682,19 +8402,21 @@ fn clipped_past(
             slope,
             inside,
         } => {
+            let across = onward.map_or(reach, |(_, _, w)| w);
+            let square = Profile::rect(Vec2::ZERO, 2.0 * across, 2.0 * across);
             let mut near = sweep::extrude(
                 &square,
                 &Frame::from_axis(at - axis * reach, axis)?,
                 2.0 * reach,
                 feature,
             )?;
-            if let Some((d, b)) = onward {
-                // The cube's part behind the plane, its corners within `√3·reach` of `at`.
-                let wide = Profile::rect(Vec2::ZERO, 4.0 * reach, 4.0 * reach);
+            if let Some((d, b, _)) = onward {
+                // The box's part behind the plane, its corners within `√3·across` of `at`.
+                let wide = Profile::rect(Vec2::ZERO, 4.0 * across, 4.0 * across);
                 let behind = sweep::extrude(
                     &wide,
                     &Frame::from_axis(at - d * b, -d)?,
-                    2.0 * reach,
+                    2.0 * across,
                     feature,
                 )?;
                 near = boolean::difference(&near, &behind)?;
@@ -9666,6 +10388,13 @@ mod tests {
             Vec3::new(0.0, 4.0, 0.0),
             Vec3::new(8.0, 5.0, 3.0),
         ];
+        assert_inner_box_grown(w);
+        // The inward corner displacement at w0 + w2 now projects
+        // backwards along w1, so no positive cutback closes this strip.
+        assert_inner_box_grown([w[0], Vec3::new(1., 4., 0.), Vec3::new(8., 6., 3.)]);
+    }
+
+    fn assert_inner_box_grown(w: [Vec3; 3]) {
         let body = parallelepiped(Vec3::ZERO, w).unwrap();
         let r = 0.5;
         let volume = w[0].cross(w[1]).dot(w[2]).abs();
