@@ -3069,7 +3069,10 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
                         break;
                     };
                     uv = Vec2::new(uv.x + du, uv.y + dv);
-                    if du.abs() + dv.abs() < 1e-13 {
+                    // Converged once the step is lost in the rounding of the parameters
+                    // themselves. A profile parametrised by its length runs to hundreds or
+                    // thousands, where a step never falls below a fixed 1e-13.
+                    if du.abs() + dv.abs() < 1e-13 * (1.0 + uv.x.abs() + uv.y.abs()) {
                         ok = true;
                         break;
                     }

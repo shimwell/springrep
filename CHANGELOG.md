@@ -13,6 +13,11 @@ turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
 
+A face turned from a spline whose parameter runs into the thousands, as one
+parametrised by its length in mm does, is boxed whole. Its box held only its
+edges, so a STEP read refused a void inside such a shell as lying outside it,
+and a difference refused or dropped one (#802).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
