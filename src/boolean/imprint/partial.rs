@@ -1,43 +1,56 @@
 //! A bounded patch can share part of another without covering all of it in either direction.
 
-use crate::{
-    boolean::domain::{Domain, Where},
-    geom::Surface,
-    math::Vec2,
-    tol,
-};
+use crate::{boolean::domain::Domain, geom::Surface, math::Vec2, tol};
 
-/// When the whole-window test fails, look for evidence of a common patch. This
-/// is grounds to refuse the contact, never to replace one surface by another.
-pub(super) fn possible(a: &Domain, b: &Domain) -> bool {
-    [(a, b), (b, a)].into_iter().any(|(from, to)| {
-        matches!(
-            from.surface,
-            Surface::Nurbs(_) | Surface::Ruled(_) | Surface::Extrusion(_) | Surface::Revolution(_)
-        ) && overlap(from, to)
-    })
+/// Two faces that lie on each other over some area, though neither lies wholly on the other's
+/// surface: patches cut from one spline surface with staggered windows.
+pub(in crate::boolean) struct Overlap {
+    /// A point the faces share, at its parameters on the first face and on the second.
+    pub at: (Vec2, Vec2),
+    /// Whether they also lie apart somewhere one covers the other.
+    pub parted: bool,
 }
 
-fn overlap(a: &Domain, b: &Domain) -> bool {
-    // Limit the search to the projected window of the other patch. Even a narrow
-    // strip between two staggered ends then gets samples across its width.
-    let (mut lo, mut hi) = (a.hi, a.lo);
-    let mid = (b.lo + b.hi) * 0.5;
-    for u in [b.lo.x, mid.x, b.hi.x] {
-        for v in [b.lo.y, mid.y, b.hi.y] {
-            let q = a.shift_into(a.surface.project(b.surface.eval(u, v)));
-            lo.x = lo.x.min(q.x.max(a.lo.x));
-            lo.y = lo.y.min(q.y.max(a.lo.y));
-            hi.x = hi.x.max(q.x.min(a.hi.x));
-            hi.y = hi.y.max(q.y.min(a.hi.y));
+/// How faces `a` and `b` lie where each covers the other, when at least one is swept or a spline.
+/// The two are the same point set there if they share some area and never part where either
+/// covers the other: then the share is a contact, or shared material, as on one surface.
+pub(in crate::boolean) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
+    let (mut at, mut parted) = (None, false);
+    for (from, to, swap) in [(a, b, false), (b, a, true)] {
+        if !matches!(
+            from.surface,
+            Surface::Nurbs(_) | Surface::Ruled(_) | Surface::Extrusion(_) | Surface::Revolution(_)
+        ) {
+            continue;
+        }
+        let (cell, apart) = scan(from, to);
+        parted |= apart;
+        at = at.or(cell.map(|(p, q)| if swap { (q, p) } else { (p, q) }));
+    }
+    at.map(|at| Overlap { at, parted })
+}
+
+/// Samples `from` across the window of `to` projected onto it, so that even a narrow strip
+/// between two staggered ends gets samples across its width. A sample counts where `to` covers it,
+/// away from both boundaries. Gives a corner of a cell of four samples on `to` with the same
+/// normal line, as parameters on both, and whether any sample `to` covers lies off it.
+fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool) {
+    let (mut lo, mut hi) = (from.hi, from.lo);
+    let mid = (to.lo + to.hi) * 0.5;
+    for u in [to.lo.x, mid.x, to.hi.x] {
+        for v in [to.lo.y, mid.y, to.hi.y] {
+            let q = from.shift_into(from.surface.project(to.surface.eval(u, v)));
+            lo.x = lo.x.min(q.x.max(from.lo.x));
+            lo.y = lo.y.min(q.y.max(from.lo.y));
+            hi.x = hi.x.max(q.x.min(from.hi.x));
+            hi.y = hi.y.max(q.y.min(from.hi.y));
         }
     }
+    let (mut cell, mut apart, mut off) = (None, false, Vec::new());
     if lo.x >= hi.x || lo.y >= hi.y {
-        return false;
+        return (cell, apart);
     }
-
-    // Require a cell with all four corners strictly inside both faces and
-    // opposite normals at each. A row of points on a tangent line is not a cell.
+    // A row of points on a tangent line is not a cell.
     let mut above = [false; 5];
     for i in 1..=5 {
         let u = lo.x + (hi.x - lo.x) * i as f64 / 6.0;
@@ -45,20 +58,46 @@ fn overlap(a: &Domain, b: &Domain) -> bool {
         for j in 0..5 {
             let v = lo.y + (hi.y - lo.y) * (j + 1) as f64 / 6.0;
             let uv = Vec2::new(u, v);
-            let p = a.surface.eval(u, v);
-            let Where::Inside(q) = b.locate(p) else {
-                continue;
-            };
-            if a.winding(uv) == 0 || a.on_boundary(p) {
+            if from.winding(uv) == 0 {
                 continue;
             }
-            let (n, m) = (a.outward(uv), b.outward(q));
-            row[j] = n.dot(m) < 0.0 && n.cross(m).norm() <= tol::TANGENT;
-            if j > 0 && row[j] && row[j - 1] && above[j] && above[j - 1] {
-                return true;
+            let p = from.surface.eval(u, v);
+            let q = to.surface.project(p);
+            let foot = to.surface.eval(q.x, q.y);
+            if foot.dist(p) > tol::LINEAR {
+                off.push((p, q));
+                continue;
+            }
+            let Some(q) = to.inside_point(p, q) else {
+                continue;
+            };
+            if from.on_boundary(p) || to.on_boundary(foot) {
+                continue;
+            }
+            if from
+                .surface
+                .normal(u, v)
+                .cross(to.surface.normal(q.x, q.y))
+                .norm()
+                > tol::TANGENT
+            {
+                apart = true;
+                continue;
+            }
+            row[j] = true;
+            if cell.is_none() && j > 0 && row[j - 1] && above[j] && above[j - 1] {
+                cell = Some((uv, q));
             }
         }
         above = row;
     }
-    false
+    // Whether `to` covers a sample off it matters only where the faces share a cell.
+    apart |= cell.is_some()
+        && off.into_iter().any(|(p, q)| {
+            !from.on_boundary(p)
+                && to
+                    .inside_point(p, q)
+                    .is_some_and(|q| !to.on_boundary(to.surface.eval(q.x, q.y)))
+        });
+    (cell, apart)
 }

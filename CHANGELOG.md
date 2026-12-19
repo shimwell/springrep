@@ -13,6 +13,12 @@ turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
 
+`boolean::imprint` imprints two faces that lie on each other wherever either
+covers the other, though neither lies wholly on the other's surface, as spline
+patches cut from one surface with staggered windows. They were refused before,
+and under `Glue::Off` the parts' intersection, which is empty, came out as an
+invalid solid of volume 0 (#807).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
