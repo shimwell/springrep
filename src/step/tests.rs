@@ -769,7 +769,7 @@ fn a_subassembly_without_a_shape_definition_representation_is_placed() {
 }
 
 #[test]
-fn a_part_in_two_subassemblies_keeps_its_material_name_on_each_path() {
+fn a_part_in_two_subassemblies_keeps_its_material_on_each_path() {
     let text = assembly_text(false);
     let file = super::part21::parse(text.as_bytes()).unwrap();
     let block = step_ids(&file, "PRODUCT_DEFINITION")[0];
@@ -828,7 +828,11 @@ ENDSEC;\nEND-ISO-10303-21;\n"
     assert_eq!(paths, want);
     for body in &import.bodies {
         assert_eq!(body.name.as_deref(), Some("blk"));
-        assert_eq!(body.material_name.as_deref(), Some("steel"));
+        let steel = super::Material {
+            id: "steel".into(),
+            name: "steel".into(),
+        };
+        assert_eq!(body.material, Some(steel));
     }
     // The block in the second subassembly lies where that subassembly puts it.
     assert_eq!(import.bodies[2].placement.t, Vec3::new(0.0, 50.0, 0.0));

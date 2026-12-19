@@ -2815,10 +2815,11 @@ solid never pinches.
   styled on its own is in `face_colours`. Only a surface style counts: a curve's colour is not a
   body's. Each entry in `uses` is the STEP id of the assembly use at the same position in
   `instance`.
-  A body's `material_name` is that of its product's material, where a `PROPERTY_DEFINITION` of
-  the product's definition, or of the definition's shape, has a representation named
-  `material name`: the first of its descriptive items to give a name, or else a description.
-  Every solid of the product has it, however it is placed.
+  A body's `material` is its product's, where a `PROPERTY_DEFINITION` of the product's
+  definition, or of the definition's shape, has a representation named `material name`. The first
+  of its descriptive items to give a name or a description gives a `Material`: the item's name is
+  its `id` and the item's description its `name`, and where one of the two is empty, both are the
+  other. Every solid of the product has it, however it is placed.
   Each body also gives the representation that holds its solid and the `placement` from
   representation coordinates in millimetres to the import, including scale and reflection.
   The `path` is the route the reader took to the solid, outermost first: the root

@@ -149,13 +149,24 @@ pub struct Body {
     pub uses: Vec<u64>,
     /// The body's surface colour, red, green and blue in 0 to 1, where the file gives one.
     pub colour: Option<[f64; 3]>,
-    /// The name of the material of the product whose shape holds the solid, where the file gives
-    /// one: a `PROPERTY_DEFINITION` of the product's definition, or of that definition's shape,
-    /// whose `PROPERTY_DEFINITION_REPRESENTATION` uses a representation named `material name`.
-    /// The name is the first of that representation's `DESCRIPTIVE_REPRESENTATION_ITEM`s to give
-    /// a name or a description, its name before its description. Every solid of the product has
-    /// it, wherever it is placed; where the file gives the product several, the first is kept.
-    pub material_name: Option<String>,
+    /// The material of the product whose shape holds the solid, where the file gives one: a
+    /// `PROPERTY_DEFINITION` of the product's definition, or of that definition's shape, whose
+    /// `PROPERTY_DEFINITION_REPRESENTATION` uses a representation named `material name`. The
+    /// first of that representation's `DESCRIPTIVE_REPRESENTATION_ITEM`s to give a name or a
+    /// description gives the material: the item's name is its `id` and the item's description its
+    /// `name`, and where one of the two is empty, both are the other. Every solid of the product
+    /// has it, wherever it is placed; where the file gives the product several, the first is kept.
+    pub material: Option<Material>,
+}
+
+/// A material a file assigns to a solid.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Material {
+    /// What identifies the material, such as a code or a grade.
+    pub id: String,
+    /// What the material is called.
+    pub name: String,
 }
 
 /// Two faces of one placed solid that share no edge but meet, or one face, given twice, whose own
@@ -974,7 +985,7 @@ pub(super) fn read_in(
     let mut counter = 0usize;
     let mut index = 0usize;
     let colours = colours(&file);
-    let materials = material_names(&file);
+    let materials = materials(&file);
     let mut bodies = Vec::new();
     let mut face_colours = Vec::new();
     let mut face_sources = Vec::new();
@@ -1084,7 +1095,7 @@ pub(super) fn read_in(
                     instance: pl.uses.iter().map(|&u| use_name(&file, u)).collect(),
                     uses: pl.uses.clone(),
                     colour: colours.get(&pl.solid).copied(),
-                    material_name: pl.product.and_then(|pd| materials.get(&pd).cloned()),
+                    material: pl.product.and_then(|pd| materials.get(&pd).cloned()),
                 }));
                 for &(k, bounds) in turned {
                     // Each solid the read gives is reported at its own position.
@@ -1156,9 +1167,9 @@ fn use_name(file: &File, used: u64) -> String {
         .unwrap_or_else(|| format!("#{used}"))
 }
 
-/// The name of the material of each product definition the file gives one, by the definition's
-/// id, as [`Body::material_name`] says.
-fn material_names(file: &File) -> HashMap<u64, String> {
+/// The material of each product definition the file gives one, by the definition's id, as
+/// [`Body::material`] says.
+fn materials(file: &File) -> HashMap<u64, Material> {
     let mut out = HashMap::default();
     for e in &file.entities {
         let Some(p) = e.part("PROPERTY_DEFINITION_REPRESENTATION") else {
@@ -1179,22 +1190,25 @@ fn material_names(file: &File) -> HashMap<u64, String> {
         let defined = params(file, defined, "PRODUCT_DEFINITION_SHAPE")
             .and_then(|q| q.get(2).and_then(Param::as_ref))
             .unwrap_or(defined);
-        if let Some(name) = material_name(file, rep) {
-            out.entry(defined).or_insert(name);
+        if let Some(material) = material(file, rep) {
+            out.entry(defined).or_insert(material);
         }
     }
     out
 }
 
-/// The material name representation `rep` gives, if it is named `material name`.
-fn material_name(file: &File, rep: u64) -> Option<String> {
+/// The material representation `rep` gives, if it is named `material name`.
+fn material(file: &File, rep: u64) -> Option<Material> {
     let p = representation_params(file, rep)?;
     if !p.first()?.as_str()?.eq_ignore_ascii_case("material name") {
         return None;
     }
     refs(p.get(1)).into_iter().find_map(|item| {
         let d = file.get(item)?.part("DESCRIPTIVE_REPRESENTATION_ITEM")?;
-        text(d.first()).or_else(|| text(d.get(1)))
+        let (id, name) = (text(d.first()), text(d.get(1)));
+        let id = id.or_else(|| name.clone())?;
+        let name = name.unwrap_or_else(|| id.clone());
+        Some(Material { id, name })
     })
 }
 
