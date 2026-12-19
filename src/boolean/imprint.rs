@@ -1,7 +1,7 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
-mod partial;
+pub(super) mod partial;
 mod rim;
 mod seam;
 
@@ -83,8 +83,11 @@ pub struct Imprinted {
 /// take a common meridian. Seams held at different angles and a ball meeting an open
 /// socket with a different polar axis can give [`Error::Unsupported`].
 ///
-/// Coincidence on swept and spline surfaces is tested by sampling. A detected disagreement
-/// within a common outline or a partial overlap the splitter cannot place is refused.
+/// Coincidence on swept and spline surfaces is tested by sampling. Faces that lie on each other
+/// wherever either covers the other meet over what they share, though neither lies wholly on the
+/// other's surface, as patches cut from one spline surface with staggered windows. A detected
+/// disagreement within a common outline, or faces that lie on each other over part of what they
+/// share and apart elsewhere, are refused.
 ///
 /// With [`Glue::Off`], shared material is [`Error::InvalidInput`] naming the two part indices.
 /// [`Glue::Partial`] gives the same result without looking for shared material, and
@@ -217,12 +220,17 @@ fn opposed(a: &Domain, b: &Domain) -> Result<bool> {
         }
     }
     if !ssi::same_domain_faces(a, b) {
-        if partial::possible(a, b) {
+        let Some(o) = partial::overlap(a, b) else {
+            return Ok(false);
+        };
+        let opposed = a.outward(o.at.0).dot(b.outward(o.at.1)) < 0.0;
+        if opposed && o.parted {
             return Err(Error::Unsupported(
-                "a common patch extends over only part of both surface windows".into(),
+                "two faces lie on each other over part of what they share and apart elsewhere"
+                    .into(),
             ));
         }
-        return Ok(false);
+        return Ok(opposed);
     }
     for (from, to) in [(a, b), (b, a)] {
         if let Some(uv) = from.interior_point()

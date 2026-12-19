@@ -419,7 +419,7 @@ fn a_parabolic_roof_cuts_neither_one_or_both_slabs() {
 }
 
 #[test]
-fn staggered_spline_patches_must_not_lose_their_contact() {
+fn staggered_spline_patches_meet_over_what_they_share() {
     // Both roofs are z = 2 + x(2 − x)/2. The base covers x in [0,2] and
     // the cap [1/4,9/4], so neither spline covers the other's whole window.
     let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
@@ -448,11 +448,10 @@ fn staggered_spline_patches_must_not_lose_their_contact() {
         "cap",
     )
     .unwrap();
-    for parts in [[&base, &cap], [&cap, &base]] {
-        for glue in GLUES {
-            assert!(matches!(imprint(&parts, glue), Err(Error::Unsupported(_))));
-        }
-    }
+    // They meet over x in [1/4,2] and y in [0,2]: twice the integral of √(1 + (1 − x)²) there.
+    let area = 15.0 / 16.0 + 2.0f64.ln() + 2.0f64.sqrt() + 1.0f64.asinh();
+    assembly(&[&base, &cap], &[7, 7], &[area]);
+    assembly(&[&cap, &base], &[7, 7], &[area]);
 }
 
 #[test]

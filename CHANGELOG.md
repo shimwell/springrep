@@ -33,6 +33,11 @@ point the caller chooses: the signed volume of the cone from that point over
 the face. Over a closed shell the shares sum to its volume, whatever the point
 (#811).
 
+`boolean::imprint` imprints two faces that lie on each other wherever either
+covers the other, though neither lies wholly on the other's surface, as spline
+patches cut from one surface with staggered windows. They were refused before
+(#807).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
