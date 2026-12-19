@@ -28,6 +28,10 @@ taken out by another ball, when the file marks a pole with a vertex loop. It is
 the whole sphere less its holes. It was read as a cap closing on that pole
 before, and refused (#804).
 
+`measure::face_volume` gives a face's share of its solid's volume about a
+point the caller chooses: the volume of the cone from that point over the face.
+Over a closed shell the shares sum to its volume, whatever the point (#811).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

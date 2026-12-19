@@ -1890,6 +1890,17 @@ pub fn face_area(b: &Brep, f: FaceId) -> f64 {
     face_integrals(b, f, c, scale, EXACT).0
 }
 
+/// The volume of the cone from `apex` over face `f`: `⅓∬ (p − apex)·n dA`, `n` the face's outward
+/// normal. Over the faces of a closed shell the shares sum to the volume it encloses, whatever the
+/// apex.
+pub fn face_volume(b: &Brep, f: FaceId, apex: Point3) -> f64 {
+    // Not kept in the face's memo, which holds its share about the arena's own reference point.
+    let (_, scale) = reference(b);
+    face_integrals_anew(&Ctx::NONE, b, f, apex, scale, EXACT)
+        .expect("a context never canceled")
+        .1
+}
+
 /// The area of every face in the arena.
 pub fn area(b: &Brep) -> f64 {
     twins::area(&Ctx::NONE, b).expect("a context never canceled")
@@ -2022,7 +2033,7 @@ pub fn solid_volume_sign(b: &Brep, s: SolidId) -> f64 {
         .solid_faces(s)
         .into_iter()
         .map(|f| {
-            let fv = face_volume(b, f);
+            let fv = rough_volume(b, f);
             fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0
         })
         .sum();
@@ -2045,7 +2056,7 @@ pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> 
     let (c, scale) = reference(b);
     let mut rough = 0.0;
     for &f in faces {
-        let fv = face_volume_in(ctx, b, f)?;
+        let fv = rough_volume_in(ctx, b, f)?;
         rough += fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0;
     }
     if rough.abs() > 1e4 * ROUGH * scale * scale * scale {
@@ -2060,15 +2071,15 @@ pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> 
 
 /// Works out face `f`'s rough volume share now, in its memo: a copy moved rigidly keeps it.
 pub(crate) fn prime_face_volume(b: &Brep, f: FaceId) {
-    face_volume(b, f);
+    rough_volume(b, f);
 }
 
-fn face_volume(b: &Brep, f: FaceId) -> FaceVolume {
-    face_volume_in(&Ctx::NONE, b, f).expect("a context never canceled")
+fn rough_volume(b: &Brep, f: FaceId) -> FaceVolume {
+    rough_volume_in(&Ctx::NONE, b, f).expect("a context never canceled")
 }
 
-/// [`face_volume`] under `ctx`, kept in the face's memo only when worked out whole.
-fn face_volume_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<FaceVolume> {
+/// [`rough_volume`] under `ctx`, kept in the face's memo only when worked out whole.
+fn rough_volume_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<FaceVolume> {
     let memo = &b.memo(f).volume;
     if let Some(v) = memo.get() {
         return Ok(*v);
