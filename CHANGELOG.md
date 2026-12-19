@@ -13,6 +13,11 @@ turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
 
+`step::read` reads a ball with a hole in its side, such as a flat cut or a bite
+taken out by another ball, when the file marks a pole with a vertex loop. It is
+the whole sphere less its holes. It was read as a cap closing on that pole
+before, and refused (#804).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
