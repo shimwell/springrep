@@ -13,6 +13,10 @@ turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
 
+`measure::face_volume` gives a face's share of its solid's volume about a
+point the caller chooses: the volume of the cone from that point over the face.
+Over a closed shell the shares sum to its volume, whatever the point (#811).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

@@ -21,6 +21,12 @@ pub fn face_area(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<f64> {
     ctx.finish(Ok(crate::measure::face_area(b, f)))
 }
 
+/// [`crate::measure::face_volume`], under `ctx`.
+pub fn face_volume(ctx: &Ctx, b: &Brep, f: FaceId, apex: Point3) -> Result<f64> {
+    ctx.poll()?;
+    ctx.finish(Ok(crate::measure::face_volume(b, f, apex)))
+}
+
 /// [`crate::measure::solid_volume`], under `ctx`.
 pub fn solid_volume(ctx: &Ctx, b: &Brep, s: SolidId) -> Result<f64> {
     ctx.poll()?;

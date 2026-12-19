@@ -117,6 +117,66 @@ fn a_ball_has_two_fifths_v_r_squared_about_every_axis() {
 }
 
 #[test]
+fn a_hemisphere_has_the_cones_closed_forms_about_any_apex() {
+    // Radius 3 over z = 0. About an apex `a`, the dome gives ⅓∬ (p − a)·n dA = ⅓·r·2πr² +
+    // ⅓(0 − a)·πr²ẑ, its vector area being πr²ẑ, and the base ⅓·a_z·πr²: together the volume.
+    let r = 3.0;
+    let p = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                seg(
+                    Segment::Arc {
+                        center: Vec2::ZERO,
+                        radius: r,
+                        start: 0.0,
+                        sweep: PI / 2.0,
+                    },
+                    "dome",
+                ),
+                seg(
+                    Segment::Line {
+                        a: Vec2::new(0.0, r),
+                        b: Vec2::ZERO,
+                    },
+                    "axis",
+                ),
+                seg(
+                    Segment::Line {
+                        a: Vec2::ZERO,
+                        b: Vec2::new(r, 0.0),
+                    },
+                    "base",
+                ),
+            ],
+        }],
+    };
+    let b = revolve(&p, &xz(), Vec3::ZERO, Vec3::Z, TAU, "h").unwrap();
+    let face = |round: bool| {
+        b.face_ids()
+            .find(|&f| matches!(b.face(f).surface, Surface::Sphere(_)) == round)
+            .unwrap()
+    };
+    let (dome, base) = (face(true), face(false));
+    for a in [
+        Vec3::ZERO,
+        Vec3::new(1.0, -2.0, 0.5),
+        Vec3::new(-7.0, 4.0, -9.0),
+    ] {
+        let want_dome = 2.0 / 3.0 * PI * r * r * r - PI * r * r * a.z / 3.0;
+        let want_base = PI * r * r * a.z / 3.0;
+        for (got, want) in [
+            (measure::face_volume(&b, dome, a), want_dome),
+            (measure::face_volume(&b, base, a), want_base),
+        ] {
+            assert!(
+                (got - want).abs() <= 1e-12 * r * r * r,
+                "{a:?}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_torus_has_the_torus_formulas() {
     // Tube radius a = 2 at R = 10 round z: V = 2π²Ra², along the axis V(R² + 3a²/4), across it
     // V(R²/2 + 5a²/8).
