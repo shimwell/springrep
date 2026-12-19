@@ -1634,6 +1634,112 @@ fn a_ball_bounded_by_vertex_loops_at_both_poles_is_read_whole() {
     }
 }
 
+/// One solid whose only face is the whole of surface #5, given by `surface` with the instances it
+/// uses from #20, used as `sense` says and bounded by a `VERTEX_LOOP` at `at`, or by nothing.
+fn whole_face(surface: &str, at: Option<Vec3>, sense: &str) -> String {
+    let (bound, held) = match at {
+        Some(p) => (
+            "#10",
+            format!(
+                "#7=CARTESIAN_POINT('',({:?},{:?},{:?}));\n#8=VERTEX_POINT('',#7);\n\
+                 #9=VERTEX_LOOP('',#8);\n#10=FACE_BOUND('',#9,.T.);\n",
+                p.x, p.y, p.z
+            ),
+        ),
+        None => ("", String::new()),
+    };
+    step_file(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#6=AXIS1_PLACEMENT('',#1,#2);
+{surface}
+{held}#11=ADVANCED_FACE('',({bound}),#5,{sense});
+#12=CLOSED_SHELL('',(#11));
+#13=MANIFOLD_SOLID_BREP('',#12);"
+    ))
+}
+
+/// A face that is the whole of a ring torus, or of a profile turned a whole turn, has no edge to
+/// be bounded by, so a writer bounds it by a vertex loop or by nothing; it is read with the
+/// kernel's seams. Volumes and areas by Pappus's theorems: the torus R 20 r 5, 1000 pi^2 and
+/// 400 pi^2; the square of half side 5 about (20, 0, 0) with its corners rounded by four
+/// parabolic arcs, a closed spline of area 250 / 3 (Archimedes, *Quadrature of the Parabola*) and
+/// length 20 + 10 sqrt 2 ln(1 + sqrt 2); the half ellipse of semi-axes 10 and 5 from pole to pole,
+/// the spheroid of 2000 pi / 3 and 200 pi + (100 pi / sqrt 3) ln(2 + sqrt 3). A vertex loop at the
+/// seams' vertex is that vertex; one elsewhere is a vertex of its own.
+#[test]
+fn whole_faces_of_revolution_bounded_by_a_vertex_loop_alone_are_read() {
+    let torus = "#5=TOROIDAL_SURFACE('',#4,20.,5.);".to_string();
+    let square = |poles: &str| {
+        format!(
+            "#5=SURFACE_OF_REVOLUTION('',#20,#6);
+#20=B_SPLINE_CURVE_WITH_KNOTS('',2,({poles}),.UNSPECIFIED.,.T.,.F.,(3,2,2,2,3),\
+(0.,1.,2.,3.,4.),.UNSPECIFIED.);
+#21=CARTESIAN_POINT('',(25.,0.,0.));
+#22=CARTESIAN_POINT('',(25.,0.,5.));
+#23=CARTESIAN_POINT('',(20.,0.,5.));
+#24=CARTESIAN_POINT('',(15.,0.,5.));
+#25=CARTESIAN_POINT('',(15.,0.,0.));
+#26=CARTESIAN_POINT('',(15.,0.,-5.));
+#27=CARTESIAN_POINT('',(20.,0.,-5.));
+#28=CARTESIAN_POINT('',(25.,0.,-5.));"
+        )
+    };
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let half_ellipse = format!(
+        "#5=SURFACE_OF_REVOLUTION('',#20,#6);
+#20=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#21,#22,#23,#24,#25),.UNSPECIFIED.,.F.,.F.) \
+B_SPLINE_CURVE_WITH_KNOTS((3,2,3),(0.,1.,2.),.UNSPECIFIED.) CURVE() \
+GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,{w:?},1.,{w:?},1.)) \
+REPRESENTATION_ITEM(''));
+#21=CARTESIAN_POINT('',(0.,0.,5.));
+#22=CARTESIAN_POINT('',(10.,0.,5.));
+#23=CARTESIAN_POINT('',(10.,0.,0.));
+#24=CARTESIAN_POINT('',(10.,0.,-5.));
+#25=CARTESIAN_POINT('',(0.,0.,-5.));"
+    );
+    let (r2, r3) = (2f64.sqrt(), 3f64.sqrt());
+    let ring = (1000.0 * PI * PI, 400.0 * PI * PI);
+    let rounded = (
+        10000.0 * PI / 3.0,
+        40.0 * PI * (20.0 + 10.0 * r2 * (1.0 + r2).ln()),
+    );
+    let spheroid = (
+        2000.0 * PI / 3.0,
+        200.0 * PI + 100.0 * PI / r3 * (2.0 + r3).ln(),
+    );
+    let (seam, inside, pole) = (
+        Vec3::new(25.0, 0.0, 0.0),
+        Vec3::new(0.0, 15.0, 0.0),
+        Vec3::new(0.0, 0.0, -5.0),
+    );
+    // The square listed so its surface faces out of the solid, and listed the other way round
+    // with the face against its surface; the half ellipse runs down, against its surface too.
+    let (out, back) = (
+        "#21,#22,#23,#24,#25,#26,#27,#28,#21",
+        "#21,#28,#27,#26,#25,#24,#23,#22,#21",
+    );
+    for (name, surface, at, sense, (volume, area), vertices) in [
+        ("torus", torus.clone(), None, ".T.", ring, 1),
+        ("torus held at its seams", torus, Some(seam), ".T.", ring, 1),
+        (
+            "square held inside",
+            square(out),
+            Some(inside),
+            ".T.",
+            rounded,
+            2,
+        ),
+        ("square against", square(back), None, ".F.", rounded, 1),
+        ("half ellipse", half_ellipse, Some(pole), ".F.", spheroid, 2),
+    ] {
+        let text = whole_face(&surface, at, sense);
+        assert_eq!(reads_exactly(&text, name, volume, area), vertices, "{name}");
+    }
+}
+
 #[test]
 fn vertex_loops_close_cones_on_their_apex() {
     let cone = cone_with_vertex_loop("CONICAL_SURFACE('',#12,6.,0.876058050598193)");

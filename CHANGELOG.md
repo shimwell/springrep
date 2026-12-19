@@ -8,6 +8,11 @@ representation named `material name` of a property of the product's definition
 or of its shape. The descriptive item's name is the `id` and its description the
 `name`; where one of the two is empty, both are the other (#562).
 
+`step::read` reads a face that is the whole of a ring torus, or of a profile
+turned a whole turn that closes on itself or has both ends on the axis, when the
+file bounds it by a vertex loop alone. It gives the face the seams the kernel
+makes for it. Such a face was refused as one without bounds before (#800).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

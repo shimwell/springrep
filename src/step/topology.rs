@@ -17,7 +17,7 @@ use crate::{
     boolean::classify,
     check,
     geom::{Circle, Cone, Curve, Line, Surface, azimuth_turns, plane_meets},
-    math::{Frame, Point3, Transform, Vec2},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     sew::face::{self, Side, gap_is_pole, pole_free},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, project_on},
@@ -1285,6 +1285,72 @@ impl<'g, 'a> Reader<'g, 'a> {
         }
     }
 
+    /// Bounds a face that is the whole of a closed surface, which a file bounds by vertex loops
+    /// alone, by the kernel's seams for it: [`whole_seams`] round the parameter rectangle, or
+    /// [`pole_to_pole`] used both ways. A vertex loop at a seam's vertex becomes that vertex; any
+    /// other stays a point of the face. Leaves `bounds` empty on any other surface.
+    fn whole(
+        &mut self,
+        id: u64,
+        surface: &Surface,
+        reversed: bool,
+        bounds: &mut Vec<(bool, Vec<Use>)>,
+        points: &mut Vec<usize>,
+    ) {
+        if let Some((meridian, parallel)) = whole_seams(surface) {
+            let (d0, _) = meridian.domain();
+            let v = self.vertex_near(id, meridian.eval(d0), points);
+            let m = self.seam_edge(id, meridian, v, v);
+            let p = self.seam_edge(id, parallel, v, v);
+            // Along the parallel, up the meridian, back and down; the other way round for a face
+            // against its surface.
+            let mut uses = vec![(p, false), (m, false), (p, true), (m, true)];
+            if reversed {
+                uses = uses.into_iter().rev().map(|(e, r)| (e, !r)).collect();
+            }
+            let uses = uses
+                .into_iter()
+                .map(|(edge, reversed)| Use { edge, reversed })
+                .collect();
+            bounds.push((true, uses));
+        } else if let Some(profile) = pole_to_pole(surface) {
+            let (d0, d1) = profile.domain();
+            let a = self.vertex_near(id, profile.eval(d0), points);
+            let b = self.vertex_near(id, profile.eval(d1), points);
+            let seam = self.seam_edge(id, profile, a, b);
+            let uses = [false, true].map(|reversed| Use {
+                edge: seam,
+                reversed,
+            });
+            bounds.push((true, uses.to_vec()));
+        }
+    }
+
+    /// The vertex at `q`: one of `points`, a vertex loop's, within the kernel tolerance of it,
+    /// taken from them, or a new one.
+    fn vertex_near(&mut self, id: u64, q: Point3, points: &mut Vec<usize>) -> usize {
+        if let Some(k) = points
+            .iter()
+            .position(|&v| self.raw.points[v].dist(q) <= tol::LINEAR)
+        {
+            return points.remove(k);
+        }
+        self.raw.points.push(q);
+        self.raw.vertex_ids.push(id);
+        self.raw.points.len() - 1
+    }
+
+    fn seam_edge(&mut self, id: u64, curve: Curve, start: usize, end: usize) -> usize {
+        self.raw.edges.push(RawEdge {
+            id,
+            curve,
+            start,
+            end,
+            faces: Vec::new(),
+        });
+        self.raw.edges.len() - 1
+    }
+
     fn face(&mut self, id: u64, flip_face: bool) -> Result<usize> {
         let (_, a) = self.params(id, &["ADVANCED_FACE", "FACE_SURFACE"])?;
         let name = a.first().and_then(Param::as_str).unwrap_or("").to_string();
@@ -1300,7 +1366,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 Bound::Vertex(v) => apexes.push(v),
             }
         }
-        let (mut apexes, points): (Vec<usize>, Vec<usize>) = apexes
+        let (mut apexes, mut points): (Vec<usize>, Vec<usize>) = apexes
             .into_iter()
             .partition(|&v| closes_at(&surface, self.raw.points[v]));
         for &v in &points {
@@ -1388,10 +1454,13 @@ impl<'g, 'a> Reader<'g, 'a> {
                 );
             }
         }
+        let reversed = !same_sense ^ flip_face;
+        if bounds.is_empty() && apexes.is_empty() {
+            self.whole(id, &surface, reversed, &mut bounds, &mut points);
+        }
         if bounds.is_empty() {
             return unsupported(id, "face without bounds");
         }
-        let reversed = !same_sense ^ flip_face;
         if self
             .seamed_band(id, &surface, reversed, &mut bounds)
             .is_none()
@@ -1413,7 +1482,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             id,
             name,
             surface,
-            reversed: !same_sense ^ flip_face,
+            reversed,
             bounds,
             points,
         });
@@ -1927,6 +1996,58 @@ fn poles(s: &Surface) -> Vec<Point3> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The meridian and the parallel through the point where both parameters start, of a ring torus
+/// or of a closed profile turned a whole turn clear of its axis.
+fn whole_seams(s: &Surface) -> Option<(Curve, Curve)> {
+    let parallel = |origin: Point3, axis: Vec3, q: Point3| -> Option<Curve> {
+        let axis = axis.unit()?;
+        let centre = origin + axis * (q - origin).dot(axis);
+        let radius = q.dist(centre);
+        let frame = Frame::new(centre, axis, (q - centre).unit()?).ok()?;
+        (radius > tol::LINEAR).then_some(Curve::Circle(Circle { frame, radius }))
+    };
+    match s {
+        Surface::Torus(t) if t.major > t.minor + tol::LINEAR => {
+            let f = &t.frame;
+            let meridian = Curve::Circle(Circle {
+                frame: Frame::new(f.origin + f.x * t.major, -f.y, f.x).ok()?,
+                radius: t.minor,
+            });
+            let q = f.origin + f.x * (t.major + t.minor);
+            Some((meridian, parallel(f.origin, f.z, q)?))
+        }
+        Surface::Revolution(r) => {
+            let (d0, d1) = r.curve.domain();
+            let q = r.curve.eval(d0);
+            let closed = r.curve.period().is_some() || r.curve.eval(d1).dist(q) <= tol::LINEAR;
+            if !closed || !d0.is_finite() || !d1.is_finite() {
+                return None;
+            }
+            Some((r.curve.clone(), parallel(r.origin, r.axis, q)?))
+        }
+        _ => None,
+    }
+}
+
+/// The profile of a surface of revolution whose two ends are distinct points of its axis.
+fn pole_to_pole(s: &Surface) -> Option<Curve> {
+    let Surface::Revolution(r) = s else {
+        return None;
+    };
+    let axis = r.axis.unit()?;
+    let (d0, d1) = r.curve.domain();
+    if r.curve.period().is_some() || !d0.is_finite() || !d1.is_finite() {
+        return None;
+    }
+    let off_axis = |p: Point3| {
+        let q = p - r.origin;
+        (q - axis * q.dot(axis)).norm()
+    };
+    let (a, b) = (r.curve.eval(d0), r.curve.eval(d1));
+    (off_axis(a) <= tol::LINEAR && off_axis(b) <= tol::LINEAR && a.dist(b) > tol::LINEAR)
+        .then(|| r.curve.clone())
 }
 
 /// Whether `a` and `b` are the same point of the parameter plane, not a period apart.
