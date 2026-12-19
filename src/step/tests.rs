@@ -1762,6 +1762,97 @@ REPRESENTATION_ITEM(''));
     }
 }
 
+/// A ball of radius 5 about the origin, its sphere's frame the global one, with the cap beyond 3
+/// along `(c, s, 0)` cut off flat for each `(c, s)` in `cuts`. Its sphere face is bounded by the
+/// cuts' circles of radius 4 and by a `VERTEX_LOOP` at the pole `(0, 0, pole)`.
+fn ball_cut_in_its_side(pole: f64, cuts: &[(f64, f64)]) -> String {
+    let (mut data, mut holes, mut faces) = (String::new(), String::new(), String::new());
+    for (k, &(c, s)) in cuts.iter().enumerate() {
+        let (i, x, y) = (k + 1, 3.0 * c, 3.0 * s);
+        data.push_str(&format!(
+            "#{i}00=CARTESIAN_POINT('',({x:?},{y:?},0.));
+#{i}01=DIRECTION('',({c:?},{s:?},0.));
+#{i}02=AXIS2_PLACEMENT_3D('',#{i}00,#{i}01,#2);
+#{i}03=CIRCLE('',#{i}02,4.);
+#{i}04=CARTESIAN_POINT('',({x:?},{y:?},4.));
+#{i}05=VERTEX_POINT('',#{i}04);
+#{i}06=EDGE_CURVE('',#{i}05,#{i}05,#{i}03,.T.);
+#{i}07=ORIENTED_EDGE('',*,*,#{i}06,.T.);
+#{i}08=EDGE_LOOP('',(#{i}07));
+#{i}09=FACE_OUTER_BOUND('',#{i}08,.T.);
+#{i}10=PLANE('',#{i}02);
+#{i}11=ADVANCED_FACE('',(#{i}09),#{i}10,.T.);
+#{i}12=FACE_BOUND('',#{i}08,.F.);\n"
+        ));
+        holes.push_str(&format!(",#{i}12"));
+        faces.push_str(&format!(",#{i}11"));
+    }
+    step_file(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SPHERICAL_SURFACE('',#4,5.);
+#6=CARTESIAN_POINT('',(0.,0.,{pole:?}));
+#7=VERTEX_POINT('',#6);
+#8=VERTEX_LOOP('',#7);
+#9=FACE_BOUND('',#8,.T.);
+{data}#10=ADVANCED_FACE('',(#9{holes}),#5,.T.);
+#11=CLOSED_SHELL('',(#10{faces}));
+#12=MANIFOLD_SOLID_BREP('',#11);"
+    ))
+}
+
+/// A ball of radius 5 with n flat cuts in its side and a `VERTEX_LOOP` at either pole. No cut
+/// goes round the axis, so the sphere face holds both poles: the whole sphere less n caps of
+/// height 2, each pi h^2 (3 r - h) / 3 = 52 pi / 3 by volume and 2 pi r h = 20 pi by area, its
+/// disk 16 pi. The seam, a meridian from pole to pole, stays on the frame's own at angle 0 where
+/// that is clear, and otherwise runs in the middle of the widest gap between the cuts, each of
+/// which spans asin(4 / 5) either side of its angle. It meshes watertight and writes back.
+#[test]
+fn a_ball_cut_in_its_side_holds_both_poles() {
+    let third = (-0.5, 0.75f64.sqrt());
+    for pole in [5.0, -5.0] {
+        for (cuts, seam) in [
+            (vec![(-1.0, 0.0)], 0.0),
+            (vec![(1.0, 0.0)], PI),
+            (vec![(1.0, 0.0), third], 4.0 * PI / 3.0),
+        ] {
+            let name = format!("pole {pole}, cuts {cuts:?}");
+            let n = cuts.len() as f64;
+            let (volume, area) = ((500.0 - 52.0 * n) * PI / 3.0, (100.0 - 4.0 * n) * PI);
+            let imp = read(ball_cut_in_its_side(pole, &cuts).as_bytes(), "ball").unwrap();
+            assert!(imp.rejected.is_empty(), "{name}: {:?}", imp.rejected);
+            let b = &imp.brep;
+            assert!(check::check(b).is_empty(), "{name}: {:?}", check::check(b));
+            let (got_area, got) = measure::area_and_volume(b);
+            assert!((got - volume).abs() <= 1e-9 * volume, "{name}: {got}");
+            assert!((got_area - area).abs() <= 1e-9 * area, "{name}: {got_area}");
+            // The one edge between two vertices, the cuts' circles each closing on one.
+            let mut seams = (b.edge_ids().map(|e| b.edge(e)))
+                .filter(|e| !e.is_degenerate() && e.start != e.end);
+            let edge = seams.next().unwrap();
+            assert!(seams.next().is_none(), "{name}");
+            let mid = edge.curve.as_ref().unwrap();
+            let mid = mid.eval(0.5 * (edge.range.0 + edge.range.1));
+            let want = Vec3::new(5.0 * seam.cos(), 5.0 * seam.sin(), 0.0);
+            assert!(mid.dist(want) <= 1e-9, "{name}: {mid:?}");
+            let opt = mesh::MeshOptions::within(0.01);
+            let m = mesh::tessellate(b, &opt).unwrap();
+            let rep = mesh::report(b, &m, b.solid_ids().next().unwrap());
+            assert!(
+                rep.watertight() && rep.degenerate_triangles == 0,
+                "{name}: {rep:?}"
+            );
+            assert!(
+                (rep.volume.abs() - volume).abs() <= area * opt.linear,
+                "{name}"
+            );
+            round_trip(b);
+        }
+    }
+}
+
 #[test]
 fn vertex_loops_close_cones_on_their_apex() {
     let cone = cone_with_vertex_loop("CONICAL_SURFACE('',#12,6.,0.876058050598193)");

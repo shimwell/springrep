@@ -845,6 +845,31 @@ impl<'g, 'a> Reader<'g, 'a> {
         Some(out)
     }
 
+    /// The direction from `frame`'s axis of a meridian clear of every loop of `bounds`: the frame's
+    /// x where that is clear, otherwise the middle of the widest gap between them. `None` where a
+    /// loop goes round the axis or over it, leaving a pole off the face, or no meridian is clear.
+    fn meridian_clear_of(&self, frame: &Frame, bounds: &[(bool, Vec<Use>)]) -> Option<Vec3> {
+        let angle = about(frame);
+        // The angle a length of the linear tolerance round the axis subtends at a point.
+        let pad = |p: Point3| {
+            let l = frame.to_local(p);
+            tol::LINEAR / l.x.hypot(l.y)
+        };
+        let mut holes = Vec::with_capacity(bounds.len());
+        for (_, uses) in bounds {
+            if self.swept(frame, uses)?.abs() >= std::f64::consts::PI {
+                return None;
+            }
+            holes.push(self.arc(&angle, &pad, uses)?);
+        }
+        let at = if holes.iter().all(|h| h.clear_of(0.0)) {
+            0.0
+        } else {
+            widest_gap(&[], &holes)?
+        };
+        Some(frame.x * at.cos() + frame.y * at.sin())
+    }
+
     /// A face of revolution (cylinder, cone, sphere, torus) with two loops that each go once round
     /// its axis, the ways opposite, and no seam: those two become one loop, the first, a seam
     /// along the surface to a vertex of the second at the same angle, the second, and the seam
@@ -1376,11 +1401,12 @@ impl<'g, 'a> Reader<'g, 'a> {
                 return bad(id, "a VERTEX_LOOP off its face's surface");
             }
         }
-        // A whole sphere, bounded only by vertex loops at its poles, at one or at both: the
-        // kernel's seam, a meridian from one pole to the other, used both ways. A vertex loop at
+        // A whole sphere, bounded by vertex loops at its poles, at one or at both, and by any
+        // holes that leave both poles on it, as cuts in a ball's side do: the kernel's seam, a
+        // meridian from one pole to the other clear of the holes, used both ways. A vertex loop at
         // a pole is that end of the seam; the read makes the other end where no loop is.
-        if let ([apex, rest @ ..], 0, Surface::Sphere(sp)) =
-            (apexes.as_slice(), bounds.len(), &surface)
+        if let ([apex, rest @ ..], Surface::Sphere(sp)) = (apexes.as_slice(), &surface)
+            && let Some(toward) = self.meridian_clear_of(&sp.frame, &bounds)
         {
             let (c, p) = (sp.frame.origin, self.raw.points[*apex]);
             let other = c * 2.0 - p;
@@ -1402,7 +1428,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 _ => return bad(id, "more than one vertex loop at a pole of a sphere"),
             };
             let x = (other - c).unit_or_zero();
-            let Ok(frame) = Frame::new(c, x.cross(sp.frame.x), x) else {
+            let Ok(frame) = Frame::new(c, x.cross(toward), x) else {
                 return bad(id, "the vertex loop is not at a pole of its sphere");
             };
             self.raw.edges.push(RawEdge {
@@ -1416,19 +1442,25 @@ impl<'g, 'a> Reader<'g, 'a> {
                 faces: Vec::new(),
             });
             let seam = self.raw.edges.len() - 1;
-            bounds.push((
-                true,
-                vec![
-                    Use {
-                        edge: seam,
-                        reversed: false,
-                    },
-                    Use {
-                        edge: seam,
-                        reversed: true,
-                    },
-                ],
-            ));
+            for (outer, _) in bounds.iter_mut() {
+                *outer = false;
+            }
+            bounds.insert(
+                0,
+                (
+                    true,
+                    vec![
+                        Use {
+                            edge: seam,
+                            reversed: false,
+                        },
+                        Use {
+                            edge: seam,
+                            reversed: true,
+                        },
+                    ],
+                ),
+            );
             apexes.clear();
         }
         // A face that closes on a vertex is, in the kernel, its other bound followed by a seam

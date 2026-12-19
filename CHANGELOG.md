@@ -18,6 +18,11 @@ parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
 
+`step::read` reads a ball with a hole in its side, such as a flat cut or a bite
+taken out by another ball, when the file marks a pole with a vertex loop. It is
+the whole sphere less its holes. It was read as a cap closing on that pole
+before, and refused (#804).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
