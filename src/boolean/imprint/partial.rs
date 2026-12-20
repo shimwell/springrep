@@ -1,6 +1,11 @@
 //! A bounded patch can share part of another without covering all of it in either direction.
 
-use crate::{boolean::domain::Domain, geom::Surface, math::Vec2, tol};
+use crate::{
+    boolean::domain::{Cells, DomainOf, Run},
+    geom::Surface,
+    math::Vec2,
+    tol,
+};
 
 /// Two faces that lie on each other over some area, though neither lies wholly on the other's
 /// surface: patches cut from one spline surface with staggered windows.
@@ -14,7 +19,7 @@ pub(super) struct Overlap {
 /// How faces `a` and `b` lie where each covers the other, when at least one is swept or a spline.
 /// The two are the same point set there if they share some area and never part where either
 /// covers the other: then the share is a contact, or shared material, as on one surface.
-pub(super) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
+pub(super) fn overlap<T: Run, C: Cells>(a: &DomainOf<T, C>, b: &DomainOf<T, C>) -> Option<Overlap> {
     let (mut at, mut parted, mut off) = (None, false, false);
     for (from, to, swap) in [(a, b, false), (b, a, true)] {
         if !matches!(
@@ -41,7 +46,10 @@ pub(super) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
 /// away from both boundaries. Gives a corner of a cell of four samples on `to` with the same
 /// normal line, as parameters on both; whether the normals part at a sample both share; and
 /// whether any sample `to` covers, away from both boundaries, lies off it.
-fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool, bool) {
+fn scan<T: Run, C: Cells>(
+    from: &DomainOf<T, C>,
+    to: &DomainOf<T, C>,
+) -> (Option<(Vec2, Vec2)>, bool, bool) {
     let (mut lo, mut hi) = (from.hi, from.lo);
     let mid = (to.lo + to.hi) * 0.5;
     for u in [to.lo.x, mid.x, to.hi.x] {

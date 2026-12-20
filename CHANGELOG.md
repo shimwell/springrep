@@ -50,6 +50,10 @@ covers the other, though neither lies wholly on the other's surface, as spline
 patches cut from one surface with staggered windows. They were refused before
 (#807).
 
+`boolean::imprint` tries the pairs of faces that may lie on each other, and
+checks the parts it returns, on as many threads as the machine offers, with the
+same result on any number. It ran on the calling thread alone before (#809).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

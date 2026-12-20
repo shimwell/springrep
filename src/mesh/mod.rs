@@ -19,7 +19,6 @@ use crate::hash::{HashMap, HashSet};
 use std::f64::consts::FRAC_PI_2;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cdt::BOX;
 use predicates::orient;
@@ -401,7 +400,7 @@ pub(crate) fn tessellate_placed(
         uses[b.coedge(c).edge.index()].push(c);
     }
     let edges: Vec<EdgeId> = b.edge_ids().collect();
-    let params = par_map(threads, edges.len(), |i| {
+    let params = threads::map(threads, edges.len(), |i| {
         let edge = b.edge(edges[i]);
         let (t0, t1) = edge.range;
         match &edge.curve {
@@ -532,7 +531,7 @@ fn uncross(
     let count = |samples: &[Vec<(f64, u32)>]| samples.iter().map(Vec::len).sum::<usize>();
     for _ in 0..32 {
         let before = count(samples);
-        let found = par_map(threads, faces.len(), |i| {
+        let found = threads::map(threads, faces.len(), |i| {
             crossing_segments(b, faces[i], samples)
         });
         let split: HashSet<(usize, usize)> = found.into_iter().flatten().collect();
@@ -1021,14 +1020,14 @@ fn faces(
     // Unwatched, the loop is the one it was before contexts: polls in it, even ones that can never
     // fire, lead the compiler to build the meshing about 0.3% slower in counted instructions.
     let results = if ctx.is_watched() {
-        par_map(threads, ids.len(), |i| {
+        threads::map(threads, ids.len(), |i| {
             ctx.poll()?;
             let meshed = face::mesh_face(b, ids[i], opt, samples, positions);
             ctx.advance();
             meshed
         })
     } else {
-        par_map(threads, ids.len(), |i| {
+        threads::map(threads, ids.len(), |i| {
             face::mesh_face(b, ids[i], opt, samples, positions)
         })
     };
@@ -1155,24 +1154,6 @@ fn split_shared_chords(b: &Brep, ids: &[FaceId], meshes: &mut [face::FaceMesh]) 
             }
         }
     }
-}
-
-/// `f(0..n)` in order, spread over the machine's threads, at most `threads` of them.
-fn par_map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = AtomicUsize::new(0);
-    let runs = threads::spread(n.min(threads), || {
-        let mut mine = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
-                break mine;
-            }
-            mine.push((i, f(i)));
-        }
-    });
-    let mut parts: Vec<(usize, T)> = runs.into_iter().flatten().collect();
-    parts.sort_by_key(|p| p.0);
-    parts.into_iter().map(|p| p.1).collect()
 }
 
 /// How a solid's part of a mesh fails to close, if it does.

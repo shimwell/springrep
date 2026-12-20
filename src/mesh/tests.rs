@@ -561,16 +561,6 @@ fn a_cap_whose_corners_share_a_latitude_meshes() {
 }
 
 #[test]
-fn par_map_gives_each_result_in_its_place() {
-    // However many threads take the items, and whichever takes each.
-    let want: Vec<usize> = (0..1000).map(|i| 3 * i + 1).collect();
-    for threads in [1, 3, usize::MAX] {
-        assert_eq!(super::par_map(threads, 1000, |i| 3 * i + 1), want);
-        assert_eq!(super::par_map(threads, 0, |i| i), Vec::<usize>::new());
-    }
-}
-
-#[test]
 fn a_small_solid_of_flat_faces_is_meshed_alone_as_it_is_on_every_thread() {
     let rect = |w: f64, h: f64| Profile::rect(Vec2::ZERO, w, h);
     let block = extrude(&rect(4.0, 3.0), &Frame::WORLD, 2.0, "b").unwrap();

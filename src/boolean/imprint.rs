@@ -7,8 +7,8 @@ mod rim;
 mod seam;
 
 use super::{
-    Work, classify,
-    domain::{Domain, Where},
+    Face, Work, classify,
+    domain::{Cells, Domain, DomainOf, Frozen, Run, Where},
     padded, same_domain,
     sew::{self, OutFace, SolidPlan},
     ssi, twins,
@@ -21,7 +21,7 @@ use crate::{
     math::{Point3, Vec2},
     measure,
     mesh::bvh::Bvh,
-    tol,
+    threads, tol,
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -106,9 +106,12 @@ pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Impri
     ctx.poll()?;
     let active = candidates(ctx, parts, glue == Glue::Off)?;
     let out = imprint_parts(ctx, parts, &active, glue)?;
-    for (i, b) in out.parts.iter().enumerate() {
-        ctx.poll()?;
-        let issues = check::check(b);
+    // Each part is checked on a thread of its own. The first part found wanting is reported,
+    // whatever the number of threads.
+    let n = out.parts.len();
+    let checked = threads::map(n, n, |i| ctx.poll().map(|()| check::check(&out.parts[i])));
+    for (i, issues) in checked.into_iter().enumerate() {
+        let issues = issues?;
         if !issues.is_empty() {
             return Err(Error::InvalidResult(
                 issues
@@ -208,9 +211,31 @@ fn candidates(ctx: &Ctx, parts: &[&Brep], test: bool) -> Result<Vec<usize>> {
 type Rims = HashMap<(usize, usize, bool), usize>;
 type Boundary = Vec<(usize, bool)>;
 
+/// What [`opposed`] samples of two faces: whether they lie on one surface, and how they lie on
+/// each other where they do not.
+struct Sampled {
+    same: bool,
+    overlap: Option<partial::Overlap>,
+}
+
+/// What [`opposed`] samples of faces `a` and `b`. It reads only what a [`Frozen`] domain answers
+/// as its domain does, so it may be worked out on frozen copies of the faces, on another thread.
+fn sample<T: Run, C: Cells>(a: &DomainOf<T, C>, b: &DomainOf<T, C>) -> Sampled {
+    let same = ssi::same_domain_faces(a, b);
+    let overlap = if same { None } else { partial::overlap(a, b) };
+    Sampled { same, overlap }
+}
+
+/// Whether faces `a` and `b`, of different parts, lie on one surface facing opposite ways and
+/// meet over more than an edge, `sampled` giving what [`sample`] gives of them.
+fn contact(a: &Face, b: &Face, sampled: impl FnOnce() -> Sampled) -> Result<bool> {
+    Ok(opposed(&a.dom, &b.dom, sampled)? && !rim::edge_only(&a.dom, &b.dom))
+}
+
 /// Compare the normals at one point in space. A spline can end at its face's
-/// boundary, so try from the smaller patch too.
-fn opposed(a: &Domain, b: &Domain) -> Result<bool> {
+/// boundary, so try from the smaller patch too. `sampled` gives what [`sample`] gives of the two,
+/// asked for only where the test needs it.
+fn opposed(a: &Domain, b: &Domain, sampled: impl FnOnce() -> Sampled) -> Result<bool> {
     if matches!(
         (&a.surface, &b.surface),
         (Surface::Plane(_), Surface::Plane(_))
@@ -225,8 +250,9 @@ fn opposed(a: &Domain, b: &Domain) -> Result<bool> {
             return Ok(a.outward(uv).dot(b.outward(uv)) < 0.0);
         }
     }
-    if !ssi::same_domain_faces(a, b) {
-        let Some(o) = partial::overlap(a, b) else {
+    let sampled = sampled();
+    if !sampled.same {
+        let Some(o) = sampled.overlap else {
             return Ok(false);
         };
         let opposed = a.outward(o.at.0).dot(b.outward(o.at.1)) < 0.0;
@@ -265,21 +291,49 @@ impl Work<'_> {
     }
 
     /// Faces of different parts on one surface, facing opposite ways.
+    ///
+    /// Of each pair whose boxes meet, what [`opposed`] samples is worked out first, on as many
+    /// threads as the machine offers, on a frozen copy of each face, each answer filed in its
+    /// place; the rest of the test reads it here, pair by pair. Two analytic faces are compared
+    /// in closed form, in less time than a thread takes to start, so only a pair with another
+    /// kind of face is sampled ahead, and only where there are two such pairs or more.
     fn opposed_faces(&self) -> Result<Vec<(usize, usize)>> {
         let boxes = Bvh::of_boxes(self.faces.iter().map(|f| f.bbox).collect());
         let mut near = Vec::new();
-        let mut pairs = Vec::new();
+        let mut tries = Vec::new();
         for (fa, a) in self.faces.iter().enumerate() {
             self.ctx.poll()?;
             boxes.query(&a.bbox, &mut near);
-            for &fb in &near {
-                let b = &self.faces[fb];
-                if a.side >= b.side {
-                    continue;
+            let later = near.iter().filter(|&&fb| a.side < self.faces[fb].side);
+            tries.extend(later.map(|&fb| (fa, fb)));
+        }
+        let analytic = |f: usize| ssi::analytic(&self.faces[f].dom.surface);
+        let ahead: Vec<usize> = (0..tries.len())
+            .filter(|&k| !analytic(tries[k].0) || !analytic(tries[k].1))
+            .collect();
+        let mut sampled: Vec<Option<Sampled>> = tries.iter().map(|_| None).collect();
+        if ahead.len() > 1 {
+            let mut frozen: Vec<Option<Frozen>> = self.faces.iter().map(|_| None).collect();
+            for f in ahead.iter().flat_map(|&k| [tries[k].0, tries[k].1]) {
+                if frozen[f].is_none() {
+                    frozen[f] = Some(self.faces[f].dom.clone().frozen());
                 }
-                if opposed(&a.dom, &b.dom)? && !rim::edge_only(&a.dom, &b.dom) {
-                    pairs.push((fa, fb));
-                }
+            }
+            let face = |f: usize| frozen[f].as_ref().expect("frozen above");
+            let ctx = self.ctx;
+            let found = threads::map(ahead.len(), ahead.len(), |i| {
+                let (fa, fb) = tries[ahead[i]];
+                ctx.poll().map(|()| sample(face(fa), face(fb)))
+            });
+            for (&k, s) in ahead.iter().zip(found) {
+                sampled[k] = Some(s?);
+            }
+        }
+        let mut pairs = Vec::new();
+        for ((fa, fb), s) in tries.into_iter().zip(sampled) {
+            let (a, b) = (&self.faces[fa], &self.faces[fb]);
+            if contact(a, b, || s.unwrap_or_else(|| sample(&a.dom, &b.dom)))? {
+                pairs.push((fa, fb));
             }
         }
         pairs.sort_unstable();
@@ -649,5 +703,57 @@ impl Work<'_> {
             ));
         }
         Error::Unsupported("contact faces disagree inside their common boundary".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        math::{Frame, Vec3},
+        primitive::slab,
+    };
+
+    /// Three bases side by side, each roofed z = 2 + x(2 − x)/2 over [0,2], and on each a cap
+    /// whose roof lies on the base's, turned over. Each base meets its cap over the roof, and its
+    /// neighbouring base along a side, as each cap meets its neighbouring cap: 7 contacts.
+    ///
+    /// The pairs sampled ahead on frozen copies, on threads, are the pairs the faces themselves
+    /// give when each pair whose boxes meet is tried in turn on the calling thread.
+    #[test]
+    fn pairs_sampled_ahead_on_frozen_faces_are_the_pairs_tried_in_turn() {
+        let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let heights = |mid| [vec![2.0; 2], vec![mid; 2], vec![2.0; 2]];
+        let mut parts = Vec::new();
+        for k in 0..3 {
+            let y = 2.0 * k as f64;
+            let below = Frame::new(Vec3::new(0.0, y, 0.0), Vec3::Z, Vec3::X).unwrap();
+            let above = Frame::new(Vec3::new(0.0, y + 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
+            parts.push(slab(&below, [2.0, 2.0], (&u, &v), &heights(3.0), "base").unwrap());
+            parts.push(slab(&above, [2.0, 2.0], (&u, &v), &heights(1.0), "cap").unwrap());
+        }
+        let refs: Vec<&Brep> = parts.iter().collect();
+        let active: Vec<usize> = (0..refs.len()).collect();
+        let w = Work::for_parts(&refs, &active);
+        let boxes = Bvh::of_boxes(w.faces.iter().map(|f| f.bbox).collect());
+        let mut near = Vec::new();
+        let (mut want, mut ahead) = (Vec::new(), 0);
+        for (fa, a) in w.faces.iter().enumerate() {
+            boxes.query(&a.bbox, &mut near);
+            for &fb in near.iter().filter(|&&fb| a.side < w.faces[fb].side) {
+                let b = &w.faces[fb];
+                if !ssi::analytic(&a.dom.surface) || !ssi::analytic(&b.dom.surface) {
+                    ahead += 1;
+                }
+                if contact(a, b, || sample(&a.dom, &b.dom)).unwrap() {
+                    want.push((fa, fb));
+                }
+            }
+        }
+        want.sort_unstable();
+        assert!(ahead > 1, "{ahead} pairs to sample ahead");
+        assert_eq!(w.opposed_faces().unwrap(), want);
+        assert_eq!(imprint(&refs, Glue::Partial).unwrap().contacts.len(), 7);
     }
 }

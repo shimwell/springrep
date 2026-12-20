@@ -658,6 +658,12 @@ stretch of a third's outline, that stretch has two mates, which is `Error::Numer
 checks stay strict so that a real numerical failure under a true promise is still an error,
 rather than valid-looking parts with a contact missing.
 
+What the test of a pair of faces samples, whether the two lie on one surface and how they lie on
+each other where they do not, is worked out on as many threads as the machine offers, on a frozen
+copy of each face, and the sewn parts are checked the same way, each answer in its place, so the
+imprint is the same on any number. Two analytic faces are compared in closed form, quicker than a
+thread starts, so an imprint with fewer than two pairs of other faces samples on the calling thread.
+
 ### Solids that are each other
 
 Before any of this, a solid of one input that is a solid of the other, every vertex, edge and face

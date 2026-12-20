@@ -10,7 +10,10 @@
 
 use std::f64::consts::TAU;
 
-use super::{domain::Domain, march};
+use super::{
+    domain::{Cells, DomainOf, Run},
+    march,
+};
 
 mod apex;
 mod conic;
@@ -185,7 +188,7 @@ fn within(a: &Surface, b: &Surface) -> bool {
     })
 }
 
-fn analytic(s: &Surface) -> bool {
+pub(super) fn analytic(s: &Surface) -> bool {
     matches!(
         s,
         Surface::Plane(_)
@@ -221,7 +224,7 @@ pub(super) fn same_rulings(a: &Surface, b: &Surface) -> bool {
 /// different frames or parameterisations, or one of them against an analytic surface) by checking
 /// that one face's parameter window lies on the other's surface, with the same normal line, within
 /// the tolerance.
-pub(crate) fn same_domain_faces(a: &Domain, b: &Domain) -> bool {
+pub(crate) fn same_domain_faces<T: Run, C: Cells>(a: &DomainOf<T, C>, b: &DomainOf<T, C>) -> bool {
     if same_domain(&a.surface, &b.surface) {
         return true;
     }

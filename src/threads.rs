@@ -1,5 +1,7 @@
 //! Work spread over the machine's threads.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 /// Runs `work` on as many threads as the machine offers, at most `most`, and returns what each run
 /// returned. `work` takes its items from a queue its runs share until none is left, so however
 /// many runs there are, between them they do all of it.
@@ -32,11 +34,29 @@ fn on<T: Send>(threads: usize, work: impl Fn() -> T + Sync) -> Vec<T> {
     })
 }
 
+/// `f(0..n)` in order, spread over the machine's threads, at most `threads` of them.
+pub(crate) fn map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let runs = spread(n.min(threads), || {
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break mine;
+            }
+            mine.push((i, f(i)));
+        }
+    });
+    let mut parts: Vec<(usize, T)> = runs.into_iter().flatten().collect();
+    parts.sort_by_key(|p| p.0);
+    parts.into_iter().map(|p| p.1).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::on;
+    use super::{map, on};
 
     /// The squares of `0..n` in order, each run of the work taking the next number until none is
     /// left, as the kernel's workers take their items; and how many runs there were.
@@ -70,6 +90,16 @@ mod tests {
                 (1..=threads.max(1)).contains(&runs),
                 "{runs} runs on {threads} threads"
             );
+        }
+    }
+
+    #[test]
+    fn map_gives_each_result_in_its_place() {
+        // However many threads take the items, and whichever takes each.
+        let want: Vec<usize> = (0..1000).map(|i| 3 * i + 1).collect();
+        for threads in [1, 3, usize::MAX] {
+            assert_eq!(map(threads, 1000, |i| 3 * i + 1), want);
+            assert_eq!(map(threads, 0, |i| i), Vec::<usize>::new());
         }
     }
 
