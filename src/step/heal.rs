@@ -19,7 +19,7 @@ use super::topology::{Raw, edge_range, param_of};
 use crate::{
     Error, Result,
     ctx::Ctx,
-    geom::{BSpline, Circle, Curve, IntersectionCurve, Line, Surface, refine_onto_both},
+    geom::{BSpline, Circle, Curve, IntersectionCurve, Line, Meridian, Surface, refine_onto_both},
     math::{Frame, Point3, Vec2, Vec3},
     numeric::solve_dense,
     tol,
@@ -37,24 +37,55 @@ fn fail<T>(id: u64, what: &str) -> Result<T> {
 
 /// The distance from `p` to `s`, to its nearest point.
 fn surface_gap(s: &Surface, p: Point3) -> f64 {
-    let uv = s.project(p);
-    s.eval(uv.x, uv.y).dist(p)
+    Projecting::new(s).gap(p)
 }
 
-/// [`surface_gap`] where it is above `small`, and otherwise a bound on it no larger than `small`,
-/// with the parameters of a point of `s` that far from `p` at most. A walk from `hint`, the foot
-/// of a point near `p`, finds a point of `s` within the gap of the nearest in a few steps where
-/// the global search takes many; a walk that stops farther than `small` shows nothing, and the
-/// global search settles it. A comparison of the result with `small` or anything above it is
-/// the comparison of the gap.
-fn gap_near(s: &Surface, p: Point3, hint: Vec2, small: f64) -> (f64, Vec2) {
-    let uv = s.project_near(p, hint);
-    let d = s.eval(uv.x, uv.y).dist(p);
-    if d <= small {
-        return (d, uv);
+/// A surface for the many points a refit projects onto it: a surface of revolution's meridian is
+/// read once ([`Meridian::with_angles`]), where [`Surface::project`] reads it again for each point.
+/// The parameters are [`Surface::project`]'s.
+struct Projecting<'a> {
+    surface: &'a Surface,
+    meridian: Option<Meridian>,
+}
+
+impl<'a> Projecting<'a> {
+    fn new(surface: &'a Surface) -> Projecting<'a> {
+        let meridian = match surface {
+            Surface::Revolution(r) => Some(Meridian::with_angles(r)),
+            _ => None,
+        };
+        Projecting { surface, meridian }
     }
-    let uv = s.project(p);
-    (s.eval(uv.x, uv.y).dist(p), uv)
+
+    fn project(&self, p: Point3) -> Vec2 {
+        match &self.meridian {
+            Some(m) => self.surface.project_meridian(m, p),
+            None => self.surface.project(p),
+        }
+    }
+
+    /// [`surface_gap`].
+    fn gap(&self, p: Point3) -> f64 {
+        let uv = self.project(p);
+        self.surface.eval(uv.x, uv.y).dist(p)
+    }
+
+    /// The gap from `p` to the surface where it is above `small`, and otherwise a bound on it no
+    /// larger than `small`, with the parameters of a point of the surface that far from `p` at
+    /// most. A walk from `hint`, the foot of a point near `p`, finds a point of the surface within
+    /// the gap of the nearest in a few steps where the global search takes many; a walk that stops
+    /// farther than `small` shows nothing, and the global search settles it. A comparison of the
+    /// result with `small` or anything above it is the comparison of the gap.
+    fn gap_near(&self, p: Point3, hint: Vec2, small: f64) -> (f64, Vec2) {
+        let s = self.surface;
+        let uv = s.project_near_by(p, hint, |q| self.project(q));
+        let d = s.eval(uv.x, uv.y).dist(p);
+        if d <= small {
+            return (d, uv);
+        }
+        let uv = self.project(p);
+        (s.eval(uv.x, uv.y).dist(p), uv)
+    }
 }
 
 /// Why a refit gave up when its run was canceled.
@@ -324,12 +355,17 @@ const MAX_REFIT_POINTS: usize = 4096;
 /// alternating projection where they touch, or onto the one surface of a seam. Where neither
 /// reaches them, the point on both in the plane through `p` square to `along`, the edge's
 /// direction there.
-fn onto_both(a: &Surface, b: &Surface, same: bool, p: Point3, along: Vec3) -> Option<Point3> {
-    let ok = |x: Point3| {
-        surface_gap(a, x) <= 0.25 * tol::LINEAR && surface_gap(b, x) <= 0.25 * tol::LINEAR
-    };
+fn onto_both(
+    pa: &Projecting,
+    pb: &Projecting,
+    same: bool,
+    p: Point3,
+    along: Vec3,
+) -> Option<Point3> {
+    let (a, b) = (pa.surface, pb.surface);
+    let ok = |x: Point3| pa.gap(x) <= 0.25 * tol::LINEAR && pb.gap(x) <= 0.25 * tol::LINEAR;
     if same {
-        let uv = a.project(p);
+        let uv = pa.project(p);
         return Some(a.eval(uv.x, uv.y));
     }
     if ok(p) {
@@ -339,7 +375,7 @@ fn onto_both(a: &Surface, b: &Surface, same: bool, p: Point3, along: Vec3) -> Op
         return Some(x);
     }
     let mut x = p;
-    let (mut ha, mut hb) = (a.project(x), b.project(x));
+    let (mut ha, mut hb) = (pa.project(x), pb.project(x));
     for _ in 0..400 {
         ha = a.project_near(x, ha);
         x = a.eval(ha.x, ha.y);
@@ -387,6 +423,7 @@ fn refit(
         return Err(format!("the edge is used by {} faces, not 2", faces.len()));
     }
     let (a, b) = (&raw.faces[faces[0]].surface, &raw.faces[faces[1]].surface);
+    let (pa, pb) = (Projecting::new(a), Projecting::new(b));
     let same = faces[0] == faces[1];
     let closed = edge.start == edge.end;
     let (mut ps, mut pe) = (raw.points[edge.start], raw.points[edge.end]);
@@ -402,7 +439,7 @@ fn refit(
             .map(|(x, _)| x)
             .or_else(|| {
                 let along = c.d1(param_of(c, p)).1;
-                onto_both(a, b, false, p, along).filter(|x| x.dist(p) <= reach)
+                onto_both(&pa, &pb, false, p, along).filter(|x| x.dist(p) <= reach)
             })
             .unwrap_or(p)
     };
@@ -452,7 +489,7 @@ fn refit(
         return Err("the closed edge is too short to refit".into());
     }
     let kinds = format!("{} and {}", a.kind(), b.kind());
-    let refine = |p: Point3, along: Vec3| onto_both(a, b, same, p, along);
+    let refine = |p: Point3, along: Vec3| onto_both(&pa, &pb, same, p, along);
     let last = pts.len() - 1;
     let count = pts.len();
     let before = pts.clone();
@@ -474,13 +511,13 @@ fn refit(
         }
     }
     // Each point's feet on the two surfaces, from which the points checked between it and the
-    // next are found ([`gap_near`]).
+    // next are found ([`Projecting::gap_near`]).
     let foot = |p: Point3, from: Option<(Vec2, Vec2)>| match from {
         Some((ha, hb)) => (
-            gap_near(a, p, ha, 0.25 * tol::LINEAR).1,
-            gap_near(b, p, hb, 0.25 * tol::LINEAR).1,
+            pa.gap_near(p, ha, 0.25 * tol::LINEAR).1,
+            pb.gap_near(p, hb, 0.25 * tol::LINEAR).1,
         ),
-        None => (a.project(p), b.project(p)),
+        None => (pa.project(p), pb.project(p)),
     };
     let mut feet: Vec<(Vec2, Vec2)> = Vec::with_capacity(pts.len());
     for &p in &pts {
@@ -490,12 +527,12 @@ fn refit(
         let f = foot(p, feet.last().copied());
         feet.push(f);
     }
-    // The larger of the two surfaces' gaps to `m`, found from the feet `h`, as [`gap_near`] gives
+    // The larger of the two surfaces' gaps to `m`, found from the feet `h`, as [`Projecting::gap_near`] gives
     // it for `small`.
     let gap = |m: Point3, h: (Vec2, Vec2), small: f64| {
-        gap_near(a, m, h.0, small)
+        pa.gap_near(m, h.0, small)
             .0
-            .max(gap_near(b, m, h.1, small).0)
+            .max(pb.gap_near(m, h.1, small).0)
     };
     for _ in 0..16 {
         let approx = if closed {
@@ -1993,7 +2030,7 @@ mod tests {
                 let p = q + off;
                 let nearest = surface_gap(&s, p);
                 for hint in [Vec2::new(u + 0.01, v - 0.02), Vec2::new(u + 3.0, v + 3.0)] {
-                    let (d, uv) = gap_near(&s, p, hint, small);
+                    let (d, uv) = Projecting::new(&s).gap_near(p, hint, small);
                     assert_eq!(s.eval(uv.x, uv.y).dist(p), d, "{u} {v} {hint:?}");
                     if d > small {
                         assert_eq!(d, nearest, "{u} {v} {hint:?}");

@@ -65,6 +65,14 @@ patches cut from one surface with staggered windows. They were refused before
 checks the parts it returns, on as many threads as the machine offers, with the
 same result on any number. It ran on the calling thread alone before (#809).
 
+`step::read` heals edges on surfaces of revolution several times faster, with
+the same result. A projection onto such a surface sampled its whole curve again
+for each point, and placed every sample on the surface to find the nearest. The
+samples are now read once for all the points a healed edge projects onto its two
+faces, and only those that may be the nearest are placed on the surface. A
+21-solid assembly of sectors cut from revolved spline profiles reads in 4.6 s
+instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

@@ -753,12 +753,7 @@ impl Surface {
                     .map(|u| Vec2::new(u, (p - s.curve.eval(u)).dot(s.dir)));
                 self.refine_projection(p, seeds)
             }
-            Surface::Revolution(s) => {
-                let m = Meridian::of(s);
-                let seeds = meridian_seeds(s, &m, p);
-                let seeds = seeds.into_iter().map(|v| m.seed(s, p, v));
-                self.refine_projection(p, seeds)
-            }
+            Surface::Revolution(s) => self.project_meridian(&Meridian::with_angles(s), p),
             Surface::Ruled(_) => {
                 let seeds = (0..=16)
                     .flat_map(|i| (0..=4).map(move |j| Vec2::new(i as f64 / 16.0, j as f64 / 4.0)));
@@ -823,6 +818,45 @@ impl Surface {
         }
     }
 
+    /// [`Surface::project`] onto a surface of revolution from its meridian `m`, read once
+    /// ([`Meridian::with_angles`]) for as many points as are projected onto it: the same
+    /// parameters. Each sample's seed is placed on the surface, to pick the nearest, by turning the
+    /// curve's point there, which `m` holds, as [`Surface::eval`] turns it.
+    pub(crate) fn project_meridian(&self, m: &Meridian, p: Point3) -> Vec2 {
+        let Surface::Revolution(s) = self else {
+            return self.project(p);
+        };
+        // A sample's seed is the angle of `p` less its own, as [`Meridian::seed`] turns it, and
+        // lies as far from `p` as the sample lies from it in the meridian plane, up to rounding.
+        // One farther there than the nearest sample by more cannot be the nearest seed, and is not
+        // placed on the surface ([`Surface::project_on`] keeps the same seeds).
+        let ang = angle_of(m.frame.to_local(p));
+        let target = m.to_meridian(p);
+        let least = (m.at.iter())
+            .map(|q| q.dist(target))
+            .fold(f64::INFINITY, f64::min);
+        let far = least + 1e-9 * (1.0 + least + target.norm());
+        let mut best = (f64::INFINITY, Vec2::ZERO);
+        for (k, v) in meridian_seeds(s, m, p).into_iter().enumerate() {
+            let (uv, q) = match (m.points.get(k), m.angles.get(k)) {
+                (Some(_), Some(_)) if m.at[k].dist(target) > far => continue,
+                (Some(&q), Some(&at)) => {
+                    let uv = Vec2::new((ang - at).rem_euclid(TAU), v);
+                    (uv, Transform::rotation(s.origin, s.axis, uv.x).point(q))
+                }
+                _ => {
+                    let uv = m.seed(s, p, v);
+                    (uv, self.eval(uv.x, uv.y))
+                }
+            };
+            let d = q.dist(p);
+            if d < best.0 {
+                best = (d, uv);
+            }
+        }
+        self.refine_projection(p, std::iter::once(best.1))
+    }
+
     /// [`Surface::project`] onto a surface of revolution whose meridian `m` holds, for many points
     /// in turn: the same seeds and the same point. A seed turned to the angle of `p` lies as far
     /// from `p` as its place in the meridian plane lies from that of `p`, so only the seeds within
@@ -869,8 +903,20 @@ impl Surface {
     /// nearest `hint`. At a pole, where every `u` is the same point, `u` stays at the hint's, so a
     /// curve through the pole keeps the `u` it arrived with.
     pub fn project_near(&self, p: Point3, hint: Vec2) -> Vec2 {
+        self.project_near_by(p, hint, |q| self.project(q))
+    }
+
+    /// [`Surface::project_near`], with `global` for the nearest point, [`Surface::project`]'s,
+    /// where the walk from `hint` does not settle it: one that reads what the projections onto
+    /// the surface share once for many ([`Surface::project_meridian`]).
+    pub(crate) fn project_near_by(
+        &self,
+        p: Point3,
+        hint: Vec2,
+        global: impl Fn(Point3) -> Vec2,
+    ) -> Vec2 {
         // [`Surface::project_near_at`]'s parameters, without the normal it works out beside them.
-        let uv = self.project_near_raw(p, hint);
+        let uv = self.project_near_raw_by(p, hint, global);
         let (_, su, _) = self.d1(uv.x, uv.y);
         self.toward(uv, hint, su)
     }
@@ -966,13 +1012,19 @@ impl Surface {
 
     /// The parameters [`Surface::project_near`] places `p` at, before they are moved toward `hint`.
     fn project_near_raw(&self, p: Point3, hint: Vec2) -> Vec2 {
+        self.project_near_raw_by(p, hint, |q| self.project(q))
+    }
+
+    /// [`Surface::project_near_raw`], with `global` for the nearest point, [`Surface::project`]'s,
+    /// where the walk from `hint` does not settle it.
+    fn project_near_raw_by(&self, p: Point3, hint: Vec2, global: impl Fn(Point3) -> Vec2) -> Vec2 {
         match self {
             // A point on the surface near the hint is found by Newton from the hint alone; the
             // global seed search is needed only when that lands off the surface.
             Surface::Extrusion(e) if e.curve.spline().is_some() => {
                 match extrusion_near(e, p, hint.x) {
                     Some(uv) if self.eval(uv.x, uv.y).dist(p) <= tol::LINEAR => uv,
-                    _ => self.project(p),
+                    _ => global(p),
                 }
             }
             // The global search is taken only where that lands off the surface and it finds a
@@ -987,7 +1039,7 @@ impl Surface {
                 let found = if near <= tol::LINEAR {
                     local
                 } else {
-                    let global = self.project(p);
+                    let global = global(p);
                     if near <= self.eval(global.x, global.y).dist(p) + 1e-3 * tol::LINEAR {
                         local
                     } else {
@@ -1047,7 +1099,7 @@ impl Surface {
                     near
                 }
             }
-            _ => self.project(p),
+            _ => global(p),
         }
     }
 
@@ -1263,7 +1315,12 @@ pub(crate) struct Meridian {
     /// The end of the curve's domain the samples stop at.
     end: f64,
     samples: Vec<f64>,
+    /// The curve's point at each sample.
+    points: Vec<Point3>,
     at: Vec<Vec2>,
+    /// The angle about the axis of the curve's point at each sample ([`Meridian::angle`]), where
+    /// [`Meridian::with_angles`] read them; empty otherwise.
+    angles: Vec<f64>,
     /// Where the curve meets its axis, in a plane through it: the parameter of its first sample
     /// off the axis, which names the half of the meridian [`Surface::project_on`] keeps to where
     /// both halves come as near.
@@ -1279,16 +1336,17 @@ impl Meridian {
         // between the poles is sampled and searched on its own.
         let poles = super::revolution_poles(s);
         let samples = curve_seeds_cut(&s.curve, a, b, &poles);
+        let points = samples.iter().map(|&v| s.curve.eval(v)).collect();
         let mut m = Meridian {
             frame,
             end: b,
             samples,
+            points,
             at: Vec::new(),
+            angles: Vec::new(),
             half: None,
         };
-        m.at = (m.samples.iter())
-            .map(|&v| m.to_meridian(s.curve.eval(v)))
-            .collect();
+        m.at = m.points.iter().map(|&q| m.to_meridian(q)).collect();
         if !poles.is_empty() {
             m.half = (m.samples.iter().zip(&m.at))
                 .find(|(_, q)| q.x > tol::LINEAR)
@@ -1302,21 +1360,34 @@ impl Meridian {
         Vec2::new(l.x.hypot(l.y), l.z)
     }
 
-    /// The parameters of the curve's point at `v`, turned to the angle of `p` about the axis.
-    fn seed(&self, s: &Revolution, p: Point3, v: f64) -> Vec2 {
+    /// [`Meridian::of`], with the angle about the axis of each sample: for a surface projected
+    /// onto from every sample ([`Surface::project_meridian`]), where [`Meridian::seed`] would work
+    /// each out from the curve again at each projection.
+    pub(crate) fn with_angles(s: &Revolution) -> Meridian {
+        let mut m = Meridian::of(s);
+        m.angles = m.samples.iter().map(|&v| m.angle(s, v)).collect();
+        m
+    }
+
+    /// The angle about the axis of the curve's point at `v`.
+    fn angle(&self, s: &Revolution, v: f64) -> f64 {
         let frame = &self.frame;
-        let ang = angle_of(frame.to_local(p));
         let (q, dq) = s.curve.d1(v);
         let q = frame.to_local(q);
         // A point on the axis has no angle of its own: the meridian leaves it along its tangent,
         // which is the way the curve's points beside it lie.
-        let at = if q.x.hypot(q.y) <= tol::LINEAR {
+        if q.x.hypot(q.y) <= tol::LINEAR {
             let dq = frame.to_local(frame.origin + dq);
             angle_of(if v < self.end { dq } else { -dq })
         } else {
             angle_of(q)
-        };
-        Vec2::new((ang - at).rem_euclid(TAU), v)
+        }
+    }
+
+    /// The parameters of the curve's point at `v`, turned to the angle of `p` about the axis.
+    fn seed(&self, s: &Revolution, p: Point3, v: f64) -> Vec2 {
+        let ang = angle_of(self.frame.to_local(p));
+        Vec2::new((ang - self.angle(s, v)).rem_euclid(TAU), v)
     }
 }
 
@@ -1745,6 +1816,82 @@ mod tests {
                 let p = s.eval(u, near_pole);
                 let uv = s.project(p);
                 assert!(s.eval(uv.x, uv.y).dist(p) < 1e-9, "at {u}: {uv:?}");
+            }
+        }
+    }
+
+    /// [`Surface::project`] onto a surface of revolution as it was before
+    /// [`Surface::project_meridian`]: the meridian read again, each seed turned from the curve, and
+    /// every seed placed on the surface to pick the nearest.
+    fn project_reading_every_sample(s: &Surface, p: Point3) -> Vec2 {
+        let Surface::Revolution(r) = s else {
+            panic!("not a surface of revolution");
+        };
+        let m = Meridian::of(r);
+        let seeds = meridian_seeds(r, &m, p);
+        s.refine_projection(p, seeds.into_iter().map(|v| m.seed(r, p, v)))
+    }
+
+    // A meridian read once gives each projection, global or near a hint, the parameters reading it
+    // again for each gave, to the bit: on a long wavy spline, one that starts on the axis and one
+    // off every meridian plane, from points on, beside and far from the surface and on its axis.
+    #[test]
+    fn projection_from_stored_samples_is_projection_from_the_curve() {
+        let wavy: Vec<Vec3> = (0..60)
+            .map(|i| {
+                let t = i as f64 / 59.0;
+                Vec3::new(
+                    3.0 + 0.8 * (9.0 * t).sin(),
+                    0.0,
+                    10.0 * t + 0.3 * (23.0 * t).cos(),
+                )
+            })
+            .collect();
+        let from_axis: Vec<Vec3> = (0..4)
+            .map(|i| Vec3::new(i as f64, 0.0, 0.125 * (i * i) as f64))
+            .collect();
+        let skew: Vec<Vec3> = (0..9)
+            .map(|i| {
+                let a = 0.7 * i as f64;
+                Vec3::new(2.0 + a.cos(), 1.5 * a.sin(), a)
+            })
+            .collect();
+        let bits = |uv: Vec2| (uv.x.to_bits(), uv.y.to_bits());
+        for pts in [wavy, from_axis, skew] {
+            let s = Surface::Revolution(Box::new(Revolution {
+                curve: Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+                origin: Vec3::new(0.5, -0.25, 0.0),
+                axis: Vec3::new(0.1, 0.0, 1.0).unit().unwrap(),
+            }));
+            let Surface::Revolution(r) = &s else {
+                unreachable!()
+            };
+            let m = Meridian::with_angles(r);
+            let (a, b) = r.curve.domain();
+            let mut points: Vec<(Point3, Vec2)> = (-2..=12)
+                .map(|k| (r.origin + r.axis * k as f64, Vec2::new(0.0, a)))
+                .collect();
+            for i in 0..24 {
+                for j in 0..=20 {
+                    let (u, v) = (
+                        TAU * (i as f64 + 0.37) / 24.0,
+                        a + (b - a) * j as f64 / 20.0,
+                    );
+                    for off in [0.0, 1e-7, 0.3, 4.0] {
+                        let p = s.eval(u, v) + Vec3::new(0.3, -0.5, 0.8) * off;
+                        points.push((p, Vec2::new(u + 0.05, v)));
+                    }
+                }
+            }
+            for (p, hint) in points {
+                let old = project_reading_every_sample(&s, p);
+                assert_eq!(bits(s.project_meridian(&m, p)), bits(old), "{p:?}");
+                assert_eq!(bits(s.project(p)), bits(old), "{p:?}");
+                assert_eq!(
+                    bits(s.project_near_by(p, hint, |q| s.project_meridian(&m, q))),
+                    bits(s.project_near_by(p, hint, |q| project_reading_every_sample(&s, q))),
+                    "{p:?} from {hint:?}"
+                );
             }
         }
     }
