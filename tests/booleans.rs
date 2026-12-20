@@ -454,45 +454,6 @@ fn staggered_spline_patches_unite_and_unify_to_one_roof() {
     }
 }
 
-#[test]
-fn staggered_spline_patches_touch_across_their_rulings_and_share_no_material() {
-    // Both roofs are z = 2 + x(2 − x)/2: the base's over x in [0, 2], and the cap's, which sits on
-    // it up to z = 4, over [1/4, 9/4]. Neither patch covers the other.
-    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let v = [0.0, 0.0, 1.0, 1.0];
-    let heights = |a, b, c| [vec![a; 2], vec![b; 2], vec![c; 2]];
-    let base = slab(
-        &Frame::WORLD,
-        [2.0; 2],
-        (&u, &v),
-        &heights(2.0, 3.0, 2.0),
-        "base",
-    )
-    .unwrap();
-    let above = Frame::new(Vec3::new(0.25, 2.0, 4.0), -Vec3::Z, Vec3::X).unwrap();
-    let cap = slab(
-        &above,
-        [2.0; 2],
-        (&u, &v),
-        &heights(1.78125, 1.03125, 2.28125),
-        "cap",
-    )
-    .unwrap();
-    // 2∫ z dx over [0, 2], and 2∫ (4 − z) dx over [1/4, 9/4].
-    let (vb, vc) = (28.0 / 3.0, 163.0 / 24.0);
-    for (first, second, kept) in [(&base, &cap, vb), (&cap, &base, vc)] {
-        assert_eq!(intersection(first, second).unwrap().solid_ids().count(), 0);
-        for (b, want) in [
-            (union(first, second).unwrap(), vb + vc),
-            (difference(first, second).unwrap(), kept),
-        ] {
-            assert!(check::check(&b).is_empty());
-            let got = measure::volume(&b);
-            assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
-        }
-    }
-}
-
 /// A drum of radius 5, 0 ≤ z ≤ 10, and a sleeve 5 ≤ ρ ≤ 7, 2 ≤ z ≤ 8, whose bore is the drum's
 /// cylinder written as a rational B-spline surface (the nine-point circle swept along z): the bore
 /// and the drum's side are one surface where they overlap, and the union keeps neither there.

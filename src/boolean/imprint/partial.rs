@@ -4,7 +4,7 @@ use crate::{boolean::domain::Domain, geom::Surface, math::Vec2, tol};
 
 /// Two faces that lie on each other over some area, though neither lies wholly on the other's
 /// surface: patches cut from one spline surface with staggered windows.
-pub(in crate::boolean) struct Overlap {
+pub(super) struct Overlap {
     /// A point the faces share, at its parameters on the first face and on the second.
     pub at: (Vec2, Vec2),
     /// Whether they also lie apart somewhere one covers the other.
@@ -14,7 +14,7 @@ pub(in crate::boolean) struct Overlap {
 /// How faces `a` and `b` lie where each covers the other, when at least one is swept or a spline.
 /// The two are the same point set there if they share some area and never part where either
 /// covers the other: then the share is a contact, or shared material, as on one surface.
-pub(in crate::boolean) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
+pub(super) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
     let (mut at, mut parted) = (None, false);
     for (from, to, swap) in [(a, b, false), (b, a, true)] {
         if !matches!(
