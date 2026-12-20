@@ -1890,9 +1890,9 @@ pub fn face_area(b: &Brep, f: FaceId) -> f64 {
     face_integrals(b, f, c, scale, EXACT).0
 }
 
-/// The volume of the cone from `apex` over face `f`: `⅓∬ (p − apex)·n dA`, `n` the face's outward
-/// normal. Over the faces of a closed shell the shares sum to the volume it encloses, whatever the
-/// apex.
+/// The signed volume of the cone from `apex` over face `f`: `⅓∬ (p − apex)·n dA`, `n` the face's
+/// outward normal. It is negative where the face faces `apex`. Over the faces of a closed shell
+/// the shares sum to the volume it encloses, whatever the apex.
 pub fn face_volume(b: &Brep, f: FaceId, apex: Point3) -> f64 {
     // Not kept in the face's memo, which holds its share about the arena's own reference point.
     let (_, scale) = reference(b);
