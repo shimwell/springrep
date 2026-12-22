@@ -34,6 +34,7 @@ use crate::{
 };
 use bound::Bound;
 use form::{Form, Spline};
+use std::f64::consts::TAU;
 
 /// Homogeneous coordinates: the point times the weight, then the weight.
 type H = [f64; 4];
@@ -562,6 +563,120 @@ fn same_kind(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
+/// The box of `b`'s parameters that `map` carries `a`'s `window` onto.
+fn image(map: Map, window: (Vec2, Vec2)) -> (Vec2, Vec2) {
+    let mut lo = [0.0; 2];
+    let mut hi = [0.0; 2];
+    for i in 0..2 {
+        let j = map.ax[i].0;
+        let (p, q) = (map.b_of(i, get(window.0, i)), map.b_of(i, get(window.1, i)));
+        lo[j] = p.min(q);
+        hi[j] = p.max(q);
+    }
+    (Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1]))
+}
+
+/// `a`'s spline form over `window` and `b`'s over its image under the map, to be compared knot
+/// to knot ([`same_kind`]), for a face whose own range in `a`'s parameters is `own`. Where they cannot be along one parameter because one is a surface of
+/// revolution with its turn written as arcs and the other a spline of degree two there, as a
+/// revolved face written as a spline surface is, the turn is written anew with one arc between
+/// each two of the spline's knots ([`Spline::turned`]) over the whole spans that hold the face,
+/// and the map along it fitted to the angles of those knots on the turn. The patches then prove
+/// whether the spline's spans are those arcs. `None` where neither holds.
+fn alike(
+    a: &Surface,
+    own: (Vec2, Vec2),
+    b: &Surface,
+    (sa, sb, mut map, mut window): (Spline, Spline, Map, (Vec2, Vec2)),
+) -> Option<(Spline, Spline, Map, (Vec2, Vec2))> {
+    let unlike: Vec<usize> = (0..2)
+        .filter(|&i| !same_kind(sa.arc[i], sb.arc[map.ax[i].0]))
+        .collect();
+    let &[i] = &unlike[..] else {
+        return unlike.is_empty().then_some((sa, sb, map, window));
+    };
+    let j = map.ax[i].0;
+    let turn = |s: &Surface, sp: &Spline, k: usize| {
+        matches!(s, Surface::Revolution(_)) && k == 0 && sp.arc[0] == Some(1.0)
+    };
+    let spline = |sp: &Spline, k: usize| sp.arc[k].is_none() && sp.deg[k] == 2;
+    // The face's own range along `i`, and the middle of its other parameter.
+    let (lo, hi) = (get(own.0, i), get(own.1, i));
+    let slack = SNAP * (get(window.1, i) - get(window.0, i));
+    let mid = 0.5 * (get(own.0, 1 - i) + get(own.1, 1 - i));
+    let set = |w: &mut (Vec2, Vec2), lo: f64, hi: f64| {
+        if i == 0 {
+            (w.0.x, w.1.x) = (lo, hi);
+        } else {
+            (w.0.y, w.1.y) = (lo, hi);
+        }
+    };
+    if turn(a, &sa, i) && spline(&sb, j) {
+        let pairs = knot_angles(a, b, &sb, j, map.b_of(1 - i, mid), |t| map.a_of(i, t))?;
+        map.ax[i].1 = Affine::fit(&pairs, None, false)?;
+        let mut angles: Vec<f64> = pairs.iter().map(|&(_, t)| map.a_of(i, t)).collect();
+        angles.sort_by(f64::total_cmp);
+        let breaks = covering(&angles, lo + slack, hi - slack)?;
+        set(&mut window, breaks[0], breaks[breaks.len() - 1]);
+        let sa = Spline::turned(a, breaks, (window.0.y, window.1.y))?;
+        let sb = Spline::of(b, image(map, window))?;
+        Some((sa, sb, map, window))
+    } else if turn(b, &sb, j) && spline(&sa, i) {
+        let pairs = knot_angles(b, a, &sa, i, mid, |t| map.b_of(i, t))?;
+        let flipped: Vec<(f64, f64)> = pairs.iter().map(|&(angle, t)| (t, angle)).collect();
+        map.ax[i].1 = Affine::fit(&flipped, None, false)?;
+        let mut knots: Vec<f64> = pairs.iter().map(|&(_, t)| t).collect();
+        knots.sort_by(f64::total_cmp);
+        let spans = covering(&knots, lo + slack, hi - slack)?;
+        set(&mut window, spans[0], spans[spans.len() - 1]);
+        let mut breaks: Vec<f64> = spans.iter().map(|&t| map.b_of(i, t)).collect();
+        breaks.sort_by(f64::total_cmp);
+        let b_box = image(map, window);
+        let sb = Spline::turned(b, &breaks, (b_box.0.y, b_box.1.y))?;
+        let sa = Spline::of(a, window)?;
+        Some((sa, sb, map, window))
+    } else {
+        None
+    }
+}
+
+/// Each knot of `other`'s spline form `sp` along `k`, its other parameter at `across`, with the
+/// angle of its point about the axis of the surface of revolution `rev`: `rev`'s own u at the
+/// point's foot, moved by whole turns to the nearest to `guess` of the knot. `None` where a
+/// point is not on `rev`.
+fn knot_angles(
+    rev: &Surface,
+    other: &Surface,
+    sp: &Spline,
+    k: usize,
+    across: f64,
+    guess: impl Fn(f64) -> f64,
+) -> Option<Vec<(f64, f64)>> {
+    let (d0, d1) = sp.domain(k);
+    let mut knots = vec![d0];
+    knots.extend(sp.knots_inside(k, d0, d1));
+    knots.push(d1);
+    knots
+        .into_iter()
+        .map(|t| {
+            let p = if k == 0 {
+                other.eval(t, across)
+            } else {
+                other.eval(across, t)
+            };
+            let angle = rev.point_within(p, tol_of(p))?.x;
+            Some((angle + TAU * ((guess(t) - angle) / TAU).round(), t))
+        })
+        .collect()
+}
+
+/// The run of `rising` from the last value at or below `lo` to the first at or above `hi`.
+fn covering(rising: &[f64], lo: f64, hi: f64) -> Option<&[f64]> {
+    let first = rising.iter().rposition(|&x| x <= lo)?;
+    let last = rising.iter().position(|&x| x >= hi)?;
+    (first < last).then(|| &rising[first..=last])
+}
+
 /// Whether the face lies on `b` because both are one spline surface over the face's window,
 /// written perhaps with other knots and with parameters mapped affinely, reversed or swapped.
 ///
@@ -576,7 +691,8 @@ fn same_kind(a: Option<f64>, b: Option<f64>) -> bool {
 /// coefficients differ by `ρ` in all. The rounding of every step is added to `d` and `ρ`.
 ///
 /// Along a turn written as arcs ([`form::arc_own`]) both are written over windows that are each
-/// other's image, so their arcs meet at the same knots and run alike between them.
+/// other's image, so their arcs meet at the same knots and run alike between them; where only
+/// one is, the turn is written at the other's knots ([`alike`]).
 fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface) -> bool {
     let Some(sa) = Spline::of(a, window) else {
         return false;
@@ -590,33 +706,35 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
     let Some(map) = fit(a, outline, b, sa.arc.map(|t| t == Some(1.0))) else {
         return false;
     };
-    // `b`'s window, cut to its domain, and `a`'s window cut to what that maps back from.
-    let mut b_lo = [0.0; 2];
-    let mut b_hi = [0.0; 2];
-    for i in 0..2 {
-        let (j, _) = map.ax[i];
-        let (p, q) = (map.b_of(i, get(window.0, i)), map.b_of(i, get(window.1, i)));
-        b_lo[j] = p.min(q);
-        b_hi[j] = p.max(q);
-    }
-    let b_box = (Vec2::new(b_lo[0], b_lo[1]), Vec2::new(b_hi[0], b_hi[1]));
-    let Some(sb) = Spline::of(b, b_box) else {
+    let Some(sb) = Spline::of(b, image(map, window)) else {
         return false;
     };
-    if !(0..2).all(|i| same_kind(sa.arc[i], sb.arc[map.ax[i].0])) {
+    // The face's own range: its outline's within the window, which `window` cuts to the
+    // surface's domain. The bands guarding curved trims may reach past the domain, where the face
+    // has no points.
+    let own = (
+        Vec2::new(outline.lo.x.max(window.0.x), outline.lo.y.max(window.0.y)),
+        Vec2::new(outline.hi.x.min(window.1.x), outline.hi.y.min(window.1.y)),
+    );
+    let Some((sa, sb, map, window)) = alike(a, own, b, (sa, sb, map, window)) else {
         return false;
-    }
+    };
+    // `b`'s window, cut to its domain, and `a`'s window cut to what that maps back from.
+    let (b_lo, b_hi) = image(map, window);
     let mut a_win = [(0.0, 0.0); 2];
     for (i, w) in a_win.iter_mut().enumerate() {
         let j = map.ax[i].0;
         let (d0, d1) = sb.domain(j);
-        let (p, q) = (map.a_of(i, b_lo[j].max(d0)), map.a_of(i, b_hi[j].min(d1)));
+        let (p, q) = (
+            map.a_of(i, get(b_lo, j).max(d0)),
+            map.a_of(i, get(b_hi, j).min(d1)),
+        );
         let (lo, hi) = (
             p.min(q).max(get(window.0, i)),
             p.max(q).min(get(window.1, i)),
         );
         // The face itself must lie inside what both surfaces cover.
-        let (f0, f1) = (get(outline.lo, i), get(outline.hi, i));
+        let (f0, f1) = (get(own.0, i), get(own.1, i));
         let slack = SNAP * (get(window.1, i) - get(window.0, i));
         if !(lo <= f0 + slack && hi >= f1 - slack && lo < hi) {
             return false;
@@ -1076,7 +1194,7 @@ mod tests {
         },
         math::{Frame, Transform},
     };
-    use std::f64::consts::FRAC_1_SQRT_2;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
     /// A face's surface and trims.
     struct Owned {
@@ -1301,6 +1419,33 @@ mod tests {
     }
 
     #[test]
+    fn bands_past_a_splines_domain_do_not_hide_its_twin() {
+        // A face over the whole patch, its outline reaching past the domain by the bands that
+        // guard curved trims: the face has no points there, and the patch written otherwise
+        // holds it.
+        let a = patch();
+        let core = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
+        let outline = Outline {
+            lo: Vec2::new(-1e-6, -1e-6),
+            hi: Vec2::new(1.0 + 1e-6, 1.0 + 1e-6),
+            core,
+            points: vec![core.0, Vec2::new(1.0, 0.0), core.1, Vec2::new(0.0, 1.0)],
+        };
+        let window = window(&a.surface(), &outline).unwrap();
+        let twin = a.refined(0.7).reversed().surface();
+        assert!(same_spline(&a.surface(), &outline, window, &twin));
+        // Moved past the tolerance, it is not the same.
+        let mut moved = a.reversed();
+        moved.ctrl[2 * 5 + 2].z += 1e-5;
+        assert!(!same_spline(
+            &a.surface(),
+            &outline,
+            window,
+            &moved.surface()
+        ));
+    }
+
+    #[test]
     fn patches_on_a_plane_cylinder_and_sphere_are_bounded_on_them() {
         let w = FRAC_1_SQRT_2;
         let r = 3.0;
@@ -1496,6 +1641,87 @@ mod tests {
             Vec3::new(0.0, 0.0, 0.0) + dir.any_perpendicular() * 2e-7,
         ));
         assert_ne!(on(&face, &extrusion(aside, dir)), Verdict::On);
+    }
+
+    /// The turn of `c` about the z axis from 0 to `turn` as a spline surface of `n` rational
+    /// quadratic arcs, its knots along u from 0 to `scale·turn`: rows along u, the curve's poles
+    /// turned to the ends and middle of each arc, the middle pushed out by 1/cos α and its weight
+    /// times cos α, α half the arc's angle (Piegl and Tiller, §7.5).
+    fn turned_as_arcs(c: &NurbsCurve, turn: f64, n: usize, scale: f64) -> Surface {
+        let half = 0.5 * turn / n as f64;
+        let mut ku = vec![0.0; 3];
+        for k in 1..n {
+            ku.extend([scale * turn * k as f64 / n as f64; 2]);
+        }
+        ku.extend([scale * turn; 3]);
+        let poles = c.control_points();
+        let w = c.weights().map_or(vec![1.0; poles.len()], <[f64]>::to_vec);
+        let (mut ctrl, mut ws) = (Vec::new(), Vec::new());
+        for r in 0..=2 * n {
+            let (grow, f) = if r % 2 == 0 {
+                (1.0, 1.0)
+            } else {
+                (1.0 / half.cos(), half.cos())
+            };
+            let (sin, cos) = (half * r as f64).sin_cos();
+            for (p, wp) in poles.iter().zip(&w) {
+                ctrl.push(Vec3::new(p.x * grow * cos, p.x * grow * sin, p.z));
+                ws.push(wp * f);
+            }
+        }
+        let shape = (2 * n + 1, poles.len());
+        let knots = (ku, c.knots().to_vec());
+        let n = NurbsSurface::new((2, c.degree()), knots, shape, ctrl, Some(ws)).unwrap();
+        Surface::Nurbs(Box::new(n))
+    }
+
+    #[test]
+    fn a_turn_written_as_arcs_at_knots_of_its_own_lies_on_its_revolution() {
+        let c = meridian();
+        let a = Surface::Revolution(Box::new(Revolution {
+            curve: Curve::Nurbs(Box::new(c.clone())),
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let (lo, hi) = (0.1, 0.9);
+        // A quarter turn as one arc, its knots the angles: a face inside it, either way round,
+        // and a face that is all of it.
+        let quarter = turned_as_arcs(&c, FRAC_PI_2, 1, 1.0);
+        let face = rect(&a, Vec2::new(0.3, lo), Vec2::new(1.2, hi));
+        assert!(exact(&face, &quarter));
+        assert_eq!(on(&face, &quarter), Verdict::On);
+        let face = rect(&quarter, Vec2::new(0.2, lo), Vec2::new(1.4, hi));
+        assert_eq!(on(&face, &a), Verdict::On);
+        let face = rect(&a, Vec2::new(0.0, lo), Vec2::new(FRAC_PI_2, hi));
+        assert_eq!(on(&face, &quarter), Verdict::On);
+        // A face of the spline over the whole turn, its outline reaching past the turn's ends by
+        // the bands that guard curved trims, where it has no points.
+        let core = (Vec2::new(0.0, lo), Vec2::new(FRAC_PI_2, hi));
+        let outline = Outline {
+            lo: Vec2::new(-1e-6, lo),
+            hi: Vec2::new(FRAC_PI_2 + 1e-6, hi),
+            core,
+            points: vec![core.0, Vec2::new(FRAC_PI_2, lo), core.1, Vec2::new(0.0, hi)],
+        };
+        let window = window(&quarter, &outline).unwrap();
+        assert!(same_spline(&quarter, &outline, window, &a));
+        // Three quarters of a turn as two arcs, a face across the knot between them, either way.
+        let most = turned_as_arcs(&c, 1.5 * PI, 2, 1.0);
+        let face = rect(&a, Vec2::new(1.0, lo), Vec2::new(3.0, hi));
+        assert_eq!(on(&face, &most), Verdict::On);
+        let face = rect(&most, Vec2::new(1.0, lo), Vec2::new(4.0, hi));
+        assert_eq!(on(&face, &a), Verdict::On);
+        // Knots that are not the angles.
+        let scaled = turned_as_arcs(&c, 1.5 * PI, 2, 0.3);
+        let face = rect(&a, Vec2::new(1.0, lo), Vec2::new(3.0, hi));
+        assert_eq!(on(&face, &scaled), Verdict::On);
+        // The same arcs a hair wider are not the same.
+        let wider = c.transformed(&Transform::translation(Vec3::new(2e-7, 0.0, 0.0)));
+        let face = rect(&a, Vec2::new(0.3, lo), Vec2::new(1.2, hi));
+        assert_ne!(
+            on(&face, &turned_as_arcs(&wider, FRAC_PI_2, 1, 1.0)),
+            Verdict::On
+        );
     }
 
     #[test]

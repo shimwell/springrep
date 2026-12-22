@@ -33,6 +33,14 @@ the rim turns back on a shallow bore. The floor's curve on the bore was not cut
 where it leaves the bore's face into the hole, and the cut failed with edges
 used by one face (#891).
 
+`boolean::imprint` proves a face of a surface of revolution lies on a spline
+surface that writes the same turn as rational quadratic arcs at knots of its
+own, as revolved faces are often written in files, either way round. The turn
+was written at other knots and the two could not be compared. A spline face
+over its whole domain is also proven on its twin: the bands guarding its curved
+trims reach past the domain, where it has no points, and were taken as part of
+it. Such pairs have been refused since 2.6.0 (#924).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 

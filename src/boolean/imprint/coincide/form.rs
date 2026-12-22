@@ -4,7 +4,7 @@
 //! written as rational quadratic arcs of at most a quarter turn each, whose parameter meets the
 //! angle at their knots and runs with the tangent of half the angle between them ([`arc_own`]).
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::{H, raised};
 use crate::{
@@ -132,6 +132,27 @@ fn arcs(lo: f64, hi: f64, angle: impl Fn(f64) -> f64) -> Option<Arcs> {
     }
     knots.push(hi);
     Some((knots, pts))
+}
+
+/// The arcs of a turn whose parameter is its angle, as [`arcs`] gives them, but one between each
+/// two of `breaks`, rising: to meet a turn written with those knots. `None` where two breaks are
+/// 0.9 of a half turn or more apart, past which an arc's middle weight, the cosine of half its
+/// angle, nears 0.
+fn arcs_at(breaks: &[f64]) -> Option<Arcs> {
+    let (&first, &last) = (breaks.first()?, breaks.last()?);
+    let mut knots = vec![first; 3];
+    let mut pts = vec![(first, 1.0)];
+    for w in breaks.windows(2) {
+        let half = 0.5 * (w[1] - w[0]);
+        if !(half > 0.0 && half < 0.45 * PI) {
+            return None;
+        }
+        pts.push((w[0] + half, half.cos()));
+        pts.push((w[1], 1.0));
+        knots.extend([w[1], w[1]]);
+    }
+    knots.push(last);
+    (breaks.len() >= 2).then_some((knots, pts))
 }
 
 /// The arc `centre + cos θ·x + sin θ·y`, `θ = angle(t)`, over `lo..hi` of `t`.
@@ -334,6 +355,15 @@ impl Spline {
         }
     }
 
+    /// A surface of revolution as [`Spline::of`] writes it over `v` of its curve's parameter, but
+    /// with its turn as one arc between each two of `breaks`, rising angles ([`arcs_at`]).
+    pub(super) fn turned(s: &Surface, breaks: &[f64], v: (f64, f64)) -> Option<Spline> {
+        match s {
+            Surface::Revolution(r) => revolved(r, arcs_at(breaks)?, v),
+            _ => None,
+        }
+    }
+
     pub(super) fn domain(&self, axis: usize) -> (f64, f64) {
         let (k, p) = (&self.knots[axis], self.deg[axis]);
         (k[p], k[k.len() - 1 - p])
@@ -452,9 +482,16 @@ fn across(f: &Form, v0: f64, v1: f64, at: impl Fn(H, f64) -> H) -> Option<Spline
 /// window's angles as rational quadratic arcs about the axis, weights multiplied (Piegl and
 /// Tiller, §8.5, Algorithm A8.1).
 fn revolution(r: &Revolution, w: (Vec2, Vec2)) -> Option<Spline> {
+    revolved(r, arcs(w.0.x, w.1.x, |t| t)?, (w.0.y, w.1.y))
+}
+
+/// A surface of revolution over `v` of its curve's parameter: each control point of its curve's
+/// form turned through the angles of the arcs `turn` ([`arcs`]) about the axis, weights
+/// multiplied (Piegl and Tiller, §8.5, Algorithm A8.1).
+fn revolved(r: &Revolution, turn: Arcs, v: (f64, f64)) -> Option<Spline> {
+    let (knots, arc) = turn;
     let z = r.axis.unit()?;
-    let prof = curve_form(&r.curve, w.0.y, w.1.y)?;
-    let (knots, arc) = arcs(w.0.x, w.1.x, |t| t)?;
+    let prof = curve_form(&r.curve, v.0, v.1)?;
     let o = r.origin;
     let m = prof.net.len();
     let mut net = Vec::with_capacity(arc.len() * m);
