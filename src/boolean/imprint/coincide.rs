@@ -794,7 +794,7 @@ fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
         return f64::INFINITY;
     }
     let eps = f64::EPSILON;
-    let (mut big, mut w_min, mut p_max) = (0.0f64, f64::INFINITY, 0.0f64);
+    let (mut big, mut w_big, mut w_min, mut p_max) = (0.0f64, 0.0f64, f64::INFINITY, 0.0f64);
     let (mut r_min, mut r_max, mut d) = (f64::INFINITY, 0.0f64, 0.0f64);
     let point = |h: &H| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
     let mut box_lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -803,9 +803,10 @@ fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
         if !(x[3] > 0.0 && y[3] > 0.0) {
             return f64::INFINITY;
         }
-        for k in 0..4 {
+        for k in 0..3 {
             big = big.max(x[k].abs()).max(y[k].abs());
         }
+        w_big = w_big.max(x[3]).max(y[3]);
         w_min = w_min.min(x[3]).min(y[3]);
         let r = x[3] / y[3];
         r_min = r_min.min(r);
@@ -818,14 +819,16 @@ fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
     }
     let centre = (box_lo + box_hi) * 0.5;
     let reach = a.iter().map(|x| point(x).dist(centre)).fold(0.0, f64::max);
-    // Each rounded convex combination moves a coordinate by at most a few units of the last
-    // place of the largest; a weight's error shifts the point by that over the weight.
+    // A rounded convex combination moves each component by a few units in the last place of
+    // that component's largest value: a coordinate by `e_h`, a weight by `e_w`. A point is its
+    // coordinates over its weight, so it moves by at most `(e_h + e_w |p|) / w`.
     let e_h = 8.0 * eps * big * (steps + 2) as f64;
-    let eta = e_h / w_min;
+    let e_w = 8.0 * eps * w_big * (steps + 2) as f64;
+    let eta = e_w / w_min;
     if eta >= 0.25 {
         return f64::INFINITY;
     }
-    let e_p = e_h * (1.0 + p_max) / w_min + 4.0 * eps * p_max;
+    let e_p = (e_h + e_w * p_max) / w_min + 4.0 * eps * p_max;
     let rho = r_max / r_min * ((1.0 + eta) / (1.0 - eta)).powi(2) - 1.0;
     let rho = rho.max(0.0) * (1.0 + 8.0 * eps);
     (d + 2.0 * e_p + rho * (reach + e_p) + 16.0 * eps * (d + reach + p_max)) * (1.0 + 8.0 * eps)
@@ -1683,5 +1686,40 @@ mod tests {
         // And nothing far from the curve.
         let far = Vec2::new(0.8, 2.0);
         assert!(!guards.iter().any(|g| g.meets(far, far)));
+    }
+
+    /// A non-rational cubic profile of `n` poles on an ellipse about `(reach, 0, 0)`, its knots
+    /// evenly spaced.
+    fn long_profile(n: usize, reach: f64) -> NurbsCurve {
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n - 3).map(|i| i as f64 * 5.0));
+        knots.extend([(n - 3) as f64 * 5.0; 4]);
+        let ctrl = (0..n)
+            .map(|i| {
+                let t = 3.0 * i as f64 / (n - 1) as f64;
+                Vec3::new(reach + 100.0 * t.cos(), 0.0, 200.0 * t.sin())
+            })
+            .collect();
+        NurbsCurve::new(3, knots, ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_long_profile_far_from_its_axis_is_proven_on_itself_run_backwards() {
+        // Cutting the two at each other's knots takes hundreds of rounded steps; their rounding
+        // grows with the coordinates, and the weights, all 1, add almost none.
+        let c = long_profile(200, 500.0);
+        let revolution = |curve: NurbsCurve| {
+            Surface::Revolution(Box::new(Revolution {
+                curve: Curve::Nurbs(Box::new(curve)),
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+            }))
+        };
+        let a = revolution(c.clone());
+        let face = rect(&a, Vec2::new(0.1, 12.3), Vec2::new(1.2, 971.4));
+        assert_eq!(on(&face, &revolution(backwards(&c))), Verdict::On);
+        // Moved out a hair past the tolerance, it is not the same.
+        let wider = backwards(&c).transformed(&Transform::translation(Vec3::new(2e-7, 0.0, 0.0)));
+        assert_ne!(on(&face, &revolution(wider)), Verdict::On);
     }
 }

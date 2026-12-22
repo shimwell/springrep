@@ -11,6 +11,12 @@ where it crosses the outside wall (#907).
 A shaft shoulder moved into a coaxial round groove trims the groove
 as the cylindrical land disappears (#914).
 
+`boolean::imprint` proves two copies of one spline profile lie on each other
+when the profile has many knots and lies far from the origin, as neighbouring
+layers revolved from one profile write it. The rounding allowed for their
+control nets grew with the square of the coordinates and passed the tolerance.
+They have been refused since 2.6.0 (#924).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
