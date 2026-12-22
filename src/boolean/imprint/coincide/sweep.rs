@@ -23,18 +23,15 @@ fn point(h: &[f64; 4]) -> Point3 {
 
 /// Whether the face, whose outline is `outline` and window `window`, lies on `b` by its profile.
 pub(super) fn swept(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface) -> bool {
-    // The face's own range of each parameter, within the window.
+    // The face's own range of each parameter, within the window: the bands guarding curved
+    // trims may reach past the surface's domain, where the face has no points.
     let range = |i: usize| {
         let (w0, w1) = (get(window.0, i), get(window.1, i));
         (get(outline.lo, i).max(w0), get(outline.hi, i).min(w1))
     };
-    let (face_u, face_v) = (
-        (get(outline.lo, 0), get(outline.hi, 0)),
-        (get(outline.lo, 1), get(outline.hi, 1)),
-    );
     match a {
-        Surface::Revolution(r) => revolved(r, range(1), face_v, b),
-        Surface::Extrusion(e) => extruded(e, range(0), face_u, range(1), b),
+        Surface::Revolution(r) => revolved(r, range(1), range(1), b),
+        Surface::Extrusion(e) => extruded(e, range(0), range(0), range(1), b),
         _ => false,
     }
 }

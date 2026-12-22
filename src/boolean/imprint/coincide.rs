@@ -1722,4 +1722,33 @@ mod tests {
         let wider = backwards(&c).transformed(&Transform::translation(Vec3::new(2e-7, 0.0, 0.0)));
         assert_ne!(on(&face, &revolution(wider)), Verdict::On);
     }
+
+    #[test]
+    fn bands_past_a_profiles_ends_do_not_hide_its_twin() {
+        // A face over its whole profile, its outline reaching past both ends by the bands that
+        // guard curved trims: the face has no points there, and its twin run backwards holds it.
+        let c = meridian();
+        let revolution = |curve: NurbsCurve| {
+            Surface::Revolution(Box::new(Revolution {
+                curve: Curve::Nurbs(Box::new(curve)),
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+            }))
+        };
+        let a = revolution(c.clone());
+        let core = (Vec2::new(0.2, 0.0), Vec2::new(1.4, 1.0));
+        let outline = Outline {
+            lo: Vec2::new(0.2, -1e-6),
+            hi: Vec2::new(1.4, 1.0 + 1e-6),
+            core,
+            points: vec![core.0, Vec2::new(1.4, 0.0), core.1, Vec2::new(0.2, 1.0)],
+        };
+        let window = window(&a, &outline).unwrap();
+        assert!(sweep::swept(
+            &a,
+            &outline,
+            window,
+            &revolution(backwards(&c))
+        ));
+    }
 }

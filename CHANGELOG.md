@@ -17,6 +17,11 @@ layers revolved from one profile write it. The rounding allowed for their
 control nets grew with the square of the coordinates and passed the tolerance.
 They have been refused since 2.6.0 (#924).
 
+`boolean::imprint` proves a revolved or extruded spline face lies on its twin
+when the face covers its whole profile. The bands guarding its curved trims
+reach past the profile's ends, where the face has no points, and the twin was
+refused for not reaching there. Such faces have been refused since 2.6.0 (#924).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
