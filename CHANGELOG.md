@@ -7,6 +7,15 @@ spline, and locates the pieces that may cut a face across where the face's
 surface is not analytic, ahead on several threads, from copies of the curves
 and frozen copies of the faces, with the same result as on one thread (#982).
 
+Checking a solid searches where its edges meet a surface of revolution, an
+extrusion or a ruled surface on several threads, as it searches spline faces,
+with the same result on any number of threads. The check that ends an imprint of
+a torus cut into sectors from a spline profile no longer runs those searches one
+by one (#982).
+
+`face_area` and `volume` keep a trim loop closed when a short edge runs
+close to a side of a spline patch but ends off it in parameters (#978).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).
@@ -16,8 +25,14 @@ nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline
 along a parallel returns that tangent arc (#874).
 
+`check` reports an elliptical edge whose image jumps between sides of
+a circular extrusion without reaching its outline (#935).
+
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
+
+Tracing a shared line along a spline boundary keeps distinct crossings
+apart whichever surface is first (#983).
 
 `sheet::from_piece` makes a sheet of one face from a `sew::Piece`, so a caller
 with a surface of its own, such as a B-spline fitted to measured points, can
@@ -27,6 +42,9 @@ where it panicked (#666).
 
 Cutting a spline face keeps the two sides distinct beside a pinch,
 including where a short edge ends between different faces (#931).
+
+Beside a spline fold, a cut can join two images within the vertex's
+own tolerance, including on a rational patch (#985).
 
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).

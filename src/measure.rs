@@ -1622,8 +1622,8 @@ fn past_poles<const K: usize>(
 /// Whether a projected coedge's table runs along one parameter line of its surface: `v` the same
 /// at every entry (`true`) or `u`, and that value.
 ///
-/// Or, on a spline, along a side of its domain: the point of the side at each entry's other
-/// parameter within [`tol::LINEAR`](crate::tol::LINEAR) of the entry's own. A curve running
+/// Or, on a spline, both ends lie on one side of its domain and the point on that side at each
+/// entry's other parameter is within [`tol::LINEAR`](crate::tol::LINEAR) of the entry's own. A curve running
 /// along a side, within its tolerance of it, has feet on the side and just inside it by turns,
 /// and where the surface nearly drops rank, as toward a corner its side shrinks into, the feet
 /// just inside it wander across by far more in the parameter than in space. Their rate then
@@ -1650,6 +1650,12 @@ fn iso_line(surface: &Surface, table: &[Vec2]) -> Option<(bool, f64)> {
         (false, u1, n.u_period()),
     ];
     sides.into_iter().find_map(|(v_fixed, at, period)| {
+        // Moving either end onto the side leaves a gap to the next
+        // coedge in parameter space, even when the gap in space is tiny.
+        let fixed = |p: &Vec2| if v_fixed { p.y } else { p.x };
+        if !same(fixed(&first), at) || !same(fixed(table.last()?), at) {
+            return None;
+        }
         let on = |p: &Vec2| {
             let q = if v_fixed {
                 Vec2::new(p.x, at)
@@ -3635,6 +3641,63 @@ mod tests {
         profile::{NamedSegment, Profile, ProfileLoop, Segment},
         sweep::extrude,
     };
+
+    #[test]
+    fn a_short_edge_beside_a_squeezed_side_leaves_the_faces_loop_closed() {
+        use crate::geom::NurbsSurface;
+        use crate::sew::{Piece, Span, sew};
+
+        // On this plane x_u falls to e at (1,1). The next corner is 0.002
+        // away in u but less than 5e-8 mm from the side u = 1.
+        let e = 1e-5;
+        let x = |u: f64, v: f64| (1.0 + e - v) * u - (1.0 - u).powi(3);
+        let knots = vec![0., 0., 0., 0., 0.5, 1., 1., 1., 1.];
+        let mut net = Vec::new();
+        for w in knots[1..8].windows(3) {
+            let u = (w[0] + w[1] + w[2]) / 3.0;
+            let cube = (1.0 - w[0]) * (1.0 - w[1]) * (1.0 - w[2]);
+            for v in [0.0, 1.0] {
+                net.push(Vec3::new((1.0 + e - v) * u - cube, v, 1.0));
+            }
+        }
+        let ends = vec![0.0, 0.0, 1.0, 1.0];
+        let top = NurbsSurface::new((3, 1), (knots, ends), (5, 2), net, None).unwrap();
+        let (h, k) = (2e-3, 1e-5);
+        let ring = [
+            Vec2::new(-1.0, 0.0),
+            Vec2::new(0.5, 0.0),
+            Vec2::new(x(1.0 - h, 1.0 - k), 1.0 - k),
+            Vec2::new(x(1.0, 1.0), 1.0),
+            Vec2::new(-1.0, 1.0),
+        ];
+        // Straight sides and unit height: the shoelace sum gives both measures.
+        let next = |i: usize| ring[(i + 1) % ring.len()];
+        let area = 0.5 * (0..ring.len()).map(|i| ring[i].cross(next(i))).sum::<f64>();
+        let at = |p: Vec2, z: f64| Vec3::new(p.x, p.y, z);
+        let round = |pts: &[Vec3]| -> Vec<Span> {
+            (0..pts.len())
+                .map(|i| Span::line(pts[i], pts[(i + 1) % pts.len()]).unwrap())
+                .collect()
+        };
+        let level = |z: f64| round(&ring.map(|p| at(p, z)));
+        let mut pieces = vec![
+            Piece::bounded(Surface::Nurbs(Box::new(top)), vec![level(1.0)], "top"),
+            Piece::planar(vec![level(0.0)], "low").unwrap(),
+        ];
+        for (i, &p) in ring.iter().enumerate() {
+            let q = next(i);
+            let side = round(&[at(p, 0.0), at(q, 0.0), at(q, 1.0), at(p, 1.0)]);
+            pieces.push(Piece::planar(vec![side], &format!("side{i}")).unwrap());
+        }
+        let b = sew(&pieces, crate::tol::LINEAR, "prism").unwrap();
+        assert!(crate::check::check(&b).is_empty());
+        let top = b
+            .face_ids()
+            .find(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        assert!((face_area(&b, top) - area).abs() < 1e-7);
+        assert!((volume(&b) - area).abs() < 1e-7);
+    }
 
     // x² + 1e-9·sin(1e7·x) on [0, 1]: no rule settles the ripple until its pieces are shorter
     // than its wavelength, 23 halvings down, so to a tolerance of 1e-14 its rules differ by about

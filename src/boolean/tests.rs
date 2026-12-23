@@ -768,9 +768,9 @@ fn the_normals_find_an_interior_point_where_the_search_along_them_does() {
     assert!(found >= 20 && none >= 20, "{found} {none}");
 }
 
-/// The plane `z = 0` and the surface `z = y·(x² − a²)` over `[-1, 1]²`: both hold the x axis, and
+/// The plane `z = 0` and `z = y·(x² − a²)` over `[-1, 1] × [lo, 1]`: both hold the x axis, and
 /// they touch only at `x = ±a`, crossing along the axis in between.
-fn saddle_pair(a: f64) -> (Surface, Surface) {
+fn saddle_pair(a: f64, lo: f64) -> (Surface, Surface) {
     let plane = Surface::Plane(crate::geom::Plane {
         frame: Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap(),
     });
@@ -778,7 +778,7 @@ fn saddle_pair(a: f64) -> (Surface, Surface) {
     let c = [1.0 - a * a, -1.0 - a * a, 1.0 - a * a];
     let mut ctrl = Vec::new();
     for (i, ci) in c.iter().enumerate() {
-        for y in [-1.0, 1.0] {
+        for y in [lo, 1.0] {
             ctrl.push(Vec3::new(i as f64 - 1.0, y, y * ci));
         }
     }
@@ -789,24 +789,30 @@ fn saddle_pair(a: f64) -> (Surface, Surface) {
 
 #[test]
 fn two_touching_points_on_a_shared_line_are_two_crossings() {
-    let (plane, saddle) = saddle_pair(0.05);
+    let (plane, saddle) = saddle_pair(0.05, -1.0);
     let (p, q) = (Vec3::new(-0.05, 0.0, 0.0), Vec3::new(0.05, 0.0, 0.0));
     // Every point between them lies on both surfaces, but across the axis at x = 0 the saddle is
     // ±0.1·0.0025 mm from the plane, on opposite sides.
     assert!(!march::same_crossing(&plane, &saddle, p, q, 1.0));
+    // With the saddle cut off at y=0 the two rays x=±0.05 still
+    // meet the axis at distinct points, in either surface order.
+    let (_, half) = saddle_pair(0.05, 0.0);
+    assert!(!march::same_crossing(&half, &plane, p, q, 1.0));
+    assert!(!march::same_crossing(&plane, &half, p, q, 1.0));
     // A cylinder resting on the plane along the axis touches it all the way: one band.
     let resting = Surface::Cylinder(Cylinder {
         frame: Frame::new(Vec3::new(0.0, 0.0, 5.0), Vec3::X, Vec3::Y).unwrap(),
         radius: 5.0,
     });
     assert!(march::same_crossing(&plane, &resting, p, q, 1.0));
+    assert!(march::same_crossing(&resting, &plane, p, q, 1.0));
 }
 
 #[test]
 fn branches_through_two_touching_points_a_step_apart_reach_both() {
     // The crossings at x = ±0.02 are 0.04 mm apart, within a step (0.078 mm here): merged into one,
     // the branches along x = ±0.02 fitted through a point off them and were lost.
-    let (plane, saddle) = saddle_pair(0.02);
+    let (plane, saddle) = saddle_pair(0.02, -1.0);
     let region = Aabb {
         min: Vec3::new(-0.9, -0.9, -1.0),
         max: Vec3::new(0.9, 0.9, 1.0),
@@ -3331,6 +3337,7 @@ fn a_wall_meeting_itself_along_a_short_edge_is_cut_away_from_it() {
     ] {
         let horn = horn(shear, k, foot);
         assert_eq!(crate::check::check(&horn), []);
+        crate::mesh::tessellate(&horn, &crate::mesh::MeshOptions::new(1e-3, 0.1)).unwrap();
         // Integrate 4/3 s y^(3/2) - 4/5 y^(5/2) with y = s up to
         // the foot, then y = k s + d where the ridge clips the section.
         let d = (1.0 - k) * foot;

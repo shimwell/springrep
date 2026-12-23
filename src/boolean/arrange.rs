@@ -123,28 +123,30 @@ impl Graph<'_> {
         (a.x - b.x).abs() * self.scale.x + (a.y - b.y).abs() * self.scale.y
     }
 
-    /// Whether parameters `a` and `b` are one place on the surface to `gap`: their points, and the
-    /// point halfway between them in the parameter plane, all within `gap` of each other. Where
-    /// the surface's two derivatives nearly fail to span a plane, as beside the line along which
-    /// a swept sheet folds, one point's parameters are found only loosely along the fold, and
-    /// [`Graph::metric`], which goes by the surface's speeds, puts two images of it far apart;
-    /// two images across a seam, or on two sheets of the surface, are a point apart halfway.
+    /// Whether parameters `a` and `b` name the same node of a vertex. Near a fold the two
+    /// derivatives nearly line up, so [`Graph::metric`] can put two images far apart even
+    /// when they are close in space. Check the ends and the middle first, then bound the
+    /// whole path on a spline: the images can belong to distinct sheets.
     ///
     /// Only beside a fold ([`folded`]): by a pole, the images of a point along the pole's circle
     /// are nodes of their own, which the curves into the point come to at angles of their own.
-    fn one_place(&self, a: Vec2, b: Vec2, gap: f64) -> bool {
+    fn same_node(&self, a: Vec2, b: Vec2, vertex_tol: f64) -> bool {
+        let gap = NODE_GAP.max(2.0 * vertex_tol);
+        if self.metric(a, b) <= gap {
+            return true;
+        }
         let at = |w: Vec2| self.surface.eval(w.x, w.y);
         let (x, y, m) = (at(a), at(b), at(a.lerp(b, 0.5)));
         let s = self.surface;
-        // Even beside a fold the two images can belong to distinct
-        // sheets. The edge ending here need not use this face twice.
         x.dist(y) <= gap
             && x.dist(m) <= gap
             && y.dist(m) <= gap
             && folded(s, a)
             && folded(s, b)
             && match s {
-                Surface::Nurbs(n) => super::fold::one_place(n, a, b),
+                // NODE_GAP absorbs parameter noise, not an excursion
+                // between sheets. Use the vertex's own tolerance here.
+                Surface::Nurbs(n) => super::fold::within_vertex(n, a, b, vertex_tol),
                 _ => true,
             }
     }
@@ -405,10 +407,7 @@ pub(crate) fn split_sampled(
     // Nodes: a vertex at one place in the parameter plane, or at one place on the surface.
     let (nodes, ends) = node_ids(
         hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
-        &|v, p, uv| {
-            let gap = NODE_GAP.max(2.0 * vertex_tol(v));
-            g.metric(p, uv) <= gap || g.one_place(p, uv, gap)
-        },
+        &|v, p, uv| g.same_node(p, uv, vertex_tol(v)),
     );
     let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
     let end: Vec<usize> = ends.iter().skip(1).step_by(2).copied().collect();
@@ -638,6 +637,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rational_fold_joins_nearby_images_but_not_separate_sheets() {
+        use crate::{geom::NurbsSurface, math::Vec3};
+        // S = (u/w + v, u²/w, 4e-5 u/w), w = 1 + u/10.
+        // At v = -u/w the endpoints agree in x. At t=1e-4
+        // the path stays within 3e-8 mm; at t=1e-3 the middle
+        // is more than 9e-7 mm away in y alone.
+        let mut net = Vec::new();
+        let mut weights = Vec::new();
+        for (u, square) in [(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)] {
+            let w = 1.0 + u / 10.0;
+            // Close the patch in v with two more spans, of period 4 in all.
+            for (v, z) in [(-1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                net.push(Vec3::new(u / w + v, square / w, 4e-5 * u / w + z));
+                weights.push(w);
+            }
+        }
+        let knots = (
+            vec![-1., -1., -1., 1., 1., 1.],
+            vec![-1., -1., 1., 2., 3., 3.],
+        );
+        let n = NurbsSurface::new((2, 1), knots, (3, 4), net, Some(weights)).unwrap();
+        assert_eq!(n.v_period(), Some(4.0));
+        let surface = Surface::Nurbs(Box::new(n));
+        let g = Graph {
+            surface: &surface,
+            sigma: 1.0,
+            scale: Vec2::new(1.0, 1.0),
+        };
+        for shift in [0.0, 4.0, -8.0] {
+            let at = |u: f64| Vec2::new(u, shift - u / (1.0 + u / 10.0));
+            for sign in [-1.0, 1.0] {
+                let joined = |t: f64| g.same_node(at(sign * t), at(-sign * t), crate::tol::LINEAR);
+                assert!(joined(1e-4));
+                assert!(!joined(1e-3));
+            }
+        }
+        // Even the midpoint agrees after two full turns.
+        assert!(!g.same_node(Vec2::ZERO, Vec2::new(0.0, 8.0), crate::tol::LINEAR));
+    }
+
+    #[test]
+    fn a_rational_path_can_leave_the_vertex_between_the_end_and_the_middle() {
+        use crate::{geom::NurbsSurface, math::Vec3};
+        // On v=-u the two ends and the middle are at the origin.
+        // At the intervening knot the path rises by 2e-6 in y.
+        let t = 1e-3;
+        let mut net = Vec::new();
+        let mut weights = Vec::new();
+        for (u, y, w) in [
+            (-t, 0.0, 1.0),
+            (-0.5 * t, 2e-6, 1.5),
+            (0.0, 0.0, 1.0),
+            (t, 0.0, 1.0),
+        ] {
+            for v in [-t, t] {
+                net.push(Vec3::new(u + v, y, 0.0));
+                weights.push(w);
+            }
+        }
+        let knots = (vec![-t, -t, -0.5 * t, 0.0, t, t], vec![-t, -t, t, t]);
+        let n = NurbsSurface::new((1, 1), knots, (4, 2), net, Some(weights)).unwrap();
+        let surface = Surface::Nurbs(Box::new(n));
+        let g = Graph {
+            surface: &surface,
+            sigma: 1.0,
+            scale: Vec2::new(1.0, 1.0),
+        };
+        assert!(!g.same_node(Vec2::new(-t, t), Vec2::new(t, -t), crate::tol::LINEAR));
+    }
+
+    #[test]
     fn a_short_excursion_between_sheets_is_not_one_node() {
         use crate::{geom::NurbsSurface, math::Vec3};
         // (u+v, u², 4e-5 u) at (±t, ∓t): the ends are 8e-5 t
@@ -661,9 +731,13 @@ mod tests {
             sigma: 1.,
             scale: Vec2::new(1., 1.),
         };
-        let joined = |t: f64| g.one_place(Vec2::new(t, -t), Vec2::new(-t, t), NODE_GAP);
+        let joined = |t: f64| g.same_node(Vec2::new(t, -t), Vec2::new(-t, t), crate::tol::LINEAR);
         assert!(!joined(1e-3));
         assert!(joined(1e-4));
+        // At t=4e-4 the middle is 1.6e-7 below the ends. The
+        // derivative along the segment bounds its length by 6.5e-7.
+        assert!(!joined(4e-4));
+        assert!(g.same_node(Vec2::new(4e-4, -4e-4), Vec2::new(-4e-4, 4e-4), 1e-6));
     }
 
     // Nodes found through each vertex's own list are those a search of every node in order finds:
