@@ -35,7 +35,7 @@ pub(crate) mod ssi;
 pub(crate) mod twins;
 mod unify;
 
-pub use imprint::{Contact, Glue, Imprinted, imprint};
+pub use imprint::{Contact, Glue, Imprinted, imprint, imprint_within};
 pub use plane::{half_space, split};
 pub use split_faces::{SplitFaces, split_faces};
 pub use ssi::same_domain;
@@ -2009,6 +2009,20 @@ impl<'a> Work<'a> {
             located_piece(&self.faces[fi].dom, ends, mid),
             Where::Inside(_)
         )
+    }
+
+    /// [`Work::piece_inside`], a point of the piece lying on the face where it is within the
+    /// piece's own tolerance of its surface: for an imprint with a contact tolerance, whose laid
+    /// faces' edges lie off their new surface by up to their tolerance.
+    fn piece_inside_within(&self, pi: usize, fi: usize) -> bool {
+        let reach = self.bases[self.pieces[pi].base].tol;
+        if reach <= tol::LINEAR {
+            return self.piece_inside(pi, fi);
+        }
+        let mid = self.faces[fi]
+            .dom
+            .locate_within(self.piece_point(pi, 0.5), reach);
+        self.piece_inside_at(pi, fi, mid)
     }
 
     /// Step 2c: an edge lying on a face of the other solid cuts that face, as the face pair's

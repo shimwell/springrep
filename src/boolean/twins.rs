@@ -34,6 +34,13 @@ pub fn split_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId], tool: &Brep) -> Result
     ctx.finish(super::split_faces::split_faces_in(ctx, s, faces, tool))
 }
 
+/// [`crate::boolean::imprint_within`], under `ctx`, reporting the stages [`imprint`] does.
+pub fn imprint_within(ctx: &Ctx, parts: &[&Brep], glue: Glue, tolerance: f64) -> Result<Imprinted> {
+    ctx.finish(super::imprint::imprint_within_in(
+        ctx, parts, glue, tolerance,
+    ))
+}
+
 /// [`crate::boolean::boolean`], under `ctx`. It reports
 /// [`Stage::Intersecting`](crate::ctx::Stage::Intersecting) for each pair of faces whose boxes
 /// meet, then [`Stage::Cutting`](crate::ctx::Stage::Cutting) and

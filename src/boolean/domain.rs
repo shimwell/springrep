@@ -1179,6 +1179,24 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             .map_or(Where::Outside, Where::Inside)
     }
 
+    /// [`DomainOf::locate`] for a point of an edge whose tolerance is `reach`: the point lies on
+    /// the face's surface where it is within `reach` of it, as a tolerant edge lies on its faces.
+    pub(crate) fn locate_within(&self, p: Point3, reach: f64) -> Where {
+        let uv = self.surface.project(p);
+        let off = self.surface.eval(uv.x, uv.y).dist(p);
+        if off > self.widest().max(reach) {
+            return Where::Outside;
+        }
+        if self.on_boundary(p) {
+            return Where::Boundary;
+        }
+        if off > reach.max(tol::LINEAR) {
+            return Where::Outside;
+        }
+        self.inside_point(p, uv)
+            .map_or(Where::Outside, Where::Inside)
+    }
+
     /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
     /// moved by whole periods, or on a surface of revolution whose meridian crosses its axis, of
     /// any pair of parameters the surface gives the point. Such a surface covers a point twice,

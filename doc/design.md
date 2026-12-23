@@ -319,8 +319,10 @@ kernel makes carries its own tolerance, and no module defines a private epsilon 
 are two exceptions. Geometry imported from another system that meets only to that system's tolerance
 and cannot be healed to `LINEAR` (below, under STEP) may carry local tolerances on its edges and
 vertices (`Brep::edge_tolerance`, `Brep::vertex_tolerance`), as in tolerant modelling (Jackson
-1995). And a vertex a boolean places where two solids graze carries the uncertainty of the graze
-(below, under booleans). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
+1995). A vertex a boolean places where two solids graze carries the uncertainty of the graze
+(below, under booleans). And a face an imprint within a contact tolerance lays on its mate's
+surface keeps its edges where they are, each carrying its distance from that surface (below, under
+imprinting). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
 the gap measured and never more than a quarter of an edge it holds, two entities coincide within the
 sum of their tolerances less the one `LINEAR` two exact entities share (`tol::between`), and
 geometry stays exact. Numerical routines (Newton steps, quadrature convergence) have their own
@@ -687,6 +689,26 @@ another's come back as they were. Where faces of two parts that share material l
 stretch of a third's outline, that stretch has two mates, which is `Error::Numerical`. The
 checks stay strict so that a real numerical failure under a true promise is still an error,
 rather than valid-looking parts with a contact missing.
+
+Parts modelled separately rarely share one surface where they are meant to touch: each carries its
+own fit of the shape they share, a little apart from the other's.
+[`boolean::imprint_within`](../src/boolean/imprint/lay.rs) takes a contact tolerance for them.
+Before the imprint, faces of different parts that face each other over an area they share within
+the tolerance are paired, from a grid over the smaller face, sampled again finer about points that
+lie on the other where no block of four does. Of each pair, a face that lies wholly within the
+tolerance of the other's surface is laid on that surface. Its edges stay where they are and take a
+quarter more than their distance from it as their tolerance, as an import's do, and never more than
+a quarter of an edge. The distance is sampled on each knot span and refined at its peaks. Where
+neither face of a pair lies wholly on the other's surface, as where one part's face spans two of
+the other's, the face an edge of its mate crosses, within the tolerance of its surface, is first cut
+along that edge, and the pieces are paired again. The imprint that follows finds the two faces on
+one surface and pools their edges within those tolerances: a piece of an edge lies inside a face
+within its own tolerance of the face's surface, two edges passing within their tolerances of each
+other at an angle meet midway, and an edge standing for coincident pieces takes the widest of their
+tolerances. Faces within the tolerance over part of what they share where no edge of either crosses
+the other, a face within it of faces on two surfaces, and a face with a seam or a pole to lay give
+`Error::Unsupported`. `Glue::Off` is refused: its test for shared material would find the overlaps
+the tolerance allows.
 
 What the test of a pair of faces samples, whether the two lie on one surface and how they lie on
 each other where they do not, is worked out on as many threads as the machine offers, on a frozen

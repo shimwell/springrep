@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
 use crate::{
-    geom::Curve,
+    geom::{Curve, Surface},
     hash::HashSet,
     math::{Frame, Transform, Vec2},
     tol,
@@ -46,6 +46,61 @@ impl Brep {
             let x = self.edge(e);
             !edges.contains(&e) && (vertices.contains(&x.start) || vertices.contains(&x.end))
         })
+    }
+
+    /// Lay face `f` on `surface`, its outward normal the surface's own, or its opposite when
+    /// `reversed`. Each of its coedges takes its edge's projection onto the surface, from where the
+    /// coedge's start projects. The edges stay where they are, so the caller gives each the
+    /// tolerance its distance from the surface needs. A face that uses an edge twice, as a seam,
+    /// or that has a pole is left as it is, and `false` returned.
+    pub(crate) fn resurface(&mut self, f: FaceId, surface: Surface, reversed: bool) -> bool {
+        let coedges: Vec<CoedgeId> = self
+            .face(f)
+            .loops
+            .iter()
+            .flat_map(|&lp| self.lp(lp).coedges.iter().copied())
+            .collect();
+        let mut seen = BTreeSet::new();
+        if coedges.iter().any(|&c| {
+            let e = self.coedge(c).edge;
+            self.edge(e).is_degenerate() || !seen.insert(e)
+        }) {
+            return false;
+        }
+        self.changed();
+        let face = &mut self.faces[f.index()];
+        face.surface = surface.clone();
+        face.reversed = reversed;
+        // Each coedge starts where the one before it in its loop ends, found by walking along that
+        // one's edge, so that a periodic parameter does not jump a period between them: a half
+        // turn's end projects as readily to one side of the period as to the other.
+        const WALK: usize = 32;
+        for lp in self.face(f).loops.clone() {
+            let mut at: Option<Vec2> = None;
+            for c in self.lp(lp).coedges.clone() {
+                let start = self.vertex(self.coedge_start(c)).point;
+                let seed = match at {
+                    Some(uv) => surface.project_near(start, uv),
+                    None => surface.project(start),
+                };
+                let edge = self.edge(self.coedge(c).edge);
+                let (t0, t1) = if self.coedge(c).reversed {
+                    (edge.range.1, edge.range.0)
+                } else {
+                    edge.range
+                };
+                let mut uv = seed;
+                if let Some(curve) = &edge.curve {
+                    for k in 1..=WALK {
+                        let t = t0 + (t1 - t0) * k as f64 / WALK as f64;
+                        uv = surface.project_near(curve.eval(t), uv);
+                    }
+                }
+                at = Some(uv);
+                self.set_pcurve(c, PCurve::Projected { seed });
+            }
+        }
+        true
     }
 
     /// Turn the seam of a full band about its axis, leaving the surface in its own frame.

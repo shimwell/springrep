@@ -2,6 +2,7 @@
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
 mod coincide;
+mod lay;
 mod partial;
 mod rim;
 mod seam;
@@ -9,7 +10,7 @@ mod seam;
 pub(super) use coincide::gap as spline_gap;
 
 use super::{
-    Face, Work, classify,
+    Face, Work, classify, csi,
     domain::{Cells, Domain, DomainOf, Frozen, Run, Where},
     padded, same_domain,
     sew::{self, OutFace, SolidPlan},
@@ -104,10 +105,77 @@ pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
     twins::imprint(&Ctx::NONE, parts, glue)
 }
 
+/// [`imprint`] of parts modelled separately, whose faces meant to touch may lie up to `tolerance`
+/// apart, each carrying its own fit of the shape they share.
+///
+/// Where two faces of different parts face each other over an area they share, and one lies wholly
+/// within `tolerance` of the other's surface, that face is first laid on the other's surface. Its
+/// edges stay where they are and carry their distance from that surface as a local tolerance, as
+/// an imported edge's does ([`Brep::edge_tolerance`]), and the parts are then imprinted as by
+/// [`imprint`]: the face laid on its mate's surface takes it at the contact, as any contact's
+/// second face does.
+///
+/// Where neither face of such a pair lies wholly within the tolerance of the other's surface, as
+/// where one part's face spans two faces of the other, or two faces' ends are staggered, the face
+/// an edge of its mate crosses, within the tolerance of its surface, is first cut along that edge,
+/// and the pieces paired again. [`Imprinted::sources`] gives each piece's input face.
+///
+/// A `tolerance` at or below [`tol::LINEAR`] is [`imprint`]. A contact tolerance allows overlaps
+/// up to it, which the test for shared material would find, so [`Glue::Off`] is refused with
+/// [`Error::InvalidInput`]. Faces that lie within the tolerance over part of what they share where
+/// no edge of either crosses the other, a face within it of faces on two surfaces, a face with a
+/// seam or a pole to lay, and a face with holes to cut give [`Error::Unsupported`].
+pub fn imprint_within(parts: &[&Brep], glue: Glue, tolerance: f64) -> Result<Imprinted> {
+    twins::imprint_within(&Ctx::NONE, parts, glue, tolerance)
+}
+
 pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
+    imprint_reaching(ctx, parts, glue, tol::LINEAR)
+}
+
+pub(super) fn imprint_within_in(
+    ctx: &Ctx,
+    parts: &[&Brep],
+    glue: Glue,
+    tolerance: f64,
+) -> Result<Imprinted> {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(Error::InvalidInput(
+            "a contact tolerance is a finite distance, at least zero".into(),
+        ));
+    }
+    if tolerance <= tol::LINEAR {
+        return imprint_in(ctx, parts, glue);
+    }
+    if glue == Glue::Off {
+        return Err(Error::InvalidInput(
+            "a contact tolerance needs Glue::Partial or Glue::Full: the test for shared material \
+             would find the overlaps it allows"
+                .into(),
+        ));
+    }
     ctx.poll()?;
-    let active = candidates(ctx, parts, glue == Glue::Off)?;
-    let out = imprint_parts(ctx, parts, &active, glue)?;
+    let laid = lay::lay(ctx, parts, tolerance)?;
+    let now: Vec<&Brep> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, &part)| laid.parts.get(&i).unwrap_or(part))
+        .collect();
+    let mut out = imprint_reaching(ctx, &now, glue, tolerance)?;
+    // A face cut before the imprint is a piece of its input face.
+    for (i, origins) in &laid.origins {
+        for source in &mut out.sources[*i] {
+            *source = origins[source.index()];
+        }
+    }
+    Ok(out)
+}
+
+/// [`imprint`], trying parts whose boxes are at most `reach` apart.
+fn imprint_reaching(ctx: &Ctx, parts: &[&Brep], glue: Glue, reach: f64) -> Result<Imprinted> {
+    ctx.poll()?;
+    let active = candidates(ctx, parts, glue == Glue::Off, reach)?;
+    let out = imprint_parts(ctx, parts, &active, glue, reach > tol::LINEAR)?;
     // Each part is checked on a thread of its own. The first part found wanting is reported,
     // whatever the number of threads.
     let n = out.parts.len();
@@ -126,7 +194,13 @@ pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Impri
     Ok(out)
 }
 
-fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize], glue: Glue) -> Result<Imprinted> {
+fn imprint_parts(
+    ctx: &Ctx,
+    parts: &[&Brep],
+    active: &[usize],
+    glue: Glue,
+    tolerant: bool,
+) -> Result<Imprinted> {
     let unchanged = || Imprinted {
         parts: parts.iter().copied().cloned().collect(),
         sources: parts.iter().map(|b| b.face_ids().collect()).collect(),
@@ -162,22 +236,26 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize], glue: Glue) -> Re
         .iter()
         .map(|&(fa, fb)| (w.face_bases(fa), w.face_bases(fb)))
         .collect();
-    for found in w.edge_crossings_each(&lists)? {
+    let crossings = w.edge_crossings_each(&lists)?;
+    for (mut found, (left, right)) in crossings.into_iter().zip(&lists) {
+        if tolerant {
+            found.extend(w.near_crossings(left, right));
+        }
         w.place_edge_crossings(found);
     }
     w.split_curves();
     w.dedup();
-    let rims = w.contact_rims(&pairs, glue)?;
+    let rims = w.contact_rims(&pairs, glue, tolerant)?;
     if rims.is_empty() && closed.is_empty() {
         return Ok(unchanged());
     }
-    w.sew_parts(rims, closed)
+    w.sew_parts(rims, closed, tolerant)
 }
 
-/// Parts whose boxes meet, or are apart by at most the modelling tolerance, have faces to
-/// try. With `test`, a pair whose boxes overlap in their interiors, the only pairs that can
-/// share material, is refused if it does.
-fn candidates(ctx: &Ctx, parts: &[&Brep], test: bool) -> Result<Vec<usize>> {
+/// Parts whose boxes meet, or are apart by at most `reach`, have faces to try. With `test`, a
+/// pair whose boxes overlap in their interiors, the only pairs that can share material, is
+/// refused if it does.
+fn candidates(ctx: &Ctx, parts: &[&Brep], test: bool, reach: f64) -> Result<Vec<usize>> {
     let boxes = Bvh::of_boxes(parts.iter().map(|p| measure::loose_bbox(p)).collect());
     let inner = ctx.clone_without_progress();
     let mut active = vec![false; parts.len()];
@@ -187,7 +265,7 @@ fn candidates(ctx: &Ctx, parts: &[&Brep], test: bool) -> Result<Vec<usize>> {
         if a.is_empty() {
             continue;
         }
-        boxes.query(&padded(a, tol::LINEAR), &mut near);
+        boxes.query(&padded(a, reach), &mut near);
         near.sort_unstable();
         for &j in near.iter().filter(|&&j| j > i) {
             ctx.poll()?;
@@ -358,12 +436,87 @@ impl Work<'_> {
         on(a, b) && on(b, a)
     }
 
+    /// Under a contact tolerance, where an edge with a tolerance passes another at an angle within
+    /// their tolerances of each other, without meeting it, as an edge of a face laid on its mate's
+    /// surface passes the mate's edges: the point midway between them, as
+    /// [`Work::edge_crossings`] gives a meeting.
+    fn near_crossings(&self, left: &[usize], right: &[usize]) -> Vec<(Point3, f64, usize, usize)> {
+        const SAMPLES: usize = 32;
+        let mut found: Vec<(Point3, f64, usize, usize)> = Vec::new();
+        for &ba in left {
+            let a = &self.bases[ba];
+            let Some(ca) = &a.curve else { continue };
+            for &bb in right {
+                let b = &self.bases[bb];
+                let Some(cb) = &b.curve else { continue };
+                let within = tol::between(a.tol, b.tol);
+                if a.tol.max(b.tol) <= tol::LINEAR
+                    || !super::overlap(&padded(&a.bbox, within), &b.bbox)
+                {
+                    continue;
+                }
+                let at = |k: usize| a.range.0 + (a.range.1 - a.range.0) * k as f64 / SAMPLES as f64;
+                let near: Vec<(f64, f64)> = (0..=SAMPLES)
+                    .map(|k| csi::curve_distance(cb, b.range, ca.eval(at(k))))
+                    .collect();
+                for k in 0..=SAMPLES {
+                    // From each sample nearer the other curve than its neighbours.
+                    if (k > 0 && near[k - 1].0 < near[k].0)
+                        || (k < SAMPLES && near[k + 1].0 < near[k].0)
+                    {
+                        continue;
+                    }
+                    let Some((s, t)) = closest_approach(ca, a.range, cb, b.range, at(k), near[k].1)
+                    else {
+                        continue;
+                    };
+                    let (p, q) = (ca.eval(s), cb.eval(t));
+                    let gap = p.dist(q);
+                    // A meeting within the modelling tolerance is the exact search's; one at an
+                    // end of either is that end's vertex.
+                    let inside = |x: f64, r: (f64, f64)| {
+                        let margin = 1e-9 * (r.1 - r.0).abs();
+                        x > r.0 + margin && x < r.1 - margin
+                    };
+                    if gap <= tol::LINEAR
+                        || gap > within
+                        || !inside(s, a.range)
+                        || !inside(t, b.range)
+                    {
+                        continue;
+                    }
+                    let (da, db) = (ca.d1(s).1.unit_or_zero(), cb.d1(t).1.unit_or_zero());
+                    if da.cross(db).norm() <= tol::TANGENT {
+                        continue;
+                    }
+                    let m = p + (q - p) * 0.5;
+                    let t = a.tol.max(b.tol);
+                    if !found
+                        .iter()
+                        .any(|&(o, _, x, y)| x == ba && y == bb && o.dist(m) <= within)
+                    {
+                        found.push((m, t, ba, bb));
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// A stretch inside the other face cuts it. On both outlines it bounds common area only
     /// where the faces traverse it opposite ways: then both interiors lie on the same side.
     ///
     /// Under [`Glue::Full`] a pair is a contact only if each outline is the other's reversed,
     /// and nothing is cut.
-    fn contact_rims(&mut self, pairs: &[(usize, usize)], glue: Glue) -> Result<Rims> {
+    ///
+    /// With `tolerant`, under a contact tolerance, an edge piece lies inside a face where it lies
+    /// within its own tolerance of the face's surface ([`Work::piece_inside_within`]).
+    fn contact_rims(
+        &mut self,
+        pairs: &[(usize, usize)],
+        glue: Glue,
+        tolerant: bool,
+    ) -> Result<Rims> {
         // Each face's directed pieces, read once however many pairs it is in: what is cut below
         // changes none of them.
         let mut outlines: HashMap<usize, HashSet<(usize, bool)>> = HashMap::default();
@@ -384,7 +537,8 @@ impl Work<'_> {
         // surface is not analytic it is found by a search, and where two pieces or more are, they
         // are located ahead on as many threads as the machine offers, on a frozen copy of each
         // face: what is cut below changes none of it. An analytic face locates a point in closed
-        // form, in less time than a thread takes to start.
+        // form, in less time than a thread takes to start. With `tolerant`, a piece's middle lies
+        // on the face where it is within the piece's own tolerance of the face's surface.
         let mut asks: Vec<(usize, usize)> = Vec::new();
         for &(fa, fb) in pairs {
             let (a, b) = (&outlines[&fa], &outlines[&fb]);
@@ -419,9 +573,26 @@ impl Work<'_> {
             .iter()
             .map(|&(pi, _)| self.piece_point(pi, 0.5))
             .collect();
+        let reaches: Vec<f64> = asks
+            .iter()
+            .map(|&(pi, _)| {
+                if tolerant {
+                    self.bases[self.pieces[pi].base].tol
+                } else {
+                    tol::LINEAR
+                }
+            })
+            .collect();
         let ctx = self.ctx;
         let found = threads::map(asks.len(), asks.len(), |i| {
-            ctx.poll().map(|()| frozen[&asks[i].1].locate(mids[i]))
+            let dom = &frozen[&asks[i].1];
+            ctx.poll().map(|()| {
+                if reaches[i] > tol::LINEAR {
+                    dom.locate_within(mids[i], reaches[i])
+                } else {
+                    dom.locate(mids[i])
+                }
+            })
         });
         let mut located: HashMap<(usize, usize), Where> = HashMap::default();
         for (&ask, w) in asks.iter().zip(found) {
@@ -441,6 +612,7 @@ impl Work<'_> {
                     if !other.contains(&(pi, !forward)) {
                         let inside = || match located.get(&(pi, g)) {
                             Some(&mid) => self.piece_inside_at(pi, g, mid),
+                            None if tolerant => self.piece_inside_within(pi, g),
                             None => self.piece_inside(pi, g),
                         };
                         if other.contains(&(pi, forward)) || !inside() {
@@ -518,7 +690,17 @@ impl Work<'_> {
         rebuild
     }
 
-    fn sew_parts(&mut self, mut rims: Rims, closed: Vec<(usize, usize)>) -> Result<Imprinted> {
+    /// Sews the imprinted parts from the split faces and the contacts' rims.
+    ///
+    /// With `tolerant`, under a contact tolerance, a piece standing for coincident pieces takes the
+    /// widest of their tolerances, and its ends at least that: it bounds their faces too, which lie
+    /// off it by up to their own pieces' tolerances.
+    fn sew_parts(
+        &mut self,
+        mut rims: Rims,
+        closed: Vec<(usize, usize)>,
+        tolerant: bool,
+    ) -> Result<Imprinted> {
         let mut rebuild = self.keep_rims(&mut rims);
         for &(fa, fb) in &closed {
             rebuild[self.faces[fa].side] = true;
@@ -526,6 +708,21 @@ impl Work<'_> {
         }
         let (mut regions, poles, intact) = self.split_faces()?;
         let mut pieces = self.piece_geoms();
+        if tolerant {
+            for (i, &c) in self.canon.iter().enumerate() {
+                let t = self.bases[self.pieces[i].base].tol;
+                if t > pieces[c].tol {
+                    pieces[c].tol = t;
+                }
+            }
+            for g in &pieces {
+                for v in [g.v0, g.v1] {
+                    if g.tol > self.vtol[v] {
+                        self.vtol[v] = g.tol;
+                    }
+                }
+            }
+        }
         pieces.extend(poles);
         let mut parts = Vec::new();
         let mut sources = Vec::new();
@@ -768,6 +965,34 @@ impl Work<'_> {
         }
         Error::Unsupported("contact faces disagree inside their common boundary".into())
     }
+}
+
+/// The parameters on `c` and `e` where they pass nearest each other, by Gauss-Newton steps on
+/// both from `s` and `t`, each kept in its range: `None` where the steps cannot be solved, as on
+/// curves running together.
+fn closest_approach(
+    c: &Curve,
+    rc: (f64, f64),
+    e: &Curve,
+    re: (f64, f64),
+    s: f64,
+    t: f64,
+) -> Option<(f64, f64)> {
+    let (mut s, mut t) = (s, t);
+    for _ in 0..40 {
+        let ((a, da), (b, db)) = (c.d1(s), e.d1(t));
+        let r = a - b;
+        let (aa, ab, bb) = (da.dot(da), -da.dot(db), db.dot(db));
+        let (ds, dt) = crate::numeric::solve2(aa, ab, ab, bb, -da.dot(r), db.dot(r))?;
+        let (ns, nt) = ((s + ds).clamp(rc.0, rc.1), (t + dt).clamp(re.0, re.1));
+        let still =
+            (ns - s).abs() <= 1e-15 * (1.0 + s.abs()) && (nt - t).abs() <= 1e-15 * (1.0 + t.abs());
+        (s, t) = (ns, nt);
+        if still {
+            break;
+        }
+    }
+    Some((s, t))
 }
 
 #[cfg(test)]

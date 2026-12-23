@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+`boolean::imprint_within` imprints parts modelled separately whose faces meant
+to touch lie up to a contact tolerance apart, each a fit of its own. A face
+within the tolerance of its mate's surface is laid on it, its edges keeping
+their distance from it as local tolerances; a face spanning two faces of its
+mate is first cut where they meet. `Glue::Off` is refused with a tolerance
+(#999).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 
