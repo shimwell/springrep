@@ -2658,20 +2658,52 @@ fn crossings(
     crossings_on(ctx, usize::MAX, b, each, cache, open, enough)
 }
 
-/// Minimum sum of spline surface control points across a candidate `(edge, face)` batch before
-/// spreading it over worker threads, so small spline solids do not pay thread startup.
+/// Minimum sum of [`spline_work`] across a candidate `(edge, face)` batch before spreading it over
+/// worker threads, so small spline solids do not pay thread startup.
 const PARALLEL_SPLINE_WORK: usize = 16_384;
 
-/// Maximum uncached `(edge, spline-face)` tasks collected per worker thread in one deferred batch,
-/// bounding speculative work ahead of an early stop.
+/// Maximum uncached `(edge, face)` tasks against faces with a [`spline_work`] collected per worker
+/// thread in one deferred batch, bounding speculative work ahead of an early stop.
 const BATCH_PER_THREAD: usize = 16;
 
 /// Maximum candidate face pairs examined while gathering one deferred spline batch, bounding
 /// lookahead across non-spline faces in an overlapping `x` cluster.
 const COLLECT_PAIR_LIMIT: usize = 1024;
 
-/// [`crossings`], spreading spline `(edge, face)` checks over at most `threads` threads with the
-/// same result on any number.
+/// The control points of the spline that writes surface `s`, where an edge's meetings with it are
+/// searched numerically, as a measure of that search's work: a spline surface's own, and for a
+/// swept surface its curve's [`curve_points`] times the points across the sweep, two for an
+/// extrusion or a ruled surface and nine for a revolution, as many as a whole turn of a rational
+/// quadratic circle has. An analytic surface's meetings have closed forms, and it has none.
+fn spline_work(s: &Surface) -> Option<usize> {
+    match s {
+        Surface::Nurbs(n) => Some(n.control_points().len()),
+        Surface::Extrusion(e) => Some(2 * curve_points(&e.curve)),
+        Surface::Revolution(r) => Some(9 * curve_points(&r.curve)),
+        Surface::Ruled(r) => Some(2 * curve_points(&r.a).max(curve_points(&r.b))),
+        Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_) => None,
+    }
+}
+
+/// The control points of the spline that writes curve `c`: a spline's own, an intersection's
+/// approximation's, a line's two ends, and the nine of a whole circle or ellipse as a rational
+/// quadratic spline.
+fn curve_points(c: &Curve) -> usize {
+    match c {
+        Curve::Line(_) => 2,
+        Curve::Circle(_) | Curve::Ellipse(_) => 9,
+        Curve::BSpline(b) => b.control_points().len(),
+        Curve::Nurbs(n) => n.control_points().len(),
+        Curve::Intersection(i) => i.approx.control_points().len(),
+    }
+}
+
+/// [`crossings`], spreading `(edge, face)` checks against faces with a [`spline_work`] over at
+/// most `threads` threads with the same result on any number.
 fn crossings_on(
     ctx: &Ctx,
     threads: usize,
@@ -2804,7 +2836,7 @@ fn crossings_on(
                         }
                         if !cache.meetings.contains_key(&(e, y))
                             && k >= scan_from
-                            && matches!(b.face(y).surface, Surface::Nurbs(_))
+                            && spline_work(&b.face(y).surface).is_some()
                         {
                             let batch_limit = workers.saturating_mul(BATCH_PER_THREAD);
                             let mut tasks: Vec<(EdgeId, Aabb, FaceId, Aabb)> = Vec::new();
@@ -2831,8 +2863,8 @@ fn crossings_on(
                                         break 'collect;
                                     }
                                     let (p_a, p_b) = (faces[bi], faces[bj]);
-                                    if (!matches!(b.face(p_a).surface, Surface::Nurbs(_))
-                                        && !matches!(b.face(p_b).surface, Surface::Nurbs(_)))
+                                    if (spline_work(&b.face(p_a).surface).is_none()
+                                        && spline_work(&b.face(p_b).surface).is_none())
                                         || !matches!(pair_state(bi, bj), PairState::Check { .. })
                                     {
                                         continue;
@@ -2840,7 +2872,7 @@ fn crossings_on(
                                     for (sx, sy, sybox) in
                                         [(p_a, p_b, boxes[bj]), (p_b, p_a, boxes[bi])]
                                     {
-                                        let Surface::Nurbs(n) = &b.face(sy).surface else {
+                                        let Some(points) = spline_work(&b.face(sy).surface) else {
                                             continue;
                                         };
                                         for &slp in &b.face(sx).loops {
@@ -2853,8 +2885,7 @@ fn crossings_on(
                                                     && !cache.meetings.contains_key(&(se, sy))
                                                     && seen.insert((se, sy))
                                                 {
-                                                    work = work
-                                                        .saturating_add(n.control_points().len());
+                                                    work = work.saturating_add(points);
                                                     tasks.push((se, seb, sy, sybox));
                                                     if tasks.len() >= batch_limit {
                                                         stopped_at = k + bk + 1;
@@ -6338,6 +6369,37 @@ mod tests {
         b
     }
 
+    /// Wedges turned about the z axis from one closed spline through 256 points round (6, 0) in
+    /// the xz plane, the k-th from `wedges[k].0` radians through `wedges[k].1` more. Each has a
+    /// surface of revolution of some 256 control points, about 2,300 as the spline that writes a
+    /// whole turn of it, so the edges of a few wedges against their neighbours' surfaces pass
+    /// `PARALLEL_SPLINE_WORK` on two threads.
+    fn revolved_wedges(wedges: &[(f64, f64)]) -> Brep {
+        use crate::profile::{PointsInterp, Profile};
+        let points: Vec<Vec2> = (0..256)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / 256.0;
+                let r = 2.0 + 0.3 * (3.0 * a).cos();
+                Vec2::new(6.0 + r * a.cos(), r * a.sin())
+            })
+            .collect();
+        let profile = Profile::points(&points, PointsInterp::PeriodicSpline, "core").unwrap();
+        let sketch = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let mut out = Brep::new();
+        for &(start, turn) in wedges {
+            let mut wedge =
+                crate::sweep::revolve(&profile, &sketch, Point3::ZERO, Vec3::Z, turn, "wedge")
+                    .unwrap();
+            wedge.transform(&crate::math::Transform::rotation(
+                Point3::ZERO,
+                Vec3::Z,
+                start,
+            ));
+            out.append(&wedge);
+        }
+        out
+    }
+
     #[test]
     fn parallel_crossings_match_single_thread_on_sound_and_crossing_spline_solids() {
         let memo_sets = |b: &Brep| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
@@ -6381,11 +6443,16 @@ mod tests {
         ));
         let crossing_spline_raw = spline_only_cluster(Point3::ZERO);
         let crossing_below_cutoff = crossing_slabs(0.0);
+        // Revolved wedges round a torus a little apart, and two of them turned into each other.
+        let apart_wedges = revolved_wedges(&[(0.0, 0.9), (1.0, 0.9), (2.0, 0.9), (3.0, 0.9)]);
+        let crossing_wedges = revolved_wedges(&[(0.0, 1.0), (0.5, 1.0), (1.0, 1.0)]);
 
         for (label, raw, expect_crossing) in [
             ("sound", &sound_raw, false),
             ("crossing_spline", &crossing_spline_raw, true),
             ("crossing_below_cutoff", &crossing_below_cutoff, true),
+            ("apart_wedges", &apart_wedges, false),
+            ("crossing_wedges", &crossing_wedges, true),
         ] {
             for stop_early in [false, true] {
                 let mut baseline = None;

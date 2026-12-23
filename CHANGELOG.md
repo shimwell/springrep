@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Checking a solid searches where its edges meet a surface of revolution, an
+extrusion or a ruled surface on several threads, as it searches spline faces,
+with the same result on any number of threads. The check that ends an imprint of
+a torus cut into sectors from a spline profile no longer runs those searches one
+by one (#982).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).
