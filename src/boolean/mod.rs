@@ -197,6 +197,9 @@ pub(crate) enum Touched {
 /// A curve over a range, along which a face pair touches.
 type Along = (Rc<Curve>, (f64, f64));
 
+/// Where two edge bases cross: the point, the wider of their tolerances, and the two bases.
+type EdgeCrossing = (Point3, f64, usize, usize);
+
 /// What an operation knows by construction about how the two inputs meet: [`Facts`], the face
 /// pairs whose meeting it gives whole ([`FaceCut`]), and curves along which face pairs touch
 /// ([`Touching`]).
@@ -1113,7 +1116,12 @@ pub(crate) fn coedge_trim_with(
 /// Shorter than twice the tolerance, a piece leaving the boundary, or cutting across a corner, has
 /// its middle within the tolerance of the boundary, though only one lying along a trim is on it.
 pub(crate) fn locate_piece(dom: &Domain, pts: [Point3; 3]) -> Where {
-    match dom.locate(pts[1]) {
+    located_piece(dom, pts, dom.locate(pts[1]))
+}
+
+/// [`locate_piece`], given `mid`, where `dom` locates the piece's middle point `pts[1]`.
+pub(crate) fn located_piece(dom: &Domain, pts: [Point3; 3], mid: Where) -> Where {
+    match mid {
         Where::Boundary if !dom.along_one_trim(&pts) => dom
             .exact_side(pts[1])
             .map_or(Where::Boundary, Where::Inside),
@@ -1987,6 +1995,15 @@ impl<'a> Work<'a> {
         matches!(locate_piece(&self.faces[fi].dom, ends), Where::Inside(_))
     }
 
+    /// [`Work::piece_inside`], given `mid`, where face `fi`'s domain locates the piece's middle.
+    fn piece_inside_at(&self, pi: usize, fi: usize, mid: Where) -> bool {
+        let ends = [0.0, 0.5, 1.0].map(|f| self.piece_point(pi, f));
+        matches!(
+            located_piece(&self.faces[fi].dom, ends, mid),
+            Where::Inside(_)
+        )
+    }
+
     /// Step 2c: an edge lying on a face of the other solid cuts that face, as the face pair's
     /// intersection curve along it would: where the edge's own faces cross the face, and where they
     /// only touch it, a contact the result may keep both sides of.
@@ -2312,26 +2329,107 @@ impl<'a> Work<'a> {
 
     fn edge_crossings(&self, left: &[usize], right: &[usize]) -> Vec<(Point3, f64, usize, usize)> {
         let mut found = Vec::new();
-        for &ba in left {
-            let a = &self.bases[ba];
-            let Some(ca) = &a.curve else { continue };
-            for &bb in right {
-                let b = &self.bases[bb];
-                let Some(cb) = &b.curve else { continue };
-                if !overlap(&padded(&a.bbox, tol::between(a.tol, b.tol)), &b.bbox)
-                    || !self.edges_near(ba, bb)
-                {
-                    continue;
-                }
-                let t = a.tol.max(b.tol);
-                found.extend(
-                    csi::curve_curve(ca, a.range, cb, b.range)
-                        .into_iter()
-                        .map(|p| (p, t, ba, bb)),
-                );
-            }
+        for (ba, bb) in self.edge_pairs(left, right) {
+            let (a, b) = (&self.bases[ba], &self.bases[bb]);
+            let (Some(ca), Some(cb)) = (&a.curve, &b.curve) else {
+                continue;
+            };
+            let t = a.tol.max(b.tol);
+            found.extend(
+                csi::curve_curve(ca, a.range, cb, b.range)
+                    .into_iter()
+                    .map(|p| (p, t, ba, bb)),
+            );
         }
         found
+    }
+
+    /// The pairs of edge bases, one of `left` and one of `right`, both with curves, whose boxes
+    /// meet within their tolerances and that may be near: those [`Work::edge_crossings`] crosses.
+    fn edge_pairs(&self, left: &[usize], right: &[usize]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &ba in left {
+            let a = &self.bases[ba];
+            if a.curve.is_none() {
+                continue;
+            }
+            for &bb in right {
+                let b = &self.bases[bb];
+                if b.curve.is_some()
+                    && overlap(&padded(&a.bbox, tol::between(a.tol, b.tol)), &b.bbox)
+                    && self.edges_near(ba, bb)
+                {
+                    out.push((ba, bb));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Work::edge_crossings`] of each pair of base lists in `lists`, in order. Two curves one of
+    /// which is a spline are crossed by a search, and where two pairs or more are, they are crossed
+    /// ahead on as many threads as the machine offers, each from copies of its two curves, so the
+    /// crossings are those found on one thread. Other curves cross in closed form, in less time
+    /// than a thread takes to start.
+    fn edge_crossings_each(
+        &self,
+        lists: &[(Vec<usize>, Vec<usize>)],
+    ) -> Result<Vec<Vec<EdgeCrossing>>> {
+        let pairs: Vec<Vec<(usize, usize)>> = lists
+            .iter()
+            .map(|(left, right)| self.edge_pairs(left, right))
+            .collect();
+        let tests: Vec<(usize, usize)> = pairs.iter().flatten().copied().collect();
+        let searched = |bi: usize| {
+            matches!(
+                self.bases[bi].curve.as_deref(),
+                Some(Curve::BSpline(_) | Curve::Nurbs(_) | Curve::Intersection(_))
+            )
+        };
+        let ahead: Vec<usize> = (0..tests.len())
+            .filter(|&i| searched(tests[i].0) || searched(tests[i].1))
+            .collect();
+        let mut points: Vec<Option<Vec<Point3>>> = vec![None; tests.len()];
+        if ahead.len() > 1 {
+            let mut copies: HashMap<usize, (Curve, (f64, f64))> = HashMap::default();
+            for &bi in ahead.iter().flat_map(|&i| [&tests[i].0, &tests[i].1]) {
+                if let Some(c) = &self.bases[bi].curve {
+                    copies
+                        .entry(bi)
+                        .or_insert_with(|| ((**c).clone(), self.bases[bi].range));
+                }
+            }
+            let ctx = self.ctx;
+            let found = crate::threads::map(ahead.len(), ahead.len(), |k| {
+                let (ba, bb) = tests[ahead[k]];
+                let ((ca, ra), (cb, rb)) = (&copies[&ba], &copies[&bb]);
+                ctx.poll().map(|()| csi::curve_curve(ca, *ra, cb, *rb))
+            });
+            for (&i, at) in ahead.iter().zip(found) {
+                points[i] = Some(at?);
+            }
+        }
+        let mut points = points.into_iter();
+        let mut out = Vec::with_capacity(pairs.len());
+        for list in &pairs {
+            let mut found = Vec::new();
+            for &(ba, bb) in list {
+                let (a, b) = (&self.bases[ba], &self.bases[bb]);
+                let at = points
+                    .next()
+                    .expect("one test per pair")
+                    .unwrap_or_else(|| {
+                        let (Some(ca), Some(cb)) = (&a.curve, &b.curve) else {
+                            unreachable!("edge_pairs pairs bases with curves")
+                        };
+                        csi::curve_curve(ca, a.range, cb, b.range)
+                    });
+                let t = a.tol.max(b.tol);
+                found.extend(at.into_iter().map(|p| (p, t, ba, bb)));
+            }
+            out.push(found);
+        }
+        Ok(out)
     }
 
     fn place_edge_crossings(&mut self, found: Vec<(Point3, f64, usize, usize)>) {

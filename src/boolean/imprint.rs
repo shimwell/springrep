@@ -156,9 +156,11 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize], glue: Glue) -> Re
         w.ctx = ctx;
     }
     // Every crossing goes into the pool before any edge is split.
-    for &(fa, fb) in &pairs {
-        ctx.poll()?;
-        let found = w.edge_crossings(&w.face_bases(fa), &w.face_bases(fb));
+    let lists: Vec<_> = pairs
+        .iter()
+        .map(|&(fa, fb)| (w.face_bases(fa), w.face_bases(fb)))
+        .collect();
+    for found in w.edge_crossings_each(&lists)? {
         w.place_edge_crossings(found);
     }
     w.split_curves();
@@ -360,26 +362,86 @@ impl Work<'_> {
     /// Under [`Glue::Full`] a pair is a contact only if each outline is the other's reversed,
     /// and nothing is cut.
     fn contact_rims(&mut self, pairs: &[(usize, usize)], glue: Glue) -> Result<Rims> {
-        let mut rims = Rims::default();
-        for &(fa, fb) in pairs {
-            self.ctx.poll()?;
-            let [a, b] = [fa, fb].map(|f| {
-                self.boundary_trims(f)
+        // Each face's directed pieces, read once however many pairs it is in: what is cut below
+        // changes none of them.
+        let mut outlines: HashMap<usize, HashSet<(usize, bool)>> = HashMap::default();
+        for &f in pairs.iter().flat_map(|(fa, fb)| [fa, fb]) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = outlines.entry(f) {
+                self.ctx.poll()?;
+                let outline = self
+                    .boundary_trims(f)
                     .into_iter()
                     .flatten()
                     .filter(|t| t.curve.is_some())
                     .map(|t| (t.piece, t.forward))
-                    .collect::<HashSet<_>>()
-            });
+                    .collect();
+                slot.insert(outline);
+            }
+        }
+        // Where the middle of each piece that may cut the face across lies on it. On a face whose
+        // surface is not analytic it is found by a search, and where two pieces or more are, they
+        // are located ahead on as many threads as the machine offers, on a frozen copy of each
+        // face: what is cut below changes none of it. An analytic face locates a point in closed
+        // form, in less time than a thread takes to start.
+        let mut asks: Vec<(usize, usize)> = Vec::new();
+        for &(fa, fb) in pairs {
+            let (a, b) = (&outlines[&fa], &outlines[&fb]);
             if glue == Glue::Full
                 && (a.len() != b.len() || a.iter().any(|&(pi, f)| !b.contains(&(pi, !f))))
             {
                 continue;
             }
-            for (f, from, g, other) in [(fa, &a, fb, &b), (fb, &b, fa, &a)] {
+            for (from, g, other) in [(a, fb, b), (b, fa, a)] {
+                for &(pi, forward) in from {
+                    if !other.contains(&(pi, !forward))
+                        && !other.contains(&(pi, forward))
+                        && !ssi::analytic(&self.faces[g].dom.surface)
+                    {
+                        asks.push((pi, g));
+                    }
+                }
+            }
+        }
+        asks.sort_unstable();
+        asks.dedup();
+        if asks.len() < 2 {
+            asks.clear();
+        }
+        let mut frozen: HashMap<usize, Frozen> = HashMap::default();
+        for &(_, g) in &asks {
+            frozen
+                .entry(g)
+                .or_insert_with(|| self.faces[g].dom.clone().frozen());
+        }
+        let mids: Vec<Point3> = asks
+            .iter()
+            .map(|&(pi, _)| self.piece_point(pi, 0.5))
+            .collect();
+        let ctx = self.ctx;
+        let found = threads::map(asks.len(), asks.len(), |i| {
+            ctx.poll().map(|()| frozen[&asks[i].1].locate(mids[i]))
+        });
+        let mut located: HashMap<(usize, usize), Where> = HashMap::default();
+        for (&ask, w) in asks.iter().zip(found) {
+            located.insert(ask, w?);
+        }
+        let mut rims = Rims::default();
+        for &(fa, fb) in pairs {
+            self.ctx.poll()?;
+            let [a, b] = [fa, fb].map(|f| &outlines[&f]);
+            if glue == Glue::Full
+                && (a.len() != b.len() || a.iter().any(|&(pi, f)| !b.contains(&(pi, !f))))
+            {
+                continue;
+            }
+            for (f, from, g, other) in [(fa, a, fb, b), (fb, b, fa, a)] {
                 for &(pi, forward) in from {
                     if !other.contains(&(pi, !forward)) {
-                        if other.contains(&(pi, forward)) || !self.piece_inside(pi, g) {
+                        let inside = || match located.get(&(pi, g)) {
+                            Some(&mid) => self.piece_inside_at(pi, g, mid),
+                            None => self.piece_inside(pi, g),
+                        };
+                        if other.contains(&(pi, forward)) || !inside() {
                             continue;
                         }
                         self.cut_faces[pi].push(g);
@@ -755,5 +817,127 @@ mod tests {
         assert!(ahead > 1, "{ahead} pairs to sample ahead");
         assert_eq!(w.opposed_faces().unwrap(), want);
         assert_eq!(imprint(&refs, Glue::Partial).unwrap().contacts.len(), 7);
+    }
+
+    /// A core and a shell of `n` wedges each, turned `turn` radians each about the z axis from a
+    /// closed spline through 24 points round (6, 0) in the xz plane: the core's spline, and for
+    /// the shell one 1.4 times as far out, holding the core's as its hole, the shell's wedges
+    /// turned `shift` further. Neighbouring wedges touch on planes, and the core's wedges touch
+    /// the shell's on surfaces of revolution, as the parts of a torus cut into sectors do.
+    fn spline_sectors(n: usize, turn: f64, shift: f64) -> Vec<Brep> {
+        use crate::profile::{PointsInterp, Profile};
+        let round = |scale: f64| -> Vec<Vec2> {
+            (0..24)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * k as f64 / 24.0;
+                    let r = scale * (2.0 + 0.3 * (3.0 * a).cos());
+                    Vec2::new(6.0 + r * a.cos(), r * a.sin())
+                })
+                .collect()
+        };
+        let core = Profile::points(&round(1.0), PointsInterp::PeriodicSpline, "core").unwrap();
+        let shell = Profile::points(&round(1.4), PointsInterp::PeriodicSpline, "shell")
+            .unwrap()
+            .with_holes(core.loops.clone());
+        let sketch = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let mut parts = Vec::new();
+        for k in 0..n {
+            for (profile, name, by) in [(&core, "core", 0.0), (&shell, "shell", shift)] {
+                let angle = k as f64 * turn + by;
+                let at = crate::math::Transform::rotation(Point3::ZERO, Vec3::Z, angle);
+                let mut part =
+                    crate::sweep::revolve(profile, &sketch, Point3::ZERO, Vec3::Z, turn, name)
+                        .unwrap();
+                part.transform(&at);
+                parts.push(part);
+            }
+        }
+        parts
+    }
+
+    /// The parts as far as [`imprint_parts`] takes them before their contact rims: their faces
+    /// that lie on each other, every edge crossing placed, and the curves split.
+    fn split_for_rims<'a>(refs: &[&'a Brep]) -> (Work<'a>, Vec<(usize, usize)>) {
+        let active: Vec<usize> = (0..refs.len()).collect();
+        let mut w = Work::for_parts(refs, &active);
+        let pairs = w.opposed_faces().unwrap();
+        assert!(w.align_seams(&pairs).unwrap().is_empty());
+        for &(fa, fb) in &pairs {
+            let found = w.edge_crossings(&w.face_bases(fa), &w.face_bases(fb));
+            w.place_edge_crossings(found);
+        }
+        w.split_curves();
+        w.dedup();
+        (w, pairs)
+    }
+
+    /// Three sectors of a core and a shell turned from splines touch on planes and on surfaces of
+    /// revolution: the crossings found ahead on threads, from copies of the curves, are those
+    /// each pair's edges give crossed in turn on the calling thread, and the imprint keeps every
+    /// contact.
+    #[test]
+    fn edge_crossings_found_on_threads_are_those_found_in_turn() {
+        let parts = spline_sectors(3, 0.5, 0.0);
+        let refs: Vec<&Brep> = parts.iter().collect();
+        let active: Vec<usize> = (0..refs.len()).collect();
+        let w = Work::for_parts(&refs, &active);
+        let pairs = w.opposed_faces().unwrap();
+        let lists: Vec<_> = pairs
+            .iter()
+            .map(|&(fa, fb)| (w.face_bases(fa), w.face_bases(fb)))
+            .collect();
+        let searched = lists
+            .iter()
+            .flat_map(|(left, right)| w.edge_pairs(left, right))
+            .filter(|&(ba, bb)| {
+                [ba, bb]
+                    .iter()
+                    .any(|&bi| matches!(w.bases[bi].curve.as_deref(), Some(Curve::BSpline(_))))
+            })
+            .count();
+        assert!(searched > 1, "{searched} spline pairs to cross ahead");
+        let want: Vec<_> = lists
+            .iter()
+            .map(|(left, right)| w.edge_crossings(left, right))
+            .collect();
+        assert_eq!(w.edge_crossings_each(&lists).unwrap(), want);
+        // Each core wedge on its shell wedge, each wedge on its neighbour: 3 + 2 + 2.
+        assert_eq!(imprint(&refs, Glue::Partial).unwrap().contacts.len(), 7);
+    }
+
+    /// Where the pieces of three spline sectors' contact faces lie on the faces across, located
+    /// ahead on a frozen copy of each face, is where each face itself locates them. The shell's
+    /// wedges are turned half a wedge from the core's, so the ends of a core wedge lie inside the
+    /// shell's faces and cut them.
+    #[test]
+    fn pieces_located_on_frozen_faces_lie_where_the_faces_locate_them() {
+        let parts = spline_sectors(3, 0.5, 0.25);
+        let refs: Vec<&Brep> = parts.iter().collect();
+        let (w, pairs) = split_for_rims(&refs);
+        let (mut asked, mut inside) = (0, 0);
+        for &(fa, fb) in &pairs {
+            for (f, g) in [(fa, fb), (fb, fa)] {
+                if ssi::analytic(&w.faces[g].dom.surface) {
+                    continue;
+                }
+                let frozen = w.faces[g].dom.clone().frozen();
+                for t in w.boundary_trims(f).into_iter().flatten() {
+                    if t.curve.is_none() {
+                        continue;
+                    }
+                    let mid = frozen.locate(w.piece_point(t.piece, 0.5));
+                    let want = w.piece_inside(t.piece, g);
+                    assert_eq!(
+                        w.piece_inside_at(t.piece, g, mid),
+                        want,
+                        "piece {} on face {g}",
+                        t.piece
+                    );
+                    asked += 1;
+                    inside += usize::from(want);
+                }
+            }
+        }
+        assert!(asked > 1 && inside > 0, "{inside} of {asked} pieces inside");
     }
 }

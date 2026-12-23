@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Imprinting crosses the edges of each pair of contact faces, where one edge is a
+spline, and locates the pieces that may cut a face across where the face's
+surface is not analytic, ahead on several threads, from copies of the curves
+and frozen copies of the faces, with the same result as on one thread (#982).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).
