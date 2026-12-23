@@ -168,6 +168,40 @@ pub(crate) const SAMPLES: usize = 16;
 /// circle encloses 1/4π of it, a strip a hundred times longer than it is wide 1/400.
 const SLIVER_AREA: f64 = 1e-3;
 
+/// A continuous coedge on a circular extrusion cannot change sides
+/// of the outline seen along the rulings without reaching a tip.
+/// Opposite sides at two parameters only propose the test: the exact
+/// extrema of the ellipse between them must exclude both tips.
+fn skips_ruling(s: &Surface, curve: Option<&Curve>, ts: &[f64], uv: &[Vec2], reach: f64) -> bool {
+    let (Surface::Extrusion(e), Some(curve @ Curve::Ellipse(_))) = (s, curve) else {
+        return false;
+    };
+    let Curve::Circle(c) = &e.curve else {
+        return false;
+    };
+    let Some(axis) = c.frame.z.cross(e.dir).unit() else {
+        return false;
+    };
+    let side = |u: f64| {
+        let (sin, cos) = u.sin_cos();
+        axis.dot(c.frame.x) * sin - axis.dot(c.frame.y) * cos
+    };
+    ts.windows(2).zip(uv.windows(2)).any(|(t, q)| {
+        if side(q[0].x) * side(q[1].x) >= 0.0 {
+            return false;
+        }
+        let (a, b) = (t[0].min(t[1]), t[0].max(t[1]));
+        [a, b]
+            .into_iter()
+            .chain(curve.extremes(axis, a, b))
+            .all(|x| {
+                let p = curve.eval(x);
+                let gap = c.radius - (p - c.frame.origin).dot(axis).abs();
+                !tol::within(gap, reach, p)
+            })
+    })
+}
+
 /// Edge parameters along a coedge, in its own direction.
 pub(crate) fn coedge_params(b: &Brep, c: CoedgeId, n: usize) -> Vec<f64> {
     let co = b.coedge(c);
@@ -805,6 +839,13 @@ fn checked(
                     Some(_) => b.edge_tolerance(e),
                     None => b.vertex_tolerance(edge.start),
                 };
+                if skips_ruling(&face.surface, edge.curve.as_ref(), &ts, &uvs, within) {
+                    issue(format!(
+                        "coedge {} of face {} changes sides of the extrusion without reaching its outline",
+                        c.index(),
+                        f.index()
+                    ));
+                }
                 for (t, uv) in ts.iter().zip(&uvs) {
                     let want = match &edge.curve {
                         Some(curve) => curve.eval(*t),
@@ -3520,6 +3561,34 @@ mod tests {
     use crate::geom::{BSpline, IntersectionCurve, Plane};
     use crate::math::{Frame, Vec3};
     use std::f64::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn an_ellipse_may_change_sides_only_at_the_extrusions_outline() {
+        use crate::geom::{Circle, Ellipse, Extrusion};
+        // Seen along Y the unit circle has tips at x = ±1. The two
+        // sides project within tolerance on this almost flat extrusion.
+        let h = 1e-8;
+        let wall = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 1.,
+            }),
+            dir: (Vec3::Y + Vec3::Z * h).unit().unwrap(),
+        }));
+        let rim = Curve::Ellipse(Ellipse {
+            frame: Frame::new(Vec3::ZERO, Vec3::Y, Vec3::X).unwrap(),
+            major: 1.,
+            minor: h,
+        });
+        let jumps = |a: f64, b: f64, u: f64| {
+            let uv = |t: f64| Vec2::new(t, -t.sin());
+            skips_ruling(&wall, Some(&rim), &[a, b], &[uv(a), uv(u)], tol::LINEAR)
+        };
+        assert!(jumps(0.2, 0.4, -0.4));
+        assert!(!jumps(0.2, 0.4, 0.4));
+        assert!(!jumps(-0.2, 0.4, 0.4));
+        assert!(!jumps(PI - 0.2, PI + 0.4, PI + 0.4));
+    }
 
     /// A fixed-seed linear congruential generator (Knuth's MMIX constants), uniform in [0, 1).
     fn lcg(seed: u64) -> impl FnMut() -> f64 {

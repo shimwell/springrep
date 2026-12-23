@@ -1161,7 +1161,10 @@ pub(super) fn same_crossing(a: &Surface, b: &Surface, p: Point3, q: Point3, h_ma
             let x = p.lerp(q, k as f64 / n as f64);
             distance_to(a, x) <= tol::LINEAR
                 && distance_to(b, x) <= tol::LINEAR
+                // Stepping across on a bounded patch can clamp one foot
+                // to the shared line. Either sheet can show the crossing.
                 && !crosses_across(a, b, x, along, d)
+                && !crosses_across(b, a, x, along, d)
         })
 }
 

@@ -1054,6 +1054,15 @@ pub(crate) fn one_place(s: &NurbsSurface, a: Vec2, b: Vec2) -> bool {
     if s.weights().is_some() {
         return a == b;
     }
+    within_vertex(s, a, b, tol::LINEAR)
+}
+
+/// The arrangement can have a vertex with a wider tolerance than LINEAR.
+pub(super) fn within_vertex(s: &NurbsSurface, a: Vec2, b: Vec2, vertex_tol: f64) -> bool {
+    let bound = vertex_tol.max(tol::LINEAR);
+    if s.weights().is_some() {
+        return rational_path(s, a, b, bound);
+    }
     let lo = Vec2::new(a.x.min(b.x), a.y.min(b.y));
     let hi = Vec2::new(a.x.max(b.x), a.y.max(b.y));
     let Some((su, sv)) = derivatives(s, lo, hi) else {
@@ -1063,7 +1072,81 @@ pub(crate) fn one_place(s: &NurbsSurface, a: Vec2, b: Vec2) -> bool {
     let along = |k: usize| su[k].mul(Iv(d.x, d.x)).add(sv[k].mul(Iv(d.y, d.y)));
     let far = |x: Iv| x.0.abs().max(x.1.abs());
     let len2: f64 = (0..3).map(|k| far(along(k)).powi(2)).sum();
-    len2.sqrt() <= tol::LINEAR
+    len2.sqrt() <= bound
+}
+
+/// Bound the entire segment in parameter space. Cut each homogeneous
+/// patch it crosses to the rectangle of the segment there, then take
+/// the diagonal. Positive weights put its image in the control hull.
+fn rational_path(s: &NurbsSurface, mut a: Vec2, mut b: Vec2, bound: f64) -> bool {
+    use crate::geom::bernstein::binomial;
+    let ((u0, u1), (v0, v1)) = s.domain();
+    // Move the whole segment into the base rectangle. Wrapping the ends
+    // separately could turn a full trip around the surface into a point.
+    for (x, y, lo, hi, period) in [
+        (&mut a.x, &mut b.x, u0, u1, s.u_period()),
+        (&mut a.y, &mut b.y, v0, v1, s.v_period()),
+    ] {
+        if let Some(p) = period {
+            let shift = ((x.min(*y) - lo) / p).floor() * p;
+            *x -= shift;
+            *y -= shift;
+        }
+        if !(lo..=hi).contains(x) || !(lo..=hi).contains(y) {
+            return false;
+        }
+    }
+    let lift = |p: Vec2| Vec3::new(p.x, p.y, 0.0);
+    let line = [lift(a), lift(b)];
+    let mut hull = Aabb::EMPTY;
+    for patch in s.beziers() {
+        let Some((lo, hi)) = clip(&line, lift(patch.lo), lift(patch.hi)) else {
+            continue;
+        };
+        let (x, y) = (a.lerp(b, lo), a.lerp(b, hi));
+        let local = |l: f64, h: f64, p: f64, q: f64| {
+            let t = |z: f64| ((z - l) / (h - l)).clamp(0.0, 1.0);
+            (t(p.min(q)), t(p.max(q)))
+        };
+        let u = local(patch.lo.x, patch.hi.x, x.x, y.x);
+        let v = local(patch.lo.y, patch.hi.y, x.y, y.y);
+        let (m, n) = patch.shape();
+        let cut = |f: fn(&[f64; 4]) -> Vec3| {
+            net_cut(
+                m,
+                n,
+                &patch.points().iter().map(f).collect::<Vec<_>>(),
+                u,
+                v,
+            )
+        };
+        let xyz = cut(|p| Vec3::new(p[0], p[1], p[2]));
+        let weights = cut(|p| Vec3::X * p[3]);
+        // Products of Bernstein functions with indices i,j contribute
+        // to diagonal index i+j. The common binomial denominator
+        // cancels when dividing by the diagonal weight.
+        let mut controls = vec![(Vec3::ZERO, 0.0); m + n - 1];
+        for i in 0..m {
+            for j in 0..n {
+                let k = i * n + j;
+                let row = if x.x <= y.x { i } else { m - 1 - i };
+                let col = if x.y <= y.y { j } else { n - 1 - j };
+                let factor = binomial(m - 1, i) * binomial(n - 1, j);
+                controls[row + col].0 += xyz[k] * factor;
+                controls[row + col].1 += weights[k].x * factor;
+            }
+        }
+        for (p, w) in controls {
+            if w <= 0.0 || !w.is_finite() || !p.norm().is_finite() {
+                return false;
+            }
+            hull.add(p / w);
+        }
+        if hull.diagonal() > bound {
+            return false;
+        }
+    }
+    !hull.is_empty() && hull.diagonal() <= bound
 }
 
 /// Whether `s` is one-to-one on the parameter box from `lo` to `hi`: for `a`, `b` in it,
