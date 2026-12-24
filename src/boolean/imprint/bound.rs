@@ -271,7 +271,7 @@ enum Form {
         axis: Vec3,
     },
     /// Lines between two curves, each with the rate its parameter runs at, and where from.
-    Ruled([(Arc, f64, f64); 2]),
+    Ruled(Box<[(Arc, f64, f64); 2]>),
     Net(Pieces),
 }
 
@@ -279,7 +279,7 @@ enum Form {
 enum Arc {
     /// The greatest third derivative of a line, a circle or an ellipse.
     Smooth(f64),
-    Spline(Curve, Pieces),
+    Spline(Curve, Box<Pieces>),
 }
 
 impl Arc {
@@ -293,13 +293,16 @@ impl Arc {
             Curve::BSpline(b) => {
                 let net = b.control_points().iter().map(|p| [p.x, p.y, p.z, 1.0]);
                 let along = Axis::of(b.degree(), b.knots(), b.period().is_some());
-                Arc::Spline(c.clone(), Pieces::of(along, Axis::point(), net.collect())?)
+                Arc::Spline(
+                    c.clone(),
+                    Box::new(Pieces::of(along, Axis::point(), net.collect())?),
+                )
             }
             Curve::Nurbs(n) => {
                 let along = Axis::of(n.degree(), n.knots(), n.period().is_some());
                 Arc::Spline(
                     c.clone(),
-                    Pieces::of(along, Axis::point(), n.homogeneous())?,
+                    Box::new(Pieces::of(along, Axis::point(), n.homogeneous())?),
                 )
             }
         })
@@ -359,10 +362,10 @@ impl Form {
                 origin: s.origin,
                 axis: s.axis,
             },
-            Surface::Ruled(s) => Form::Ruled([
+            Surface::Ruled(s) => Form::Ruled(Box::new([
                 (Arc::of(&s.a)?, s.a_range.0, s.a_range.1 - s.a_range.0),
                 (Arc::of(&s.b)?, s.b_range.0, s.b_range.1 - s.b_range.0),
-            ]),
+            ])),
             Surface::Nurbs(s) => Form::Net(Pieces::of_surface(s)?),
         })
     }

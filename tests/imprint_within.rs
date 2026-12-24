@@ -306,9 +306,9 @@ fn a_face_with_a_narrow_bump_past_the_tolerance_is_refused() {
 }
 
 /// Two blocks that meet along a face waved along both its sides, each a bicubic spline of its own
-/// through control points on the wave, over 40 and 41 spans. The two lie within 0.01 of each
-/// other, by the h²/6 a spline of spans h so made stands off the wave per unit of its second
-/// derivatives: with that tolerance they meet over all of it.
+/// with control points on the wave, over 40 and 41 spans. A spline so made stands off the wave by
+/// about h²/6 of its second derivatives for spans h, at most 0.0083 here and to the same side in
+/// both: with a tolerance of 0.01 they meet over all of it.
 #[test]
 fn two_fits_of_a_face_curved_both_ways_meet_over_all_of_it() {
     let wave = |x: f64, y: f64| 50.0 + (TAU * x).sin() * (TAU * y).cos();
