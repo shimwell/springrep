@@ -3,15 +3,17 @@
 //! face of each such pair is laid on its mate's surface. Its edges stay where they are and carry
 //! their distance from that surface as a local tolerance, as an import's edges do (doc/design.md,
 //! "Tolerance policy"), so that the imprint finds the two faces on one surface and pools their
-//! edges within those tolerances. Where neither face of a pair lies wholly on the other's surface,
-//! as where one part's face spans two of the other's, the face an edge of its mate crosses is first
-//! cut along that edge.
+//! edges within those tolerances. Faces that touch through one another, or that are on one surface
+//! already, are laid together on the surface of one of them. Where neither face of a pair lies
+//! wholly on the other's surface, as where one part's face spans two of the other's, the face its
+//! mate's outline crosses is first cut along that outline.
 
 use super::super::{
-    Face, Work,
+    Face, Work, csi,
     domain::{Cells, DomainOf, Frozen, Run},
     padded, ssi,
 };
+use super::{Glue, closest_approach};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -21,7 +23,7 @@ use crate::{
     measure,
     mesh::bvh::Bvh,
     threads, tol,
-    topo::{Brep, EdgeId, FaceId, PCurve, VertexId},
+    topo::{Brep, EdgeId, FaceId, Link, PCurve, VertexId},
 };
 
 /// Samples a face takes across each of its parameters.
@@ -54,13 +56,30 @@ pub(super) struct Laid {
 /// The most rounds of cutting faces where their mates' edges cross them.
 const ROUNDS: usize = 16;
 
-/// A face to cut along a curve whose ends lie on its outline: an edge of its mate that crosses it.
+/// Samples along an edge at which two faces' outlines are compared.
+const OUTLINE: usize = 8;
+
+/// A face to cut along a stretch of its mate's outline that crosses it, both ends on its own.
 struct Cut {
     side: usize,
     face: FaceId,
+    stretches: Vec<Stretch>,
+}
+
+/// A stretch of an edge, and whether the outline it is part of runs along the edge's curve.
+#[derive(Clone)]
+struct Stretch {
     curve: Curve,
     range: (f64, f64),
-    ends: [Point3; 2],
+    forward: bool,
+}
+
+impl Stretch {
+    /// Where the outline enters the stretch and leaves it.
+    fn ends(&self) -> [Point3; 2] {
+        let (a, b) = (self.curve.eval(self.range.0), self.curve.eval(self.range.1));
+        if self.forward { [a, b] } else { [b, a] }
+    }
 }
 
 /// Where a point lies on a face's outline: at a vertex, or on an edge at a parameter.
@@ -69,13 +88,16 @@ enum OnOutline {
     Edge(EdgeId, f64),
 }
 
-/// Lay each face that faces a face of another part over an area they share, lying wholly within
-/// `tolerance` of its surface, on that surface. Where two faces share an area and neither lies
-/// wholly within the tolerance of the other's surface, as patches of two surfaces with staggered
-/// ends, a face is first cut along an edge of its mate that crosses it, ends on its outline and
-/// lies within the tolerance of its surface, and the faces paired again, until every pair has a
-/// face within its mate's surface.
-pub(super) fn lay(ctx: &Ctx, parts: &[&Brep], tolerance: f64) -> Result<Laid> {
+/// Lay faces of different parts that face each other over an area they share, within `tolerance`,
+/// on one surface: the surface of one of them, which every other lies wholly within `tolerance`
+/// of ([`lays`]). Where two faces share an area and neither lies wholly within the tolerance of
+/// the other's surface, as patches of two surfaces with staggered ends, a face is first cut along
+/// the stretch of its mate's outline that crosses it, and the faces paired again, until every
+/// pair has a face within its mate's surface.
+///
+/// Under [`Glue::Full`] only faces with one outline are a contact, and nothing is cut: the other
+/// pairs are left as they are.
+pub(super) fn lay(ctx: &Ctx, parts: &[&Brep], glue: Glue, tolerance: f64) -> Result<Laid> {
     let boxes = Bvh::of_boxes(
         parts
             .iter()
@@ -113,51 +135,52 @@ pub(super) fn lay(ctx: &Ctx, parts: &[&Brep], tolerance: f64) -> Result<Laid> {
                 .collect();
             let mut w = Work::for_parts(&now, &active);
             w.ctx = ctx;
-            let sharing = sharing_pairs(ctx, &w, tolerance)?;
-            // The face whose surface each face takes.
-            let mut onto: HashMap<usize, usize> = HashMap::default();
+            let contact = |&(a, b): &(usize, usize)| {
+                glue != Glue::Full || one_outline(&now, &w.faces[a], &w.faces[b], tolerance)
+            };
+            let mut pairing = Pairing::new(&w, &now, tolerance);
+            let mut sharing = pairing.apart()?;
+            sharing.retain(contact);
+            // Whether the later part's face lies on the earlier's surface, and where it does not,
+            // whether the earlier's lies on the later's.
+            pairing.learn(sharing.iter().map(|&(a, b)| (b, a)).collect())?;
+            let other: Vec<_> = sharing
+                .iter()
+                .copied()
+                .filter(|&(a, b)| !pairing.lies(b, a))
+                .collect();
+            pairing.learn(other.clone())?;
             let mut cuts: Vec<Cut> = Vec::new();
             let mut partial = None;
-            for (fa, fb) in sharing {
-                let (a, b) = (&w.faces[fa], &w.faces[fb]);
-                let (face, mate) = if lies_within(now[b.side], b, &a.dom.surface, tolerance) {
-                    (fb, fa)
-                } else if lies_within(now[a.side], a, &b.dom.surface, tolerance) {
-                    (fa, fb)
-                } else {
-                    partial = Some((a.side, b.side));
-                    let cut =
-                        crossing(&now, a, b, tolerance).or_else(|| crossing(&now, b, a, tolerance));
-                    if let Some(cut) = cut
-                        && !cuts
-                            .iter()
-                            .any(|c| c.side == cut.side && c.face == cut.face)
-                    {
-                        cuts.push(cut);
-                    }
+            for (fa, fb) in other {
+                ctx.poll()?;
+                if pairing.lies(fa, fb) {
                     continue;
-                };
-                if let Some(&old) = onto.get(&face)
-                    && old != mate
-                    && !one_surface(&w.faces[old].dom.surface, &w.faces[mate].dom.surface)
-                {
-                    return Err(Error::Unsupported(
-                        "a face lies within the contact tolerance of faces on two surfaces".into(),
-                    ));
                 }
-                onto.insert(face, mate);
+                let (a, b) = (&w.faces[fa], &w.faces[fb]);
+                partial = Some((a.side, b.side));
+                let cut =
+                    crossing(&now, a, b, tolerance).or_else(|| crossing(&now, b, a, tolerance));
+                if let Some(cut) = cut
+                    && !cuts
+                        .iter()
+                        .any(|c| c.side == cut.side && c.face == cut.face)
+                {
+                    cuts.push(cut);
+                }
             }
             if let Some((i, j)) = partial {
                 if cuts.is_empty() {
                     return Err(Error::Unsupported(format!(
                         "faces of parts {i} and {j} lie within the contact tolerance over part \
                          of what they share, but neither lies wholly within it of the other's \
-                         surface, and no edge of either crosses the other"
+                         surface, and no stretch of either's outline cuts the other in two"
                     )));
                 }
                 (Vec::new(), cuts)
             } else {
-                (lays(&w, &now, &onto)?, Vec::new())
+                pairing.close(&mut sharing, contact)?;
+                (lays(&mut pairing, &sharing)?, Vec::new())
             }
         };
         if cuts.is_empty() {
@@ -198,149 +221,441 @@ pub(super) fn lay(ctx: &Ctx, parts: &[&Brep], tolerance: f64) -> Result<Laid> {
     ))
 }
 
-/// The pairs of faces of different parts that share an area within `tolerance` ([`shares`]),
-/// found on as many threads as the machine offers, on a frozen copy of each face.
-fn sharing_pairs(ctx: &Ctx, w: &Work<'_>, tolerance: f64) -> Result<Vec<(usize, usize)>> {
-    let boxes: Vec<Aabb> = w.faces.iter().map(|f| padded(&f.bbox, tolerance)).collect();
-    let faces = Bvh::of_boxes(boxes.clone());
-    let mut near = Vec::new();
-    let mut tries = Vec::new();
-    for (fa, a) in w.faces.iter().enumerate() {
-        ctx.poll()?;
-        faces.query(&boxes[fa], &mut near);
-        // Two analytic surfaces that are one point set compare in closed form, and two equal
-        // surfaces are one already. Any other pair is laid on one surface: two swept or spline
-        // surfaces within the modelling tolerance by samples may still not be proven one.
-        tries.extend(
-            near.iter()
-                .filter(|&&fb| {
-                    let b = &w.faces[fb];
-                    a.side < b.side && !one_surface(&a.dom.surface, &b.dom.surface)
-                })
-                .map(|&fb| (fa, fb)),
-        );
-    }
-    let mut frozen: Vec<Option<Frozen>> = w.faces.iter().map(|_| None).collect();
-    for &(fa, fb) in &tries {
-        for f in [fa, fb] {
-            if frozen[f].is_none() {
-                frozen[f] = Some(w.faces[f].dom.clone().frozen());
-            }
-        }
-    }
-    let face = |f: usize| frozen[f].as_ref().expect("frozen above");
-    // Each face in a pair is sampled once, its grid shared by every pair it is in.
-    let sampled: Vec<usize> = (0..w.faces.len())
-        .filter(|&f| frozen[f].is_some())
-        .collect();
-    let mut clouds: Vec<Option<Cloud>> = w.faces.iter().map(|_| None).collect();
-    let made = threads::map(sampled.len(), sampled.len(), |k| {
-        ctx.poll().map(|()| Cloud::of(face(sampled[k])))
-    });
-    for (&f, cloud) in sampled.iter().zip(made) {
-        clouds[f] = Some(cloud?);
-    }
-    let cloud = |f: usize| clouds[f].as_ref().expect("sampled above");
-    let diagonal: Vec<f64> = w.faces.iter().map(|f| f.bbox.diagonal()).collect();
-    let found = threads::map(tries.len(), tries.len(), |k| {
-        let (fa, fb) = tries[k];
-        // The smaller face's samples find an area the two share.
-        let (from, to) = if diagonal[fb] <= diagonal[fa] {
-            (fb, fa)
-        } else {
-            (fa, fb)
-        };
-        ctx.poll().map(|()| {
-            shares(
-                face(from),
-                cloud(from),
-                face(to),
-                cloud(to),
-                &boxes[to],
-                tolerance,
-            )
-        })
-    });
-    let mut pairs = Vec::new();
-    for (&pair, shared) in tries.iter().zip(found) {
-        if shared? {
-            pairs.push(pair);
-        }
-    }
-    Ok(pairs)
+/// The search for pairs of faces of different parts that share an area within a tolerance
+/// ([`shares`]), and for which lie wholly within it of which others' surfaces ([`lies_within`]),
+/// on as many threads as the machine offers, on a frozen copy of each face. Each face is sampled
+/// once, its grid shared by every pair it is in.
+struct Pairing<'a, 'w> {
+    w: &'a Work<'w>,
+    now: &'a [&'a Brep],
+    tolerance: f64,
+    /// Each face's box, padded by the tolerance, and a tree of them.
+    boxes: Vec<Aabb>,
+    tree: Bvh,
+    frozen: Vec<Option<Frozen>>,
+    clouds: Vec<Option<Cloud>>,
+    /// Whether the first face lies wholly within the tolerance of the second's surface.
+    known: HashMap<(usize, usize), bool>,
 }
 
-/// Each face to lay, by part and face, with the surface it takes and which way it faces on it. A
-/// face laid on a face that is itself laid on a third takes the third's surface, facing the way
-/// an odd or even number of turns over leaves it.
+impl<'a, 'w> Pairing<'a, 'w> {
+    fn new(w: &'a Work<'w>, now: &'a [&'a Brep], tolerance: f64) -> Self {
+        let boxes: Vec<Aabb> = w.faces.iter().map(|f| padded(&f.bbox, tolerance)).collect();
+        Pairing {
+            w,
+            now,
+            tolerance,
+            tree: Bvh::of_boxes(boxes.clone()),
+            boxes,
+            frozen: w.faces.iter().map(|_| None).collect(),
+            clouds: w.faces.iter().map(|_| None).collect(),
+            known: HashMap::default(),
+        }
+    }
+
+    /// The pairs that share an area and are not on one surface yet, the earlier part's face first.
+    ///
+    /// Two analytic surfaces that are one point set compare in closed form, and two equal surfaces
+    /// are one already. Any other pair is laid on one surface: two swept or spline surfaces within
+    /// the modelling tolerance by samples may still not be proven one.
+    fn apart(&mut self) -> Result<Vec<(usize, usize)>> {
+        let w = self.w;
+        let mut near = Vec::new();
+        let mut tries = Vec::new();
+        for (fa, a) in w.faces.iter().enumerate() {
+            w.ctx.poll()?;
+            self.tree.query(&self.boxes[fa], &mut near);
+            tries.extend(
+                near.iter()
+                    .filter(|&&fb| {
+                        let b = &w.faces[fb];
+                        a.side < b.side && !one_surface(&a.dom.surface, &b.dom.surface)
+                    })
+                    .map(|&fb| (fa, fb)),
+            );
+        }
+        self.sharing(tries)
+    }
+
+    /// Adds to `pairs` those already on one surface that share an area with a face of `pairs`,
+    /// directly or through others, where `contact` takes them.
+    fn close(
+        &mut self,
+        pairs: &mut Vec<(usize, usize)>,
+        contact: impl Fn(&(usize, usize)) -> bool,
+    ) -> Result<()> {
+        let w = self.w;
+        let mut reached = vec![false; w.faces.len()];
+        let mut near = Vec::new();
+        let mut from = 0;
+        // The faces reached last, whose pairs are not yet tried.
+        while from < pairs.len() {
+            let mut fresh: Vec<usize> = pairs[from..]
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .filter(|&f| !std::mem::replace(&mut reached[f], true))
+                .collect();
+            from = pairs.len();
+            fresh.sort_unstable();
+            let mut tries = Vec::new();
+            for &f in &fresh {
+                w.ctx.poll()?;
+                let a = &w.faces[f];
+                self.tree.query(&self.boxes[f], &mut near);
+                for &g in &near {
+                    let b = &w.faces[g];
+                    // A pair of two faces reached before was tried from the first of them; of two
+                    // reached together, it is tried from the lower.
+                    let tried = reached[g] && (fresh.binary_search(&g).is_err() || g < f);
+                    if a.side != b.side && !tried && one_surface(&a.dom.surface, &b.dom.surface) {
+                        tries.push((f.min(g), f.max(g)));
+                    }
+                }
+            }
+            pairs.extend(self.sharing(tries)?.into_iter().filter(&contact));
+        }
+        Ok(())
+    }
+
+    /// Works out, for each face and surface's face of `asks` not known yet, whether the one lies
+    /// wholly within the tolerance of the other. The faces are of pairs already tried.
+    fn learn(&mut self, mut asks: Vec<(usize, usize)>) -> Result<()> {
+        asks.retain(|ask| !self.known.contains_key(ask));
+        let (now, frozen, tolerance, ctx) = (self.now, &self.frozen, self.tolerance, self.w.ctx);
+        let face = |f: usize| frozen[f].as_ref().expect("of a pair tried");
+        let at: Vec<(usize, FaceId)> = asks
+            .iter()
+            .map(|&(f, _)| (self.w.faces[f].side, self.w.faces[f].id))
+            .collect();
+        let found = threads::map(asks.len(), asks.len(), |k| {
+            let ((f, to), (side, id)) = (asks[k], at[k]);
+            ctx.poll()
+                .map(|()| lies_within(now[side], id, face(f), &face(to).surface, tolerance))
+        });
+        for (ask, lies) in asks.into_iter().zip(found) {
+            self.known.insert(ask, lies?);
+        }
+        Ok(())
+    }
+
+    /// Whether face `f` lies wholly within the tolerance of face `to`'s surface, as learned.
+    fn lies(&self, f: usize, to: usize) -> bool {
+        self.known[&(f, to)]
+    }
+
+    /// Those of `tries` that share an area.
+    fn sharing(&mut self, tries: Vec<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
+        let (w, ctx) = (self.w, self.w.ctx);
+        let mut sampled = Vec::new();
+        for f in tries.iter().flat_map(|&(a, b)| [a, b]) {
+            if self.frozen[f].is_none() {
+                self.frozen[f] = Some(w.faces[f].dom.clone().frozen());
+                sampled.push(f);
+            }
+        }
+        let frozen = &self.frozen;
+        let face = |f: usize| frozen[f].as_ref().expect("frozen above");
+        let made = threads::map(sampled.len(), sampled.len(), |k| {
+            ctx.poll().map(|()| Cloud::of(face(sampled[k])))
+        });
+        for (&f, cloud) in sampled.iter().zip(made) {
+            self.clouds[f] = Some(cloud?);
+        }
+        let cloud = |f: usize| self.clouds[f].as_ref().expect("sampled above");
+        let size: Vec<f64> = w.faces.iter().map(|f| f.bbox.diagonal()).collect();
+        let (boxes, tolerance) = (&self.boxes, self.tolerance);
+        let found = threads::map(tries.len(), tries.len(), |k| {
+            let (fa, fb) = tries[k];
+            // The smaller face's samples find an area the two share.
+            let (from, to) = if size[fb] <= size[fa] {
+                (fb, fa)
+            } else {
+                (fa, fb)
+            };
+            ctx.poll().map(|()| {
+                shares(
+                    face(from),
+                    cloud(from),
+                    face(to),
+                    cloud(to),
+                    &boxes[to],
+                    tolerance,
+                )
+            })
+        });
+        let mut pairs = Vec::new();
+        for (&pair, shared) in tries.iter().zip(found) {
+            if shared? {
+                pairs.push(pair);
+            }
+        }
+        Ok(pairs)
+    }
+}
+
+/// Each face to lay, by part and face, with the surface it takes and which way it faces on it.
+///
+/// Two faces are a contact only on one surface, so all the faces that touch, directly or through
+/// others, take one. So `sharing` has the pairs already on one surface that touch the others too
+/// ([`Pairing::close`]), or a contact that needed no laying would be lost. It is the surface of one
+/// that every other lies wholly within the tolerance of, or is on already, and that leaves no face
+/// with a seam or a pole to lay: of those, the one that touches the most others, which then keep
+/// the least distance from the face they touch, and of equals the first in the order of the parts.
+/// So no face moves by more than the tolerance, and the order of the parts does not decide whether
+/// there is such a surface.
 fn lays(
-    w: &Work<'_>,
-    now: &[&Brep],
-    onto: &HashMap<usize, usize>,
+    pairing: &mut Pairing<'_, '_>,
+    sharing: &[(usize, usize)],
 ) -> Result<Vec<(usize, FaceId, Surface, bool)>> {
-    let mut faces: Vec<usize> = onto.keys().copied().collect();
-    faces.sort_unstable();
+    let (w, now, ctx) = (pairing.w, pairing.now, pairing.w.ctx);
+    let mut mates: HashMap<usize, Vec<usize>> = HashMap::default();
+    for &(a, b) in sharing {
+        mates.entry(a).or_default().push(b);
+        mates.entry(b).or_default().push(a);
+    }
+    let mut seen = vec![false; w.faces.len()];
     let mut out = Vec::new();
-    for f in faces {
-        let (mut mate, mut turns) = (f, 0);
-        while let Some(&next) = onto.get(&mate) {
-            mate = next;
-            turns += 1;
-            if turns > onto.len() {
-                return Err(Error::Numerical(
-                    "faces laid on each other in a ring".into(),
+    for &(first, _) in sharing {
+        if seen[first] {
+            continue;
+        }
+        seen[first] = true;
+        // Every face that touches `first`, directly or through others, and whether it faces the
+        // way `first` does: two that touch face each other.
+        let mut group = vec![(first, true)];
+        let mut k = 0;
+        while k < group.len() {
+            ctx.poll()?;
+            let (f, same) = group[k];
+            k += 1;
+            for &g in &mates[&f] {
+                if !seen[g] {
+                    seen[g] = true;
+                    group.push((g, !same));
+                }
+            }
+        }
+        group.sort_unstable_by_key(|&(f, _)| (std::cmp::Reverse(mates[&f].len()), f));
+        let on = |f: usize, to: usize| {
+            f == to || one_surface(&w.faces[f].dom.surface, &w.faces[to].dom.surface)
+        };
+        let mut seamed = false;
+        let mut target = None;
+        for &(to, same) in &group {
+            ctx.poll()?;
+            let off: Vec<(usize, usize)> = group
+                .iter()
+                .filter(|&&(f, _)| !on(f, to))
+                .map(|&(f, _)| (f, to))
+                .collect();
+            // One known not to lie there rules the surface out before the rest are worked out.
+            if off.iter().any(|ask| pairing.known.get(ask) == Some(&false)) {
+                continue;
+            }
+            pairing.learn(off.clone())?;
+            if !off.iter().all(|&(f, to)| pairing.lies(f, to)) {
+                continue;
+            }
+            if off
+                .iter()
+                .all(|&(f, _)| now[w.faces[f].side].can_resurface(w.faces[f].id))
+            {
+                target = Some((to, same));
+                break;
+            }
+            seamed = true;
+        }
+        let Some((to, facing)) = target else {
+            return Err(Error::Unsupported(if seamed {
+                "a face with a seam or a pole cannot be laid on its mate's surface".into()
+            } else {
+                "faces that touch one another within the contact tolerance do not all lie within \
+                 it of the surface of one of them"
+                    .into()
+            }));
+        };
+        let taken = now[w.faces[to].side].face(w.faces[to].id);
+        for &(f, same) in &group {
+            if !on(f, to) {
+                out.push((
+                    w.faces[f].side,
+                    w.faces[f].id,
+                    taken.surface.clone(),
+                    taken.reversed ^ (same != facing),
                 ));
             }
         }
-        let (face, to) = (&w.faces[f], &w.faces[mate]);
-        let target = now[to.side].face(to.id);
-        out.push((
-            face.side,
-            face.id,
-            target.surface.clone(),
-            target.reversed ^ (turns % 2 == 1),
-        ));
     }
     Ok(out)
 }
 
-/// An edge of face `from` that crosses face `across`: it lies within `tolerance` of `across`'s
-/// surface, its middle lies inside `across` away from its outline, and both its ends lie on that
-/// outline.
+/// Whether the outlines of faces `a` and `b` are one within `tolerance`: each edge of either lies
+/// within it of the other's edges. A seam, which bounds nothing, is passed over.
+fn one_outline(now: &[&Brep], a: &Face, b: &Face, tolerance: f64) -> bool {
+    let along = |x: &Face, y: &Face| {
+        let (b, other) = (now[x.side], now[y.side]);
+        edges_of(b, x.id).into_iter().all(|e| {
+            let edge = b.edge(e);
+            let Some(curve) = &edge.curve else {
+                return true;
+            };
+            let uses = b.edge_uses(e);
+            if uses.iter().filter(|&&c| b.coedge_face(c) == x.id).count() > 1 {
+                return true;
+            }
+            let (t0, t1) = edge.range;
+            (0..=OUTLINE).all(|k| {
+                let p = curve.eval(t0 + (t1 - t0) * k as f64 / OUTLINE as f64);
+                outline_distance(other, y.id, p) <= tolerance + b.edge_tolerance(e)
+            })
+        })
+    };
+    along(a, b) && along(b, a)
+}
+
+/// A stretch of the outline of face `from` that cuts face `across` in two: it lies within
+/// `tolerance` of `across`'s surface and inside `across`, and only its ends lie on `across`'s
+/// outline. The stretch may turn at vertices of `from`, as where a corner of it lies on `across`.
 fn crossing(now: &[&Brep], from: &Face, across: &Face, tolerance: f64) -> Option<Cut> {
     let (b, other) = (now[from.side], now[across.side]);
-    let surface = &across.dom.surface;
-    for e in edges_of(b, from.id) {
-        let edge = b.edge(e);
-        let Some(curve) = &edge.curve else {
-            continue;
-        };
-        if edge_gap(b, e, surface) > tolerance {
-            continue;
+    let near = padded(&across.bbox, tolerance);
+    for &lp in &b.face(from.id).loops {
+        // The loop's stretches between the points where it meets `across`'s outline or turns a
+        // corner, in order, with whether each lies inside `across`.
+        let mut stretches: Vec<(Stretch, bool)> = Vec::new();
+        for &c in &b.lp(lp).coedges {
+            let (edge, forward) = (b.edge(b.coedge(c).edge), !b.coedge(c).reversed);
+            let Some(curve) = &edge.curve else {
+                continue;
+            };
+            let mut bounds = vec![edge.range.0];
+            bounds.extend(meetings(
+                other, across.id, curve, edge.range, &near, tolerance,
+            ));
+            bounds.push(edge.range.1);
+            let mut pieces: Vec<(Stretch, bool)> = bounds
+                .windows(2)
+                .map(|r| {
+                    let stretch = Stretch {
+                        curve: curve.clone(),
+                        range: (r[0], r[1]),
+                        forward,
+                    };
+                    let inside = crosses(other, across, &stretch, &near, tolerance);
+                    (stretch, inside)
+                })
+                .collect();
+            if !forward {
+                pieces.reverse();
+            }
+            stretches.extend(pieces);
         }
-        let (t0, t1) = edge.range;
-        let mid = curve.eval(0.5 * (t0 + t1));
-        let q = surface.project(mid);
-        if across.dom.inside_point(mid, q).is_none()
-            || outline_distance(other, across.id, mid) <= 10.0 * tolerance
-        {
-            continue;
-        }
-        let ends = [b.vertex(edge.start).point, b.vertex(edge.end).point];
-        if ends
-            .iter()
-            .all(|&p| on_outline(other, across.id, p, tolerance).is_some())
-        {
-            return Some(Cut {
-                side: across.side,
-                face: across.id,
-                curve: curve.clone(),
-                range: edge.range,
-                ends,
-            });
+        let n = stretches.len();
+        let on = |p: Point3| on_outline(other, across.id, p, tolerance).is_some();
+        for i in 0..n {
+            if !stretches[i].1 || !on(stretches[i].0.ends()[0]) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            for k in 0..n {
+                let (stretch, inside) = &stretches[(i + k) % n];
+                if !inside {
+                    break;
+                }
+                chain.push(stretch.clone());
+                if on(stretch.ends()[1]) {
+                    return Some(Cut {
+                        side: across.side,
+                        face: across.id,
+                        stretches: chain,
+                    });
+                }
+            }
         }
     }
     None
+}
+
+/// Whether `stretch` lies inside face `across` of `b`, away from its outline, and within
+/// `tolerance` of its surface. `near` is `across`'s box padded by the tolerance.
+fn crosses(b: &Brep, across: &Face, stretch: &Stretch, near: &Aabb, tolerance: f64) -> bool {
+    let (t0, t1) = stretch.range;
+    let mid = stretch.curve.eval(0.5 * (t0 + t1));
+    if !(0..3).all(|k| near.min[k] <= mid[k] && mid[k] <= near.max[k]) {
+        return false;
+    }
+    let surface = &across.dom.surface;
+    let Some(q) = foot_within(surface, mid, tolerance) else {
+        return false;
+    };
+    across.dom.inside_point(surface.eval(q.x, q.y), q).is_some()
+        && outline_distance(b, across.id, mid) > 10.0 * tolerance
+        && curve_gap(&stretch.curve, stretch.range, surface) <= tolerance
+}
+
+/// The parameters inside `range` where `curve` meets the outline of face `f`, within `tolerance`,
+/// in order: where it passes nearest one of its edges, and nearest one of its vertices. Points
+/// within the tolerance of an end of the range, or of the one before, are left out. A stretch that
+/// runs along an edge gives points of it or none, and lies on the outline either way.
+fn meetings(
+    b: &Brep,
+    f: FaceId,
+    curve: &Curve,
+    range: (f64, f64),
+    near: &Aabb,
+    tolerance: f64,
+) -> Vec<f64> {
+    let (t0, t1) = range;
+    let n = ALONG.max(PER_SPAN * spans_of(curve, range));
+    let at = |k: usize| t0 + (t1 - t0) * k as f64 / n as f64;
+    let points: Vec<Point3> = (0..=n).map(|k| curve.eval(at(k))).collect();
+    let mut bounds = Aabb::EMPTY;
+    points.iter().for_each(|&p| bounds.add(p));
+    let sag = (1..=n).fold(0.0, |s: f64, k| s.max(points[k - 1].dist(points[k])));
+    if !super::super::overlap(&padded(&bounds, sag), near) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for e in edges_of(b, f) {
+        let edge = b.edge(e);
+        for v in [edge.start, edge.end] {
+            let p = b.vertex(v).point;
+            let t = curve.project(p, t0, t1);
+            if curve.eval(t).dist(p) <= tolerance {
+                found.push(t);
+            }
+        }
+        let Some(other) = &edge.curve else { continue };
+        let gaps: Vec<(f64, f64)> = points
+            .iter()
+            .map(|&p| csi::curve_distance(other, edge.range, p))
+            .collect();
+        for k in 0..=n {
+            // From each sample nearer the edge than its neighbours.
+            if (k > 0 && gaps[k - 1].0 < gaps[k].0) || (k < n && gaps[k + 1].0 < gaps[k].0) {
+                continue;
+            }
+            if let Some((s, t)) =
+                closest_approach(curve, range, other, edge.range, at(k), gaps[k].1)
+                && curve.eval(s).dist(other.eval(t)) <= tolerance
+            {
+                found.push(s);
+            }
+        }
+    }
+    found.sort_unstable_by(f64::total_cmp);
+    let ends = [points[0], points[n]];
+    let mut last: Option<Point3> = None;
+    found.retain(|&t| {
+        let p = curve.eval(t);
+        let apart = |q: Point3| q.dist(p) > tolerance;
+        let keep = t0 < t && t < t1 && ends.into_iter().all(apart) && last.is_none_or(apart);
+        if keep {
+            last = Some(p);
+        }
+        keep
+    });
+    found
 }
 
 /// The distance from `p` to the nearest of face `f`'s edges.
@@ -393,31 +708,39 @@ fn on_outline(b: &Brep, f: FaceId, p: Point3, tolerance: f64) -> Option<OnOutlin
     best.map(|x| x.1)
 }
 
-/// Cut face `cut.face` along `cut.curve`, its outline's edges split where the curve's ends lie on
-/// them. The new edge and its vertices carry the tolerances their distance from the face's
-/// surface, and from the curve's ends, need. Returns the new face.
+/// Cut face `cut.face` along `cut.stretches`, its outline's edges split where the ends of the
+/// stretches lie on them. The new edges and their vertices carry the tolerances their distance
+/// from the face's surface, and from the stretches' ends, need. Returns the new face.
 fn apply(b: &mut Brep, cut: &Cut, tolerance: f64) -> Result<FaceId> {
-    let mut ends = Vec::with_capacity(2);
-    for &p in &cut.ends {
-        let v = match on_outline(b, cut.face, p, tolerance) {
-            Some(OnOutline::Vertex(v)) => v,
-            Some(OnOutline::Edge(e, t)) => b.split_edge(e, t).0,
-            None => {
-                return Err(Error::Numerical(
-                    "a cut's end left the outline it was found on".into(),
-                ));
-            }
-        };
-        ends.push(v);
-    }
-    if ends[0] == ends[1] {
+    let mut points = vec![cut.stretches[0].ends()[0]];
+    points.extend(cut.stretches.iter().map(|s| s.ends()[1]));
+    let last = points.len() - 1;
+    let on_loop = |b: &mut Brep, p: Point3| match on_outline(b, cut.face, p, tolerance) {
+        Some(OnOutline::Vertex(v)) => Ok(v),
+        Some(OnOutline::Edge(e, t)) => Ok(b.split_edge(e, t).0),
+        None => Err(Error::Numerical(
+            "a cut's end left the outline it was found on".into(),
+        )),
+    };
+    let start = on_loop(b, points[0])?;
+    let end = on_loop(b, points[last])?;
+    if start == end {
         return Err(Error::Unsupported(
-            "a cut along a mate's edge would start and end at one vertex".into(),
+            "a cut along a mate's outline would start and end at one vertex".into(),
         ));
     }
+    if b.face(cut.face).loops.len() > 1 {
+        return Err(Error::Unsupported(
+            "a face with holes cannot yet be cut along a mate's outline across it".into(),
+        ));
+    }
+    let mut through = vec![start];
+    through.extend(points[1..last].iter().map(|&p| b.add_vertex(p)));
+    through.push(end);
     let surface = b.face(cut.face).surface.clone();
-    // Each new coedge starts at a vertex of the loop where a coedge of it starts already: at that
-    // coedge's parameters, so that a periodic parameter keeps to the face's own period.
+    // Each new coedge at an end of the chain starts at a vertex of the loop where a coedge of it
+    // starts already: at that coedge's parameters, so that a periodic parameter keeps to the
+    // face's own period. The others start where a walk along the chain from there brings them.
     let seed = |b: &Brep, v: VertexId| {
         let lp = b.face(cut.face).loops[0];
         b.lp(lp)
@@ -431,38 +754,51 @@ fn apply(b: &mut Brep, cut: &Cut, tolerance: f64) -> Result<FaceId> {
             })
             .unwrap_or_else(|| surface.project(b.vertex(v).point))
     };
-    let kept = PCurve::Projected {
-        seed: seed(b, ends[1]),
+    let walk = |s: &Stretch, along: bool, from: Vec2| {
+        let (t0, t1) = if along == s.forward {
+            s.range
+        } else {
+            (s.range.1, s.range.0)
+        };
+        (1..=ALONG).fold(from, |uv, k| {
+            let t = t0 + (t1 - t0) * k as f64 / ALONG as f64;
+            surface.project_near(s.curve.eval(t), uv)
+        })
     };
-    let taken = PCurve::Projected {
-        seed: seed(b, ends[0]),
-    };
-    let g = b
-        .split_face(
-            cut.face,
-            (ends[0], ends[1]),
-            (cut.curve.clone(), cut.range),
-            (kept, taken),
-        )
-        .ok_or_else(|| {
-            Error::Unsupported(
-                "a face with holes cannot yet be cut along a mate's edge across it".into(),
-            )
-        })?;
-    // The new face's loop runs back along the cut from its start.
-    let across = b
-        .lp(b.face(g).loops[0])
-        .coedges
+    let n = cut.stretches.len();
+    let mut taken = vec![seed(b, start)];
+    for s in &cut.stretches[..n - 1] {
+        taken.push(walk(s, true, taken[taken.len() - 1]));
+    }
+    let mut kept = vec![seed(b, end)];
+    for s in cut.stretches[1..].iter().rev() {
+        kept.push(walk(s, false, kept[kept.len() - 1]));
+    }
+    kept.reverse();
+    let links = cut
+        .stretches
         .iter()
-        .find(|&&c| b.coedge_start(c) == ends[0])
-        .map(|&c| b.coedge(c).edge)
-        .ok_or_else(|| Error::Numerical("a cut face's loop lost the cut".into()))?;
-    let need = edge_gap(b, across, &surface) * 1.25 + tol::LINEAR;
-    widen_edge(b, across, need)?;
-    let held = b.edge_tolerance(across);
-    for (k, &v) in ends.iter().enumerate() {
-        let need = (b.vertex(v).point.dist(cut.ends[k]) * 1.25 + tol::LINEAR).max(held);
-        widen_vertex(b, v, need)?;
+        .zip(kept.into_iter().zip(taken))
+        .map(|(s, (kept, taken))| Link {
+            curve: s.curve.clone(),
+            range: s.range,
+            forward: s.forward,
+            kept: PCurve::Projected { seed: kept },
+            taken: PCurve::Projected { seed: taken },
+        })
+        .collect();
+    let (g, made) = b
+        .split_face_along(cut.face, &through, links)
+        .ok_or_else(|| Error::Numerical("a cut's ends are not on the face's loop".into()))?;
+    for (k, &e) in made.iter().enumerate() {
+        let need = edge_gap(b, e, &surface) * 1.25 + tol::LINEAR;
+        widen_edge(b, e, need)?;
+        let held = b.edge_tolerance(e);
+        for i in [k, k + 1] {
+            let v = through[i];
+            let need = (b.vertex(v).point.dist(points[i]) * 1.25 + tol::LINEAR).max(held);
+            widen_vertex(b, v, need)?;
+        }
     }
     Ok(g)
 }
@@ -587,7 +923,7 @@ fn shares<T: Run, C: Cells>(
         if foot.dist(p) > tolerance {
             return None;
         }
-        let q = to.inside_point(p, q)?;
+        let q = to.inside_point(foot, q)?;
         (normal.dot(to.outward(q)) < 0.0).then_some(q)
     };
     // Each point's verdict, worked out once it is in a block of four all ruled in.
@@ -662,10 +998,15 @@ fn shares<T: Run, C: Cells>(
     false
 }
 
-/// Whether every sample of a grid over `face`, and of its edges, lies within `tolerance` of
-/// `surface`.
-fn lies_within(b: &Brep, face: &Face, surface: &Surface, tolerance: f64) -> bool {
-    let dom = &face.dom;
+/// Whether every sample of a grid over face `f`, whose domain is `dom`, and of its edges, lies
+/// within `tolerance` of `surface`.
+fn lies_within<T: Run, C: Cells>(
+    b: &Brep,
+    f: FaceId,
+    dom: &DomainOf<T, C>,
+    surface: &Surface,
+    tolerance: f64,
+) -> bool {
     let (lo, hi) = (dom.lo, dom.hi);
     for i in 0..ACROSS {
         let u = lo.x + (hi.x - lo.x) * (i as f64 + 0.5) / ACROSS as f64;
@@ -678,7 +1019,7 @@ fn lies_within(b: &Brep, face: &Face, surface: &Surface, tolerance: f64) -> bool
             }
         }
     }
-    edges_within(b, face.id, surface, tolerance)
+    edges_within(b, f, surface, tolerance)
 }
 
 /// The parameters of `p`'s foot on `surface`, if it lies within `tolerance` of it.
@@ -700,28 +1041,42 @@ fn edges_of(b: &Brep, f: FaceId) -> Vec<EdgeId> {
     edges
 }
 
-/// The farthest edge `e` lies from `surface`: of its ends, at least [`ALONG`] samples and
-/// [`PER_SPAN`] on each knot span of a spline, the largest of their local maxima refined to
-/// their peaks.
+/// The farthest edge `e` lies from `surface`: of its ends, and along its curve ([`curve_gap`]).
 fn edge_gap(b: &Brep, e: EdgeId, surface: &Surface) -> f64 {
     let edge = b.edge(e);
-    let global = |p: Point3| {
-        let q = surface.project(p);
-        (q, surface.eval(q.x, q.y).dist(p))
-    };
-    let ends = global(b.vertex(edge.start).point)
-        .1
-        .max(global(b.vertex(edge.end).point).1);
-    let Some(curve) = &edge.curve else {
-        return ends;
-    };
-    let (t0, t1) = edge.range;
-    // A spline bends independently on each knot span, so each span is sampled.
-    let spans = match curve {
+    let ends = [edge.start, edge.end]
+        .map(|v| gap(surface, b.vertex(v).point).1)
+        .into_iter()
+        .fold(0.0, f64::max);
+    match &edge.curve {
+        Some(curve) => curve_gap(curve, edge.range, surface).max(ends),
+        None => ends,
+    }
+}
+
+/// The parameters of `p`'s foot on `surface`, and its distance from it.
+fn gap(surface: &Surface, p: Point3) -> (Vec2, f64) {
+    let q = surface.project(p);
+    (q, surface.eval(q.x, q.y).dist(p))
+}
+
+/// How many knot spans of `curve` lie in `range`, at least one: a spline bends independently on
+/// each, so each is sampled.
+fn spans_of(curve: &Curve, (t0, t1): (f64, f64)) -> usize {
+    match curve {
         Curve::BSpline(c) => spans_within(c.knots(), t0, t1),
         Curve::Nurbs(c) => spans_within(c.knots(), t0, t1),
         _ => 1,
-    };
+    }
+}
+
+/// The farthest `curve` over `range` lies from `surface`: of at least [`ALONG`] samples and
+/// [`PER_SPAN`] on each knot span of a spline, the largest of their local maxima refined to
+/// their peaks.
+fn curve_gap(curve: &Curve, range: (f64, f64), surface: &Surface) -> f64 {
+    let (t0, t1) = range;
+    let global = |p: Point3| gap(surface, p);
+    let spans = spans_of(curve, range);
     let n = ALONG.max(PER_SPAN * spans);
     let at = |k: usize| t0 + (t1 - t0) * k as f64 / n as f64;
     // Each sample's foot is found from the one before it along the edge.
@@ -733,7 +1088,7 @@ fn edge_gap(b: &Brep, e: EdgeId, surface: &Surface) -> f64 {
         feet.push((uv, gap));
         from = uv;
     }
-    let mut widest = feet.iter().map(|f| f.1).fold(ends, f64::max);
+    let mut widest = feet.iter().map(|f| f.1).fold(0.0, f64::max);
     // The samples' largest local maxima are refined between their neighbours: a gap that peaks
     // between two samples is found to its peak.
     let mut peaks: Vec<usize> = (1..n)

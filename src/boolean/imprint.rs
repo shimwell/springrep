@@ -113,18 +113,23 @@ pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
 /// edges stay where they are and carry their distance from that surface as a local tolerance, as
 /// an imported edge's does ([`Brep::edge_tolerance`]), and the parts are then imprinted as by
 /// [`imprint`]: the face laid on its mate's surface takes it at the contact, as any contact's
-/// second face does.
+/// second face does. Faces that touch through one another, as a slab's and those of two blocks
+/// under it, are all laid on the surface of one of them that every other lies within the tolerance
+/// of, so that no face moves further than that and no contact is lost.
 ///
 /// Where neither face of such a pair lies wholly within the tolerance of the other's surface, as
 /// where one part's face spans two faces of the other, or two faces' ends are staggered, the face
-/// an edge of its mate crosses, within the tolerance of its surface, is first cut along that edge,
-/// and the pieces paired again. [`Imprinted::sources`] gives each piece's input face.
+/// its mate's outline crosses, within the tolerance of its surface, is first cut along that
+/// outline, and the pieces paired again. [`Imprinted::sources`] gives each piece's input face.
+/// Under [`Glue::Full`] no face is cut: only faces whose outlines are one within the tolerance are
+/// laid.
 ///
 /// A `tolerance` at or below [`tol::LINEAR`] is [`imprint`]. A contact tolerance allows overlaps
 /// up to it, which the test for shared material would find, so [`Glue::Off`] is refused with
 /// [`Error::InvalidInput`]. Faces that lie within the tolerance over part of what they share where
-/// no edge of either crosses the other, a face within it of faces on two surfaces, a face with a
-/// seam or a pole to lay, and a face with holes to cut give [`Error::Unsupported`].
+/// neither's outline cuts the other in two, faces that touch through one another where no surface
+/// of theirs is within the tolerance of all, a face with a seam or a pole where it is one that must
+/// be laid, and a face with holes to cut give [`Error::Unsupported`].
 pub fn imprint_within(parts: &[&Brep], glue: Glue, tolerance: f64) -> Result<Imprinted> {
     twins::imprint_within(&Ctx::NONE, parts, glue, tolerance)
 }
@@ -155,7 +160,7 @@ pub(super) fn imprint_within_in(
         ));
     }
     ctx.poll()?;
-    let laid = lay::lay(ctx, parts, tolerance)?;
+    let laid = lay::lay(ctx, parts, glue, tolerance)?;
     let now: Vec<&Brep> = parts
         .iter()
         .enumerate()
@@ -230,6 +235,9 @@ fn imprint_parts(
             .collect();
         w = Work::for_parts(&aligned, active);
         w.ctx = ctx;
+    }
+    if tolerant {
+        w.hold_vertices();
     }
     // Every crossing goes into the pool before any edge is split.
     let lists: Vec<_> = pairs
@@ -434,6 +442,36 @@ impl Work<'_> {
                 .all(|t| to.on_boundary(t.point(t.t0)))
         };
         on(a, b) && on(b, a)
+    }
+
+    /// Under a contact tolerance, two vertices each within its own tolerance of the surface their
+    /// faces were laid on can lie on either side of it, further apart than either's tolerance:
+    /// the pool vertex that stands for both takes the distance between them.
+    fn hold_vertices(&mut self) {
+        for (side, &b) in self.breps.iter().enumerate() {
+            for (v, &i) in b.vertex_ids().zip(&self.vmap[side]) {
+                let need = self.pool[i].dist(b.vertex(v).point) + tol::LINEAR;
+                if self.vtol[i] > tol::LINEAR && need > self.vtol[i] {
+                    self.vtol[i] = need;
+                    self.widest = self.widest.max(need);
+                }
+            }
+        }
+    }
+
+    /// The farthest piece `i` lies from piece `c`, which stands for it, at samples along `i`.
+    fn piece_gap(&self, i: usize, c: usize) -> f64 {
+        const SAMPLES: usize = 8;
+        let to = &self.pieces[c];
+        let Some(curve) = &self.bases[to.base].curve else {
+            return 0.0;
+        };
+        (0..=SAMPLES)
+            .map(|k| {
+                let p = self.piece_point(i, k as f64 / SAMPLES as f64);
+                csi::curve_distance(curve, to.range, p).0
+            })
+            .fold(0.0, f64::max)
     }
 
     /// Under a contact tolerance, where an edge with a tolerance passes another at an angle within
@@ -693,8 +731,9 @@ impl Work<'_> {
     /// Sews the imprinted parts from the split faces and the contacts' rims.
     ///
     /// With `tolerant`, under a contact tolerance, a piece standing for coincident pieces takes the
-    /// widest of their tolerances, and its ends at least that: it bounds their faces too, which lie
-    /// off it by up to their own pieces' tolerances.
+    /// widest of their tolerances, or the distance between them where that is wider, and its ends
+    /// at least that: it bounds their faces too, which lie off it by up to their own pieces'
+    /// tolerances.
     fn sew_parts(
         &mut self,
         mut rims: Rims,
@@ -710,7 +749,10 @@ impl Work<'_> {
         let mut pieces = self.piece_geoms();
         if tolerant {
             for (i, &c) in self.canon.iter().enumerate() {
-                let t = self.bases[self.pieces[i].base].tol;
+                let mut t = self.bases[self.pieces[i].base].tol;
+                if c != i && t.max(pieces[c].tol) > tol::LINEAR {
+                    t = t.max(self.piece_gap(i, c));
+                }
                 if t > pieces[c].tol {
                     pieces[c].tol = t;
                 }

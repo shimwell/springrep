@@ -1183,7 +1183,8 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
     /// the face's surface where it is within `reach` of it, as a tolerant edge lies on its faces.
     pub(crate) fn locate_within(&self, p: Point3, reach: f64) -> Where {
         let uv = self.surface.project(p);
-        let off = self.surface.eval(uv.x, uv.y).dist(p);
+        let foot = self.surface.eval(uv.x, uv.y);
+        let off = foot.dist(p);
         if off > self.widest().max(reach) {
             return Where::Outside;
         }
@@ -1193,7 +1194,8 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         if off > reach.max(tol::LINEAR) {
             return Where::Outside;
         }
-        self.inside_point(p, uv)
+        // The point's foot, not the point, is told by all the parameters the surface gives it.
+        self.inside_point(foot, uv)
             .map_or(Where::Outside, Where::Inside)
     }
 

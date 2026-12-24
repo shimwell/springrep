@@ -3,6 +3,7 @@
 
 mod codec;
 mod cut;
+pub(crate) use cut::Link;
 mod facts;
 mod memo;
 mod names;

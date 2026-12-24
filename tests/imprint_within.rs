@@ -6,12 +6,12 @@ use std::f64::consts::{PI, TAU};
 
 use springrep::{
     Error,
-    boolean::{Glue, Imprinted, imprint, imprint_within},
+    boolean::{Glue, Imprinted, difference_all, imprint, imprint_within},
     check,
     geom::BSpline,
     math::{Frame, Point3, Vec2, Vec3},
     measure,
-    primitive::block,
+    primitive::{block, cylinder},
     profile::{NamedSegment, Profile, Segment},
     sweep::{extrude, revolve},
     topo::Brep,
@@ -267,6 +267,203 @@ fn parallel_faces_within_the_tolerance_meet_over_what_both_cover() {
     ] {
         assert!(out.contacts.is_empty());
     }
+}
+
+/// A block of the given size with its least corner at `at`.
+fn block_at(at: [f64; 3], size: [f64; 3], name: &str) -> Brep {
+    let frame = Frame::new(Vec3::new(at[0], at[1], at[2]), Vec3::Z, Vec3::X).unwrap();
+    block(&frame, Vec3::new(size[0], size[1], size[2]), name).unwrap()
+}
+
+/// The parts of the pairs in contact, by name rather than by index, in order.
+fn meetings(names: &[&'static str], out: &Imprinted) -> Vec<(&'static str, &'static str)> {
+    let mut pairs: Vec<_> = out
+        .contacts
+        .iter()
+        .map(|c| {
+            let (a, b) = (names[c.a.0], names[c.b.0]);
+            if a < b { (a, b) } else { (b, a) }
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+/// A slab over two blocks side by side, whose tops lie at heights `left` and `right` from its
+/// underside, meets both over their whole tops of 10 by 10, whichever order the parts come in.
+/// So it does where one top is on the underside exactly, a contact that laying the slab on the
+/// other alone would lose, and where the tops are within the tolerance of the slab but not of each
+/// other. No edge takes more than the tolerance and the quarter over it.
+#[test]
+fn a_slab_over_two_blocks_meets_both_in_every_order() {
+    for (left, right) in [(0.0, 1e-4), (-2e-5, -1e-5), (0.9e-3, -0.9e-3)] {
+        let parts = [
+            ("left", block_at([0.0, 0.0, left - 10.0], [10.0; 3], "left")),
+            (
+                "right",
+                block_at([10.5, 0.0, right - 10.0], [10.0; 3], "right"),
+            ),
+            ("slab", block_at([0.0, 0.0, 0.0], [20.5, 10.0, 5.0], "slab")),
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let names = order.map(|i| parts[i].0);
+            let refs = order.map(|i| &parts[i].1);
+            let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+            assert_eq!(
+                meetings(&names, &out),
+                [("left", "slab"), ("right", "slab")],
+                "{names:?}, tops at {left} and {right}"
+            );
+            close_to(verify(&refs, &out, TOLERANCE), 200.0, 1e-12);
+            for b in &out.parts {
+                for e in b.edge_ids() {
+                    assert!(b.edge_tolerance(e) <= 1.25 * TOLERANCE + 1e-7);
+                }
+            }
+        }
+    }
+}
+
+/// Two blocks under two, each a little apart in height from the next, the second of each row over
+/// or under the joint of the other row: three contacts in a chain, all on one surface, the faces
+/// of one contact on either side of it. They are found whichever order the parts come in.
+#[test]
+fn faces_that_touch_in_a_chain_within_the_tolerance_meet_in_every_order() {
+    let gap = 1e-4;
+    let parts = [
+        ("a", block_at([0.0, 0.0, -10.0], [10.0; 3], "a")),
+        (
+            "b",
+            block_at([0.0, 0.0, -gap / 2.0], [20.0, 10.0, 10.0], "b"),
+        ),
+        (
+            "c",
+            block_at([10.5, 0.0, -10.0 - gap], [19.5, 10.0, 10.0], "c"),
+        ),
+        ("d", block_at([20.5, 0.0, 0.0], [9.5, 10.0, 10.0], "d")),
+    ];
+    // Lengths along x of a on b, b on c and c on d, each 10 deep.
+    let want = 10.0 * (10.0 + 9.5 + 9.5);
+    let mut orders = 0;
+    for code in 0..256usize {
+        let order = [code % 4, code / 4 % 4, code / 16 % 4, code / 64];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        orders += 1;
+        let names = order.map(|i| parts[i].0);
+        let refs = order.map(|i| &parts[i].1);
+        let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+        assert_eq!(
+            meetings(&names, &out),
+            [("a", "b"), ("b", "c"), ("c", "d")],
+            "{names:?}"
+        );
+        close_to(verify(&refs, &out, TOLERANCE), want, 1e-12);
+    }
+    assert_eq!(orders, 24);
+}
+
+/// Four blocks whose faces each lie within the tolerance of the next, but every one further than it
+/// from some other: no one surface holds them all, which is refused rather than moving a face
+/// further than the tolerance.
+#[test]
+fn faces_that_touch_in_a_chain_longer_than_the_tolerance_are_refused() {
+    let parts = [
+        block_at([0.0, 0.0, -10.0], [10.0; 3], "first"),
+        block_at([5.0, 0.0, 0.9e-3], [10.0; 3], "second"),
+        block_at([10.5, 0.0, 1.8e-3 - 10.0], [10.0; 3], "third"),
+        block_at([15.5, 0.0, 2.7e-3], [10.0; 3], "fourth"),
+    ];
+    let refs: Vec<&Brep> = parts.iter().collect();
+    let err = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+}
+
+/// The wave's blocks staggered along the wave and in depth: the corner of each that lies on the
+/// other, or the end of one within the other's sides, is cut out along both its sides.
+#[test]
+fn blocks_staggered_both_ways_meet_over_the_corner_both_cover() {
+    let (lower, upper) = wave_profiles(60, 61, 50.0, 150.0);
+    let below = extrude(&lower, &Frame::WORLD, DEPTH, "lower").unwrap();
+    // The upper block's depths from and to, the lower's being 0 to 50.
+    for (z0, z1) in [
+        (0.0, 40.0),
+        (10.0, 60.0),
+        (-10.0, 40.0),
+        (10.0, 40.0),
+        (-10.0, 60.0),
+    ] {
+        let at = Frame::new(Vec3::new(0.0, 0.0, z0), Vec3::Z, Vec3::X).unwrap();
+        let above = extrude(&upper, &at, z1 - z0, "upper").unwrap();
+        let depth = z1.min(DEPTH) - z0.max(0.0);
+        let want = depth * along(wave_y, wave_slope, |_, _| 1.0, 50.0, 100.0);
+        for refs in [[&below, &above], [&above, &below]] {
+            let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+            assert_eq!(out.contacts.len(), 1, "depths {z0} to {z1}");
+            close_to(verify(&refs, &out, TOLERANCE), want, 1e-6);
+        }
+    }
+}
+
+/// The lower wave block with two notches 10 wide cut 20 deep into one side of it: the upper
+/// block's side, 10 into the notched depth and past an end of the wave, crosses the notches, and
+/// is no part of a cut there.
+#[test]
+fn a_cut_across_a_notched_face_keeps_out_of_the_notches() {
+    let (lower, upper) = wave_profiles(60, 61, 50.0, 150.0);
+    let whole = extrude(&lower, &Frame::WORLD, DEPTH, "lower").unwrap();
+    let notches = [60.0, 80.0].map(|x| block_at([x, -40.0, -5.0], [10.0, 80.0, 25.0], "notch"));
+    let below = difference_all(&whole, &[&notches[0], &notches[1]]).unwrap();
+    let at = Frame::new(Vec3::new(0.0, 0.0, 10.0), Vec3::Z, Vec3::X).unwrap();
+    let above = extrude(&upper, &at, DEPTH, "upper").unwrap();
+    let length = |x0, x1| along(wave_y, wave_slope, |_, _| 1.0, x0, x1);
+    let want = 40.0 * length(50.0, 100.0) - 10.0 * (length(60.0, 70.0) + length(80.0, 90.0));
+    for refs in [[&below, &above], [&above, &below]] {
+        let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+        close_to(verify(&refs, &out, TOLERANCE), want, 1e-6);
+    }
+}
+
+/// A pin in a half-round groove 1e-4 wider: the pin's side has a seam and cannot be laid, so the
+/// groove's is, whichever part comes first. They meet over half the pin's side.
+#[test]
+fn a_face_without_a_seam_is_laid_on_one_with_a_seam() {
+    let r = 5.0001;
+    let groove = Profile::outline(vec![
+        NamedSegment::arc(Vec2::new(0.0, 0.0), r, PI, -PI, "groove"),
+        NamedSegment::line(Vec2::new(r, 0.0), Vec2::new(20.0, 0.0), "right rim"),
+        NamedSegment::line(Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), "right"),
+        NamedSegment::line(Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0), "top"),
+        NamedSegment::line(Vec2::new(-20.0, 20.0), Vec2::new(-20.0, 0.0), "left"),
+        NamedSegment::line(Vec2::new(-20.0, 0.0), Vec2::new(-r, 0.0), "left rim"),
+    ]);
+    let groove = extrude(&groove, &Frame::WORLD, 20.0, "groove").unwrap();
+    let pin = cylinder(&Frame::WORLD, 5.0, 20.0, "pin").unwrap();
+    for refs in [[&groove, &pin], [&pin, &groove]] {
+        let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+        assert_eq!(out.contacts.len(), 1);
+        // The groove's rims lie 1e-4 out from the pin along a radius: on it at the same angle.
+        close_to(verify(&refs, &out, TOLERANCE), PI * 5.0 * 20.0, 1e-9);
+    }
+}
+
+/// Under [`Glue::Full`] faces that lie on each other over part of each are no contact, and are not
+/// cut or moved.
+#[test]
+fn glue_full_cuts_no_face_within_a_tolerance() {
+    let parts = wave_blocks(60, 61, 50.0, 150.0);
+    let refs: Vec<&Brep> = parts.iter().collect();
+    let out = imprint_within(&refs, Glue::Full, TOLERANCE).unwrap();
+    assert!(out.contacts.is_empty());
+    assert_eq!(out.parts, parts);
 }
 
 /// Parts that already share their surfaces where they touch, and a tolerance at or below the

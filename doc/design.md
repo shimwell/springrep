@@ -693,22 +693,30 @@ rather than valid-looking parts with a contact missing.
 Parts modelled separately rarely share one surface where they are meant to touch: each carries its
 own fit of the shape they share, a little apart from the other's.
 [`boolean::imprint_within`](../src/boolean/imprint/lay.rs) takes a contact tolerance for them.
-Before the imprint, faces of different parts that face each other over an area they share within
-the tolerance are paired, from a grid over the smaller face, sampled again finer about points that
-lie on the other where no block of four does. Of each pair, a face that lies wholly within the
-tolerance of the other's surface is laid on that surface. Its edges stay where they are and take a
-quarter more than their distance from it as their tolerance, as an import's do, and never more than
-a quarter of an edge. The distance is sampled on each knot span and refined at its peaks. Where
-neither face of a pair lies wholly on the other's surface, as where one part's face spans two of
-the other's, the face an edge of its mate crosses, within the tolerance of its surface, is first cut
-along that edge, and the pieces are paired again. The imprint that follows finds the two faces on
-one surface and pools their edges within those tolerances: a piece of an edge lies inside a face
-within its own tolerance of the face's surface, two edges passing within their tolerances of each
-other at an angle meet midway, and an edge standing for coincident pieces takes the widest of their
-tolerances. Faces within the tolerance over part of what they share where no edge of either crosses
-the other, a face within it of faces on two surfaces, and a face with a seam or a pole to lay give
-`Error::Unsupported`. `Glue::Off` is refused: its test for shared material would find the overlaps
-the tolerance allows.
+Before the imprint, faces of different parts that face each other over an area they share within the
+tolerance are paired, from a grid over the smaller face, sampled again finer about points that lie
+on the other where no block of four does. Two faces are a contact only on one surface, so all the
+faces that touch, directly or through others, are laid on the surface of one of them: of those that
+every other lies wholly within the tolerance of, and that leave no face with a seam or a pole to
+lay, the one that touches the most others, and of equals the first in the order of the parts. Faces
+already on one surface with one of them move with it, or their contact would be lost. No face is
+more than the tolerance from the surface it takes. Its edges stay where they are and take a quarter
+more than their distance from it as their tolerance, as an import's do, and never more than a
+quarter of an edge. The distance is sampled on each knot span and refined at its peaks. Where
+neither face of a pair lies wholly on the other's surface, as where one part's face spans two of the
+other's or their ends are staggered, the face its mate's outline crosses, within the tolerance of
+its surface, is first cut along that outline, and the pieces are paired again. The outline is taken
+between the points where it meets the outline of the face it cuts, and may turn corners between
+them. The imprint that follows finds the faces on one surface and pools their edges within those
+tolerances: a piece of an edge lies inside a face within its own tolerance of the face's surface,
+two edges passing within their tolerances of each other at an angle meet midway, and an edge
+standing for coincident pieces takes the widest of their tolerances, or the distance between them.
+Faces within the tolerance over part of what they share where neither's outline cuts the other in
+two, faces that touch through one another where no surface of theirs is within the tolerance of all,
+a face with a seam or a pole that must be laid, and a face with holes to cut give
+`Error::Unsupported`. `Glue::Full` lays only faces whose outlines are one within the tolerance, and
+cuts none. `Glue::Off` is refused: its test for shared material would find the overlaps the
+tolerance allows.
 
 What the test of a pair of faces samples, whether the two lie on one surface and how they lie on
 each other where they do not, is worked out on as many threads as the machine offers, on a frozen
