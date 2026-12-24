@@ -10,10 +10,10 @@
 
 use super::super::{
     Face, Work, csi,
-    domain::{Cells, DomainOf, Frozen, Run},
+    domain::{Cells, DomainOf, Frozen, Run, uv_rate},
     padded, ssi,
 };
-use super::{Glue, closest_approach};
+use super::{Glue, bound::shown_within, closest_approach};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -40,11 +40,9 @@ const PEAKS: usize = 4;
 const REFINE: usize = 24;
 /// The most Gauss-Newton steps finding a point's foot from a nearby point's.
 const FOOT_STEPS: usize = 8;
-/// The most times the cells about points of a face that lie on another, where no block of
-/// four does, are sampled again, finer.
-const DEPTH: usize = 2;
-/// The most points about which cells are sampled again, at each depth.
-const SEEDS: usize = 8;
+/// How many times the contact tolerance a strip two faces share is wide at least, for it to be
+/// told from two faces that meet along an edge.
+const NARROWEST: f64 = 10.0;
 
 /// What the laying changes: the parts that change, by index, and for each the input face each of
 /// its faces is, or is a piece of.
@@ -329,8 +327,7 @@ impl<'a, 'w> Pairing<'a, 'w> {
             .collect();
         let found = threads::map(asks.len(), asks.len(), |k| {
             let ((f, to), (side, id)) = (asks[k], at[k]);
-            ctx.poll()
-                .map(|()| lies_within(now[side], id, face(f), &face(to).surface, tolerance))
+            lies_within(ctx, now[side], id, face(f), &face(to).surface, tolerance)
         });
         for (ask, lies) in asks.into_iter().zip(found) {
             self.known.insert(ask, lies?);
@@ -363,8 +360,10 @@ impl<'a, 'w> Pairing<'a, 'w> {
         }
         let cloud = |f: usize| self.clouds[f].as_ref().expect("sampled above");
         let size: Vec<f64> = w.faces.iter().map(|f| f.bbox.diagonal()).collect();
-        let (boxes, tolerance) = (&self.boxes, self.tolerance);
-        let found = threads::map(tries.len(), tries.len(), |k| {
+        let (now, boxes, tolerance) = (self.now, &self.boxes, self.tolerance);
+        let at: Vec<(usize, FaceId)> = w.faces.iter().map(|f| (f.side, f.id)).collect();
+        let found = threads::map(tries.len(), tries.len(), |k| -> Result<bool> {
+            ctx.poll()?;
             let (fa, fb) = tries[k];
             // The smaller face's samples find an area the two share.
             let (from, to) = if size[fb] <= size[fa] {
@@ -372,16 +371,19 @@ impl<'a, 'w> Pairing<'a, 'w> {
             } else {
                 (fa, fb)
             };
-            ctx.poll().map(|()| {
-                shares(
-                    face(from),
-                    cloud(from),
-                    face(to),
-                    cloud(to),
-                    &boxes[to],
-                    tolerance,
-                )
-            })
+            if shares(cloud(from), face(to), cloud(to), &boxes[to], tolerance) {
+                return Ok(true);
+            }
+            ctx.poll()?;
+            let side = |f: usize| Side {
+                b: now[at[f].0],
+                id: at[f].1,
+                dom: face(f),
+                cloud: cloud(f),
+                near: &boxes[f],
+            };
+            let (x, y) = (side(from), side(to));
+            Ok(strip(&x, &y, tolerance) || strip(&y, &x, tolerance))
         });
         let mut pairs = Vec::new();
         for (&pair, shared) in tries.iter().zip(found) {
@@ -589,7 +591,7 @@ fn crosses(b: &Brep, across: &Face, stretch: &Stretch, near: &Aabb, tolerance: f
         return false;
     };
     across.dom.inside_point(surface.eval(q.x, q.y), q).is_some()
-        && outline_distance(b, across.id, mid) > 10.0 * tolerance
+        && outline_distance(b, across.id, mid) > NARROWEST * tolerance
         && curve_gap(&stretch.curve, stretch.range, surface) <= tolerance
 }
 
@@ -869,6 +871,19 @@ impl Cloud {
         }
     }
 
+    /// The point of the finer grid nearest `p`, with its parameters and the surface's natural
+    /// normal there.
+    fn closest(&self, p: Point3) -> (Vec2, Point3, Vec3) {
+        let (mut best, mut least) = (self.fine[0], f64::INFINITY);
+        for &(uv, q, n) in &self.fine {
+            let d = (q - p).norm2();
+            if d < least {
+                (best, least) = ((uv, q, n), d);
+            }
+        }
+        best
+    }
+
     /// The parameters of the point of the cloud nearest `p`, if it lies within `reach`, and
     /// `p` within `tolerance` of the surface by the point's tangent plane: off it by no more than
     /// the tolerance and twice the curvature the cloud shows allows over their distance.
@@ -886,16 +901,31 @@ impl Cloud {
     }
 }
 
-/// Whether faces `from` and `to` share an area within `tolerance`: four neighbouring points of
-/// `from`'s cloud lie within it of `to`'s surface, with their feet inside `to`, facing it. Every
-/// point is first ruled in or out by `to`'s cloud ([`Cloud::nearest`]), and outside `near`, `to`'s
-/// box padded by the tolerance; only points of four neighbours all ruled in are projected.
+/// The parameters on face `to` of the foot of `p`, a point of another face with outward normal
+/// `normal`, where `p` lies within `tolerance` of `to`, inside it, facing it. A walk from `hint`,
+/// the foot of a point nearby, finds it without a global search.
+fn lies_on<T: Run, C: Cells>(
+    to: &DomainOf<T, C>,
+    p: Point3,
+    normal: Vec3,
+    hint: Vec2,
+    tolerance: f64,
+) -> Option<Vec2> {
+    let (q, foot, _) = to.surface.project_onward_at(p, hint);
+    if foot.dist(p) > tolerance {
+        return None;
+    }
+    let q = to.inside_point(foot, q)?;
+    (normal.dot(to.outward(q)) < 0.0).then_some(q)
+}
+
+/// Whether faces `from` and `to` share an area within `tolerance`, by a grid over `from`: four
+/// neighbouring points of its cloud lie on `to` ([`lies_on`]). Every point is first ruled in or
+/// out by `to`'s cloud ([`Cloud::nearest`]), and outside `near`, `to`'s box padded by the
+/// tolerance; only points of four neighbours all ruled in are projected.
 ///
-/// Where some points of the grid lie on `to` but no block of four does, the faces may share a
-/// strip narrower than the grid's cells: the cells about each such point are sampled again on a
-/// finer grid of `from`'s domain, `from_dom`, down to [`DEPTH`] times.
+/// An area that no four neighbours lie in is left to [`strip`].
 fn shares<T: Run, C: Cells>(
-    from_dom: &DomainOf<T, C>,
     from: &Cloud,
     to: &DomainOf<T, C>,
     to_cloud: &Cloud,
@@ -903,110 +933,204 @@ fn shares<T: Run, C: Cells>(
     tolerance: f64,
 ) -> bool {
     let reach = to_cloud.spacing + tolerance;
-    let inside = |p: Point3| (0..3).all(|k| near.min[k] <= p[k] && p[k] <= near.max[k]);
     let hints: Vec<Option<Vec2>> = from
         .grid
         .iter()
         .map(|g| {
             let &(_, p, _) = g.as_ref()?;
-            if !inside(p) {
-                return None;
-            }
-            to_cloud.nearest(p, reach, tolerance)
+            holds(near, p)
+                .then(|| to_cloud.nearest(p, reach, tolerance))
+                .flatten()
         })
         .collect();
-    // The parameters on `to` of the foot of a point of `from` with outward normal `normal`, where
-    // the point lies within the tolerance of `to`, inside it, facing it. From the nearest point of
-    // the cloud, or a nearby point's foot, a walk finds the foot without a global search.
-    let lies_on = |p: Point3, normal: Vec3, hint: Vec2| -> Option<Vec2> {
-        let (q, foot, _) = to.surface.project_onward_at(p, hint);
-        if foot.dist(p) > tolerance {
-            return None;
-        }
-        let q = to.inside_point(foot, q)?;
-        (normal.dot(to.outward(q)) < 0.0).then_some(q)
-    };
     // Each point's verdict, worked out once it is in a block of four all ruled in.
-    let mut verdict: Vec<Option<Option<Vec2>>> = vec![None; hints.len()];
-    let mut on = |k: usize| -> Option<Vec2> {
-        if let Some(v) = verdict[k] {
-            return v;
-        }
-        let v = match (from.grid[k], hints[k]) {
-            (Some((_, p, normal)), Some(hint)) => lies_on(p, normal, hint),
-            _ => None,
-        };
-        verdict[k] = Some(v);
-        v
+    let mut verdict: Vec<Option<bool>> = vec![None; hints.len()];
+    let mut on = |k: usize| -> bool {
+        *verdict[k].get_or_insert_with(|| match (from.grid[k], hints[k]) {
+            (Some((_, p, normal)), Some(hint)) => lies_on(to, p, normal, hint, tolerance).is_some(),
+            _ => false,
+        })
     };
-    for i in 1..ACROSS {
-        for j in 1..ACROSS {
+    (1..ACROSS).any(|i| {
+        (1..ACROSS).any(|j| {
             let block = [
                 (i - 1) * ACROSS + j - 1,
                 (i - 1) * ACROSS + j,
                 i * ACROSS + j - 1,
                 i * ACROSS + j,
             ];
-            if block.iter().all(|&k| hints[k].is_some()) && block.iter().all(|&k| on(k).is_some()) {
-                return true;
-            }
-        }
-    }
-    let mut seeds: Vec<(Vec2, Vec2)> = (0..hints.len())
-        .filter(|&k| hints[k].is_some())
-        .filter_map(|k| Some((from.grid[k]?.0, on(k)?)))
-        .collect();
-    // Half the side of the box sampled about a point: a cell of the grid it is a point of.
-    let mut half = (from_dom.hi - from_dom.lo) * (1.0 / ACROSS as f64);
-    for _ in 0..DEPTH {
-        let mut next = Vec::new();
-        for &(uv, hint) in seeds.iter().take(SEEDS) {
-            let step = half * (2.0 / ACROSS as f64);
-            let corner = uv - half;
-            let mut feet: Vec<Option<(Vec2, Option<Vec2>)>> = Vec::with_capacity(ACROSS * ACROSS);
-            for i in 0..ACROSS {
-                for j in 0..ACROSS {
-                    let s = Vec2::new(
-                        corner.x + step.x * (i as f64 + 0.5),
-                        corner.y + step.y * (j as f64 + 0.5),
-                    );
-                    feet.push((from_dom.winding(s) != 0).then(|| {
-                        let p = from_dom.surface.eval(s.x, s.y);
-                        (s, lies_on(p, from_dom.outward(s), hint))
-                    }));
-                }
-            }
-            let at = |k: usize| feet[k].is_some_and(|f| f.1.is_some());
-            for i in 1..ACROSS {
-                for j in 1..ACROSS {
-                    let block = [
-                        (i - 1) * ACROSS + j - 1,
-                        (i - 1) * ACROSS + j,
-                        i * ACROSS + j - 1,
-                        i * ACROSS + j,
-                    ];
-                    if block.iter().all(|&k| at(k)) {
-                        return true;
-                    }
-                }
-            }
-            next.extend(feet.iter().flatten().filter_map(|&(s, q)| Some((s, q?))));
-        }
-        seeds = next;
-        half = half * (2.0 / ACROSS as f64);
-    }
-    false
+            block.iter().all(|&k| hints[k].is_some()) && block.iter().all(|&k| on(k))
+        })
+    })
 }
 
-/// Whether every sample of a grid over face `f`, whose domain is `dom`, and of its edges, lies
-/// within `tolerance` of `surface`.
+/// Whether box `b` holds `p`.
+fn holds(b: &Aabb, p: Point3) -> bool {
+    (0..3).all(|k| b.min[k] <= p[k] && p[k] <= b.max[k])
+}
+
+/// A face with what its pairs read of it.
+struct Side<'a, T: Run, C: Cells> {
+    b: &'a Brep,
+    id: FaceId,
+    dom: &'a DomainOf<T, C>,
+    cloud: &'a Cloud,
+    /// The face's box, padded by the tolerance.
+    near: &'a Aabb,
+}
+
+/// Whether a stretch of an edge of `x`, `curve` over `range`, may lie on `y` with the two faces
+/// facing each other there: whether at some sample of the edge `y` passes as near as the samples'
+/// spacing tells, and the faces' normals are opposed, give or take what the curvature their clouds
+/// show turns them by from one sample to the next. The clouds rule most samples out without
+/// projecting a point, and most pairs whose boxes meet, which are side by side or square to each
+/// other, are ruled out here, before the outlines are compared.
+fn may_lie<T: Run, C: Cells>(
+    curve: &Curve,
+    range: (f64, f64),
+    x: &Side<T, C>,
+    y: &Side<T, C>,
+    tolerance: f64,
+) -> bool {
+    let (t0, t1) = range;
+    let sample = |n: usize| {
+        let points: Vec<Point3> = (0..=n)
+            .map(|k| curve.eval(t0 + (t1 - t0) * k as f64 / n as f64))
+            .collect();
+        let step = (1..=n).fold(0.0, |s: f64, k| s.max(points[k - 1].dist(points[k])));
+        (points, step)
+    };
+    let (mut points, mut step) = sample(ALONG);
+    // Close enough together that the faces turn by no more than a fifth of a radian between them.
+    let bend = x.cloud.bend + y.cloud.bend;
+    let times = (bend * step / 0.2).ceil();
+    if times > 1.0 {
+        (points, step) = sample(ALONG * times.min(16.0) as usize);
+    }
+    let near = padded(y.near, step);
+    // Whether normals `l` of `x` and `m` of `y`, each read within `turn` radians of where the
+    // faces may touch, are opposed there. The faces of a contact are within a fifth of a radian
+    // of parallel over any width told from an edge: twice the tolerance over [`NARROWEST`] of
+    // them.
+    let same = x.dom.reversed == y.dom.reversed;
+    let opposed = |l: Vec3, m: Vec3, turn: f64| {
+        let cos = if same { l.dot(m) } else { -l.dot(m) };
+        cos <= -(0.2 + turn).min(std::f64::consts::PI).cos()
+    };
+    let turn = bend * step;
+    let apart = x.cloud.bend * x.cloud.spacing + y.cloud.bend * y.cloud.spacing;
+    points.iter().any(|&p| {
+        if !holds(&near, p) {
+            return false;
+        }
+        let (at, q, m) = y.cloud.closest(p);
+        let d = q.dist(p);
+        if d > y.cloud.spacing + step + tolerance
+            || m.dot(p - q).abs() > tolerance + step + y.cloud.bend * d * d
+        {
+            return false;
+        }
+        let (from, _, l) = x.cloud.closest(p);
+        if !opposed(l, m, turn + apart) {
+            return false;
+        }
+        // The normals at the point's own feet, not at the clouds' points.
+        let normal = |s: &Surface, hint: Vec2| {
+            let (uv, foot, _) = s.project_onward_at(p, hint);
+            (foot.dist(p), s.normal(uv.x, uv.y))
+        };
+        let (off, m) = normal(&y.dom.surface, at);
+        off <= tolerance + step && opposed(normal(&x.dom.surface, from).1, m, turn)
+    })
+}
+
+/// Whether faces `x` and `y` share an area within `tolerance` beside a stretch of `x`'s outline.
+///
+/// An area two faces share is bounded by stretches of their outlines, between the points where
+/// the two meet, each lying in the other face or along its outline. So each edge of `x` is cut
+/// where it meets `y`'s outline ([`meetings`]), and where the middle of a stretch lies on `y`,
+/// four points of `x` just inside that middle are tried on `y`: the area is found by where it
+/// is, however narrow, and no spacing of samples passes over it. The four spread over half the
+/// way to `y`'s outline, or less where `x` is narrower. An area narrower than [`NARROWEST`]
+/// tolerances is not told from two faces that meet along an edge, and is none.
+fn strip<T: Run, C: Cells>(x: &Side<T, C>, y: &Side<T, C>, tolerance: f64) -> bool {
+    let least = NARROWEST * tolerance;
+    edges_of(x.b, x.id).into_iter().any(|e| {
+        let edge = x.b.edge(e);
+        let Some(curve) = &edge.curve else {
+            return false;
+        };
+        if !may_lie(curve, edge.range, x, y, tolerance) {
+            return false;
+        }
+        let mut bounds = vec![edge.range.0];
+        bounds.extend(meetings(y.b, y.id, curve, edge.range, y.near, tolerance));
+        bounds.push(edge.range.1);
+        bounds.windows(2).any(|r| {
+            let mid = 0.5 * (r[0] + r[1]);
+            let (p, along) = curve.d1(mid);
+            if !holds(y.near, p) {
+                return false;
+            }
+            let Some(q) = foot_within(&y.dom.surface, p, tolerance) else {
+                return false;
+            };
+            let uv = x.dom.shift_into(x.dom.surface.project(p));
+            let normal = x.dom.outward(uv);
+            if normal.dot(y.dom.outward(q)) >= 0.0 {
+                return false;
+            }
+            let (Some(along), Some(across)) = (along.unit(), normal.cross(along).unit()) else {
+                return false;
+            };
+            let clear = outline_distance(y.b, y.id, p);
+            let size = x.near.diagonal();
+            let mut step = if clear <= tolerance {
+                // Along `y`'s outline: how wide the two run on together is for `x` to say.
+                0.25 * size
+            } else if clear <= least
+                || y.dom
+                    .inside_point(y.dom.surface.eval(q.x, q.y), q)
+                    .is_none()
+            {
+                return false;
+            } else {
+                (0.5 * clear).min(0.25 * size)
+            };
+            // The widest four points that lie inside `x`, to either side of the edge.
+            while step >= 0.25 * least {
+                for across in [across, -across] {
+                    let four =
+                        [(-0.25, 0.5), (0.25, 0.5), (-0.25, 1.0), (0.25, 1.0)].map(|(a, b)| {
+                            let to = (along * a + across * b) * step;
+                            uv + uv_rate(&x.dom.surface, uv, to)
+                        });
+                    if four.iter().all(|&s| x.dom.winding(s) != 0) {
+                        return four.iter().all(|&s| {
+                            let p = x.dom.surface.eval(s.x, s.y);
+                            lies_on(y.dom, p, x.dom.outward(s), q, tolerance).is_some()
+                        });
+                    }
+                }
+                step *= 0.5;
+            }
+            false
+        })
+    })
+}
+
+/// Whether face `f`, whose domain is `dom`, lies wholly within `tolerance` of `surface`: its edges,
+/// and every point inside it by a bound over the whole face ([`shown_within`]). A grid of samples
+/// tells most faces that do not from those that may.
 fn lies_within<T: Run, C: Cells>(
+    ctx: &Ctx,
     b: &Brep,
     f: FaceId,
     dom: &DomainOf<T, C>,
     surface: &Surface,
     tolerance: f64,
-) -> bool {
+) -> Result<bool> {
+    ctx.poll()?;
     let (lo, hi) = (dom.lo, dom.hi);
     for i in 0..ACROSS {
         let u = lo.x + (hi.x - lo.x) * (i as f64 + 0.5) / ACROSS as f64;
@@ -1015,11 +1139,11 @@ fn lies_within<T: Run, C: Cells>(
             if dom.winding(Vec2::new(u, v)) != 0
                 && foot_within(surface, dom.surface.eval(u, v), tolerance).is_none()
             {
-                return false;
+                return Ok(false);
             }
         }
     }
-    edges_within(b, f, surface, tolerance)
+    Ok(edges_within(b, f, surface, tolerance) && shown_within(ctx, dom, surface, tolerance)?)
 }
 
 /// The parameters of `p`'s foot on `surface`, if it lies within `tolerance` of it.
@@ -1123,7 +1247,7 @@ fn curve_gap(curve: &Curve, range: (f64, f64), surface: &Surface) -> f64 {
 /// a point nearby: `None` where the steps do not settle on a point whose offset to `p` is square
 /// to the surface. For a point within the tolerance of the surface, far closer than the surface
 /// bends, that is the nearest point.
-fn foot_from(surface: &Surface, p: Point3, from: Vec2) -> Option<(Vec2, f64)> {
+pub(super) fn foot_from(surface: &Surface, p: Point3, from: Vec2) -> Option<(Vec2, f64)> {
     let mut uv = from;
     for _ in 0..FOOT_STEPS {
         let (q, su, sv) = surface.d1(uv.x, uv.y);

@@ -11,7 +11,7 @@ use springrep::{
     geom::BSpline,
     math::{Frame, Point3, Vec2, Vec3},
     measure,
-    primitive::{block, cylinder},
+    primitive::{block, cylinder, slab},
     profile::{NamedSegment, Profile, Segment},
     sweep::{extrude, revolve},
     topo::Brep,
@@ -266,6 +266,116 @@ fn parallel_faces_within_the_tolerance_meet_over_what_both_cover() {
         imprint(&refs, Glue::Partial).unwrap(),
     ] {
         assert!(out.contacts.is_empty());
+    }
+}
+
+/// A block 100 wide whose underside is a bicubic spline, flat but for a bump of the given height,
+/// 4 wide, at its middle: one coefficient off the rest, over uniform knots 1 apart, whose basis
+/// function is (2/3)² there.
+fn bumped(height: f64) -> Brep {
+    let knots = [
+        0.0, 0.0, 0.0, 0.0, 0.48, 0.49, 0.5, 0.51, 0.52, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let mut heights = vec![vec![50.0; 9]; 9];
+    heights[4][4] -= height * 9.0 / 4.0;
+    let down = Frame::new(Vec3::new(0.0, 100.0, 50.0), -Vec3::Z, Vec3::X).unwrap();
+    slab(&down, [100.0; 2], (&knots, &knots), &heights, "bumped").unwrap()
+}
+
+/// A face with a bump higher than the tolerance is not laid on its flat mate, which would take
+/// the bump away, however narrow the bump is and whichever part comes first. One a hundredth
+/// lower than the tolerance is: the bound over the face is no looser than that.
+#[test]
+fn a_face_with_a_narrow_bump_past_the_tolerance_is_refused() {
+    let flat = block_at([0.0, 0.0, -50.0], [100.0, 100.0, 50.0], "flat");
+    for height in [1.0, -1.0, 1.01 * TOLERANCE, -1.01 * TOLERANCE] {
+        let bumped = bumped(height);
+        for refs in [[&flat, &bumped], [&bumped, &flat]] {
+            let err = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{height}: {err}");
+        }
+    }
+    for height in [0.99 * TOLERANCE, -0.99 * TOLERANCE] {
+        let bumped = bumped(height);
+        for refs in [[&flat, &bumped], [&bumped, &flat]] {
+            let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+            assert_eq!(out.contacts.len(), 1);
+            close_to(verify(&refs, &out, TOLERANCE), 1e4, 1e-6);
+        }
+    }
+}
+
+/// Two blocks that meet along a face waved along both its sides, each a bicubic spline of its own
+/// through control points on the wave, over 40 and 41 spans. The two lie within 0.01 of each
+/// other, by the h²/6 a spline of spans h so made stands off the wave per unit of its second
+/// derivatives: with that tolerance they meet over all of it.
+#[test]
+fn two_fits_of_a_face_curved_both_ways_meet_over_all_of_it() {
+    let wave = |x: f64, y: f64| 50.0 + (TAU * x).sin() * (TAU * y).cos();
+    let part = |spans: usize, up: bool| {
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=spans).map(|k| k as f64 / spans as f64));
+        knots.extend([1.0; 3]);
+        // Each control point stands over the mean of its three inner knots.
+        let at: Vec<f64> = knots
+            .windows(3)
+            .skip(1)
+            .map(|k| k.iter().sum::<f64>() / 3.0)
+            .collect();
+        let n = spans + 3;
+        let heights: Vec<Vec<f64>> = at[..n]
+            .iter()
+            .map(|&x| {
+                let height = |y: f64| {
+                    if up {
+                        wave(x, y)
+                    } else {
+                        100.0 - wave(x, 1.0 - y)
+                    }
+                };
+                at[..n].iter().map(|&y| height(y)).collect()
+            })
+            .collect();
+        let frame = if up {
+            Frame::WORLD
+        } else {
+            Frame::new(Vec3::new(0.0, 100.0, 100.0), -Vec3::Z, Vec3::X).unwrap()
+        };
+        slab(&frame, [100.0; 2], (&knots, &knots), &heights, "part").unwrap()
+    };
+    let (below, above) = (part(40, true), part(41, false));
+    for refs in [[&below, &above], [&above, &below]] {
+        let out = imprint_within(&refs, Glue::Partial, 0.01).unwrap();
+        assert_eq!(out.contacts.len(), 1);
+        // Each side's face has the area its own spline has, to within the gap between them.
+        let area = |b: &Brep| {
+            let curved = |f: &springrep::topo::FaceId| b.face(*f).surface.kind() == "nurbs";
+            measure::face_area(b, b.face_ids().find(curved).unwrap())
+        };
+        close_to(verify(&refs, &out, 0.01), area(&below), 1e-4);
+    }
+}
+
+/// Two blocks 100 wide, one 1e-5 above the other and overhanging it so that they overlap by a strip
+/// along one side: the strip is a contact however it falls between the samples of the faces, along
+/// either of their sides, and whichever part comes first.
+#[test]
+fn blocks_overlapping_by_a_narrow_strip_meet_over_it() {
+    let below = block_at([0.0, 0.0, -100.0], [100.0; 3], "below");
+    for width in [6.0, 5.0, 1.0, 0.1] {
+        for at in [
+            [100.0 - width, 0.0, 1e-5],
+            [0.0, 100.0 - width, 1e-5],
+            [100.0 - width, 30.0, 1e-5],
+        ] {
+            let above = block_at(at, [100.0; 3], "above");
+            for refs in [[&below, &above], [&above, &below]] {
+                let out = imprint_within(&refs, Glue::Partial, TOLERANCE).unwrap();
+                assert_eq!(out.contacts.len(), 1, "{width} wide, at {at:?}");
+                let want = (100.0 - at[0]) * (100.0 - at[1]);
+                close_to(verify(&refs, &out, TOLERANCE), want, 1e-9);
+            }
+        }
     }
 }
 

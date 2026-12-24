@@ -1,6 +1,7 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
+mod bound;
 mod coincide;
 mod lay;
 mod partial;

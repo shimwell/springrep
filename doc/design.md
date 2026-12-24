@@ -694,15 +694,22 @@ Parts modelled separately rarely share one surface where they are meant to touch
 own fit of the shape they share, a little apart from the other's.
 [`boolean::imprint_within`](../src/boolean/imprint/lay.rs) takes a contact tolerance for them.
 Before the imprint, faces of different parts that face each other over an area they share within the
-tolerance are paired, from a grid over the smaller face, sampled again finer about points that lie
-on the other where no block of four does. Two faces are a contact only on one surface, so all the
+tolerance are paired. A grid over the smaller face finds most of them. An area it misses is bounded
+by stretches of the two outlines, so each outline is cut where it meets the other, and points just
+inside each stretch that lies on the other face are tried: a strip is found however narrow it is
+beside the faces, down to ten times the tolerance, below which it is not told from two faces that
+meet along an edge. Two faces are a contact only on one surface, so all the
 faces that touch, directly or through others, are laid on the surface of one of them: of those that
 every other lies wholly within the tolerance of, and that leave no face with a seam or a pole to
 lay, the one that touches the most others, and of equals the first in the order of the parts. Faces
 already on one surface with one of them move with it, or their contact would be lost. No face is
-more than the tolerance from the surface it takes. Its edges stay where they are and take a quarter
+more than the tolerance from the surface it takes: the distance is bounded over the whole face
+([`bound.rs`](../src/boolean/imprint/bound.rs)), from the Taylor polynomials of the two surfaces
+over cells of the face and the control points that hold what those leave out, so that no bump is
+missed between samples. A face whose bound cannot be brought within the tolerance is not laid. Its
+edges stay where they are and take a quarter
 more than their distance from it as their tolerance, as an import's do, and never more than a
-quarter of an edge. The distance is sampled on each knot span and refined at its peaks. Where
+quarter of an edge. An edge's distance is sampled on each knot span and refined at its peaks. Where
 neither face of a pair lies wholly on the other's surface, as where one part's face spans two of the
 other's or their ends are staggered, the face its mate's outline crosses, within the tolerance of
 its surface, is first cut along that outline, and the pieces are paired again. The outline is taken
