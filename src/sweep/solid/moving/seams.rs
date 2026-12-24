@@ -26,7 +26,7 @@ use super::{
     Motion, Twist, cut, held, stills,
 };
 use crate::{
-    geom::{Curve, Surface},
+    geom::Surface,
     math::{Frame, Point3, Transform, Vec3},
     measure,
     topo::{Brep, EdgeId, FaceId},
@@ -97,8 +97,9 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
 
 /// The body with the seam of each free band that runs a hair beside a curve its face grazes along
 /// under the steady `twist` turned about its axis to where it grazes least, or `None` where no seam
-/// does. A seam on such a curve to rounding stays: the cut takes the seam for the curve. The bands a turn takes along with one, joined to it at the circles its seam
-/// ends on, are turned as one.
+/// does. A seam on such a curve to rounding stays: the cut takes the seam for the curve. The bands
+/// a turn takes along with one, joined to it at the circles its seam ends on, are turned as one. A
+/// seam that a hole or a notch holds is slid the hair onto the curve instead ([`slid_on`]).
 ///
 /// A whole ball grazes along the great circle across the way its center moves. Where its axis is
 /// outside the cone of [`CONE`] about that way, the circle may pass its poles at any distance, and
@@ -127,6 +128,9 @@ pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<
             continue;
         };
         let Some(stack) = body.turning_stack(f, &frame) else {
+            if let Some(slid) = slid_on(out.as_ref().unwrap_or(body), f, &frame, twist) {
+                out = Some(slid);
+            }
             continue;
         };
         seen.extend(&stack);
@@ -135,29 +139,10 @@ pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<
             .filter_map(|&g| Some(along(body, g, meridian(body, g, &frame)?)))
             .filter(|pts| !pts.is_empty())
             .collect();
-        // Each seam turned by `angle`: the share of the velocity along the normal at each point
-        // read along it.
-        let shares = |pts: &[(Point3, Vec3)], angle: f64| -> Vec<f64> {
-            let turn = Transform::rotation(frame.origin, frame.z, angle);
-            pts.iter()
-                .map(|&(p, n)| {
-                    let w = twist.at(turn.point(p));
-                    turn.vector(n).dot(w).abs() / w.norm().max(f64::MIN_POSITIVE)
-                })
-                .collect()
-        };
         let beside = |angle: f64| {
-            seams.iter().any(|pts| {
-                let radius = pts
-                    .iter()
-                    .map(|&(p, _)| frame.z.cross(p - frame.origin).norm())
-                    .fold(f64::INFINITY, f64::min);
-                let shares = shares(pts, angle);
-                shares
-                    .iter()
-                    .all(|s| 0.5 * radius * s * s <= cut::ONE_PLACE)
-                    && shares.iter().any(|&s| s > ON)
-            })
+            seams
+                .iter()
+                .any(|pts| runs_beside(pts, &frame, &shares(pts, &frame, twist, angle)))
         };
         if !beside(0.0) {
             continue;
@@ -167,7 +152,10 @@ pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<
         let clear = |angle: f64| {
             seams
                 .iter()
-                .map(|pts| shares(pts, angle).iter().sum::<f64>() / pts.len() as f64)
+                .map(|pts| {
+                    let shares = shares(pts, &frame, twist, angle);
+                    shares.iter().map(|s| s.abs()).sum::<f64>() / pts.len() as f64
+                })
                 .fold(f64::INFINITY, f64::min)
         };
         // Half-steps, so that no curve a seam is turned off comes to lie on one of the evenly
@@ -194,20 +182,70 @@ pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<
     out
 }
 
+/// The points read along a seam, turned by `angle` about the axis of `frame`: the share of the
+/// velocity along the outward normal at each.
+fn shares(pts: &[(Point3, Vec3)], frame: &Frame, twist: &Twist, angle: f64) -> Vec<f64> {
+    let turn = Transform::rotation(frame.origin, frame.z, angle);
+    pts.iter()
+        .map(|&(p, n)| {
+            let w = twist.at(turn.point(p));
+            turn.vector(n).dot(w) / w.norm().max(f64::MIN_POSITIVE)
+        })
+        .collect()
+}
+
+/// Whether a seam through `pts` with the given [`shares`] runs beside a grazing curve, so near it
+/// that the paths of the two are one place, and not on it.
+fn runs_beside(pts: &[(Point3, Vec3)], frame: &Frame, shares: &[f64]) -> bool {
+    let radius = pts
+        .iter()
+        .map(|&(p, _)| frame.z.cross(p - frame.origin).norm())
+        .fold(f64::INFINITY, f64::min);
+    shares
+        .iter()
+        .all(|s| 0.5 * radius * s * s <= cut::ONE_PLACE)
+        && shares.iter().any(|s| s.abs() > ON)
+}
+
+/// The body with the seam of band `f`, which a hole or a notch keeps from being turned far, slid
+/// onto the grazing curve it runs a hair beside, so that the seam is the curve and the face needs
+/// no cut there. `None` where it runs beside none, where the curve is no turned copy of the seam,
+/// or where the seam cannot slide there ([`Brep::slid_seam`]).
+fn slid_on(body: &Brep, f: FaceId, frame: &Frame, twist: &Twist) -> Option<Brep> {
+    let pts: Vec<(Point3, Vec3)> = body
+        .seams_along(f, frame)
+        .into_iter()
+        .flat_map(|e| along(body, f, e))
+        .collect();
+    if pts.is_empty() || !runs_beside(&pts, frame, &shares(&pts, frame, twist, 0.0)) {
+        return None;
+    }
+    let mean =
+        |angle: f64| shares(&pts, frame, twist, angle).iter().sum::<f64>() / pts.len() as f64;
+    // The secant steps to where the seam grazes, until they shrink no more. The share is the sine
+    // of the angle to the curve where the motion is square to the axis, which gives the first.
+    let (mut a, mut ga) = (0.0, mean(0.0));
+    let (mut b, mut last) = (ga, f64::INFINITY);
+    while (b - a).abs() < last {
+        let gb = mean(b);
+        last = (b - a).abs();
+        let slope = (gb - ga) / (b - a);
+        if slope == 0.0 {
+            break;
+        }
+        (a, ga, b) = (b, gb, b - gb / slope);
+    }
+    let on = shares(&pts, frame, twist, a).iter().all(|s| s.abs() <= ON);
+    if !on {
+        return None;
+    }
+    body.slid_seam(f, frame, a)
+}
+
 /// The seam of face `f` that runs across the turns about the axis: an edge both of whose uses are
 /// the face's, other than a whole circle about the axis (a torus's other seam).
 fn meridian(body: &Brep, f: FaceId, frame: &Frame) -> Option<EdgeId> {
-    let lp = *body.face(f).loops.first()?;
-    body.lp(lp).coedges.iter().find_map(|&c| {
-        let e = body.coedge(c).edge;
-        let uses = body.edge_uses(e);
-        let own = uses.len() == 2 && uses.iter().all(|&d| body.coedge_face(d) == f);
-        let about_axis = matches!(
-            &body.edge(e).curve,
-            Some(Curve::Circle(c)) if c.frame.z.cross(frame.z).norm() <= 1e-9
-        );
-        (own && !about_axis).then_some(e)
-    })
+    body.seams_along(f, frame).first().copied()
 }
 
 /// Points inside seam `e` of face `f`, each with the face's outward normal there.

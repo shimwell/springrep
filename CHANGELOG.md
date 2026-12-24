@@ -98,7 +98,8 @@ the seam is turned off that line first, and where that sweep is refused the
 body is tried as it is drawn. It was refused from about 1e-10 mm to 3e-4 mm
 off. A pointed cone whose seam lay within about 0.01 radians of that line, and
 a ball grazed near its poles, could lose a sliver of the sweep, or all of it,
-without an error.
+without an error. A seam that a notch holds, or that a hole through the drum
+keeps from being turned, is slid the hair onto the line instead.
 
 An intersection walk stops at the slit of a spline wall that nearly
 closes, even when the slit is narrower than a step (#1017).

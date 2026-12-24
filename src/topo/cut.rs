@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
 use crate::{
+    check,
     geom::{Curve, Surface},
     hash::HashSet,
     math::{Frame, Transform, Vec2},
@@ -55,65 +56,6 @@ impl Brep {
             let x = self.edge(e);
             !edges.contains(&e) && (vertices.contains(&x.start) || vertices.contains(&x.end))
         })
-    }
-
-    /// Whether [`Brep::resurface`] can lay face `f` on another surface: it uses no edge twice, as
-    /// a seam, and has no pole.
-    pub(crate) fn can_resurface(&self, f: FaceId) -> bool {
-        let mut seen = BTreeSet::new();
-        self.face(f)
-            .loops
-            .iter()
-            .flat_map(|&lp| &self.lp(lp).coedges)
-            .all(|&c| {
-                let e = self.coedge(c).edge;
-                !self.edge(e).is_degenerate() && seen.insert(e)
-            })
-    }
-
-    /// Lay face `f` on `surface`, its outward normal the surface's own, or its opposite when
-    /// `reversed`. Each of its coedges takes its edge's projection onto the surface, from where the
-    /// coedge's start projects. The edges stay where they are, so the caller gives each the
-    /// tolerance its distance from the surface needs. A face that uses an edge twice, as a seam,
-    /// or that has a pole is left as it is, and `false` returned.
-    pub(crate) fn resurface(&mut self, f: FaceId, surface: Surface, reversed: bool) -> bool {
-        if !self.can_resurface(f) {
-            return false;
-        }
-        self.changed();
-        let face = &mut self.faces[f.index()];
-        face.surface = surface.clone();
-        face.reversed = reversed;
-        // Each coedge starts where the one before it in its loop ends, found by walking along that
-        // one's edge, so that a periodic parameter does not jump a period between them: a half
-        // turn's end projects as readily to one side of the period as to the other.
-        const WALK: usize = 32;
-        for lp in self.face(f).loops.clone() {
-            let mut at: Option<Vec2> = None;
-            for c in self.lp(lp).coedges.clone() {
-                let start = self.vertex(self.coedge_start(c)).point;
-                let seed = match at {
-                    Some(uv) => surface.project_near(start, uv),
-                    None => surface.project(start),
-                };
-                let edge = self.edge(self.coedge(c).edge);
-                let (t0, t1) = if self.coedge(c).reversed {
-                    (edge.range.1, edge.range.0)
-                } else {
-                    edge.range
-                };
-                let mut uv = seed;
-                if let Some(curve) = &edge.curve {
-                    for k in 1..=WALK {
-                        let t = t0 + (t1 - t0) * k as f64 / WALK as f64;
-                        uv = surface.project_near(curve.eval(t), uv);
-                    }
-                }
-                at = Some(uv);
-                self.set_pcurve(c, PCurve::Projected { seed });
-            }
-        }
-        true
     }
 
     /// The bands about the axis of `frame` whose seams turn with face `f`'s: `f`, and each band
@@ -190,6 +132,141 @@ impl Brep {
                 self.set_pcurve(c, pc);
             }
         }
+    }
+
+    /// The body with the seam of band `f` about the axis of `frame` turned by `angle`, and nothing
+    /// else moved, where a hole or a notch keeps [`Brep::turn_seams`] from turning it. Each end of
+    /// each stretch of the seam slides along the circle about the axis it lies on, off one edge of
+    /// that circle and onto the next, so the solid stays the same to rounding. `None` where an end
+    /// lies on any other curve or on a third edge, where a vertex of the face lies between the two
+    /// places of the seam, or where the edge an end slides along runs out.
+    pub(crate) fn slid_seam(&self, f: FaceId, frame: &Frame, angle: f64) -> Option<Brep> {
+        let (o, z) = (frame.origin, frame.z);
+        let on_axis = |v: VertexId| z.cross(self.vertex(v).point - o).norm() <= tol::LINEAR;
+        let seams = self.seams_along(f, frame);
+        let first = self.edge(*seams.first()?);
+        let ends: BTreeSet<VertexId> = seams
+            .iter()
+            .flat_map(|&e| [self.edge(e).start, self.edge(e).end])
+            .filter(|&v| !on_axis(v))
+            .collect();
+        // The angle about the axis from the seam to `v`.
+        let from = [first.start, first.end]
+            .into_iter()
+            .find(|&v| !on_axis(v))?;
+        let x = self.vertex(from).point - o;
+        let x = (x - z * z.dot(x)).unit()?;
+        let y = z.cross(x);
+        let past = |v: VertexId| {
+            let p = self.vertex(v).point - o;
+            p.dot(y).atan2(p.dot(x))
+        };
+        let coedges = || {
+            self.face(f)
+                .loops
+                .iter()
+                .flat_map(|&lp| &self.lp(lp).coedges)
+        };
+        let between = coedges().any(|&c| {
+            let v = self.coedge_start(c);
+            let a = past(v) * angle.signum();
+            !ends.contains(&v) && !on_axis(v) && a >= 0.0 && a <= angle.abs()
+        });
+        if between {
+            return None;
+        }
+        let turn = Transform::rotation(o, z, angle);
+        let mut out = self.clone();
+        out.changed();
+        for e in self.edge_ids().filter(|e| !seams.contains(e)) {
+            let edge = self.edge(e);
+            let slides = [ends.contains(&edge.start), ends.contains(&edge.end)];
+            if slides == [false, false] {
+                continue;
+            }
+            let Some(Curve::Circle(circle)) = &edge.curve else {
+                return None;
+            };
+            let about = circle.frame.z;
+            if z.cross(about).norm() > tol::ANGULAR
+                || z.cross(circle.frame.origin - o).norm() > tol::LINEAR
+            {
+                return None;
+            }
+            let by = angle.copysign(angle * z.dot(about));
+            let (t0, t1) = edge.range;
+            let range = (
+                if slides[0] { t0 + by } else { t0 },
+                if slides[1] { t1 + by } else { t1 },
+            );
+            if (range.1 - range.0) * circle.radius <= tol::LINEAR {
+                return None;
+            }
+            out.edges[e.index()].range = range;
+            for &c in self.edge_uses(e) {
+                let start = self.coedge_start(c);
+                let g = self.coedge_face(c);
+                match &self.coedge(c).pcurve {
+                    PCurve::Affine { .. } => {}
+                    PCurve::Spline { .. } => return None,
+                    PCurve::Projected { seed } if ends.contains(&start) => {
+                        // The image of the end's new place nearest the old seed.
+                        let s = &self.face(g).surface;
+                        let uv = s.project(turn.point(self.vertex(start).point));
+                        let (mut at, old) = ([uv.x, uv.y], [seed.x, seed.y]);
+                        for (k, period) in [s.u_period(), s.v_period()].into_iter().enumerate() {
+                            if let Some(p) = period {
+                                at[k] += p * ((old[k] - at[k]) / p).round();
+                            }
+                        }
+                        let seed = Vec2::new(at[0], at[1]);
+                        out.set_pcurve(c, PCurve::Projected { seed });
+                    }
+                    PCurve::Projected { .. } => {}
+                }
+                out.memos.0[g.index()] = Arc::default();
+            }
+        }
+        for v in ends {
+            let p = &mut out.vertices[v.index()].point;
+            *p = turn.point(*p);
+        }
+        // The seam's own two sides, and any pole's row of parameters, which runs from one to the
+        // other.
+        for &c in coedges() {
+            let e = self.coedge(c).edge;
+            let edge = self.edge(e);
+            if !seams.contains(&e) && edge.curve.is_some() {
+                continue;
+            }
+            out.edges[e.index()].curve = edge.curve.as_ref().map(|k| k.transformed(&turn));
+            let pc = self.coedge(c).pcurve.mapped(&|p| p + Vec2::new(angle, 0.0));
+            out.set_pcurve(c, pc);
+        }
+        // With no vertex between the two places, a hole that reaches between them crosses the new
+        // one.
+        check::check(&out).is_empty().then_some(out)
+    }
+
+    /// The stretches of the seam of band `f` that run across the turns about the axis of `frame`:
+    /// the edges both of whose uses are the face's, other than whole circles about the axis (a
+    /// torus's other seam).
+    pub(crate) fn seams_along(&self, f: FaceId, frame: &Frame) -> Vec<EdgeId> {
+        let mut out = Vec::new();
+        for &c in self.face(f).loops.iter().flat_map(|&l| &self.lp(l).coedges) {
+            let e = self.coedge(c).edge;
+            let uses = self.edge_uses(e);
+            let own = uses.len() == 2 && uses.iter().all(|&d| self.coedge_face(d) == f);
+            let across = match &self.edge(e).curve {
+                Some(Curve::Circle(c)) => c.frame.z.cross(frame.z).norm() > 1e-9,
+                Some(_) => true,
+                None => false,
+            };
+            if own && across && !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        out
     }
 
     /// Edge `e` cut at `t`, inside its range: it keeps the stretch from its start to `t`, and a new
@@ -275,6 +352,65 @@ impl Brep {
         };
         self.split_face_along(f, &[a, b], vec![link])
             .map(|(g, _)| g)
+    }
+
+    /// Whether [`Brep::resurface`] can lay face `f` on another surface: it uses no edge twice, as
+    /// a seam, and has no pole.
+    pub(crate) fn can_resurface(&self, f: FaceId) -> bool {
+        let mut seen = BTreeSet::new();
+        self.face(f)
+            .loops
+            .iter()
+            .flat_map(|&lp| &self.lp(lp).coedges)
+            .all(|&c| {
+                let e = self.coedge(c).edge;
+                !self.edge(e).is_degenerate() && seen.insert(e)
+            })
+    }
+
+    /// Lay face `f` on `surface`, its outward normal the surface's own, or its opposite when
+    /// `reversed`. Each of its coedges takes its edge's projection onto the surface, from where the
+    /// coedge's start projects. The edges stay where they are, so the caller gives each the
+    /// tolerance its distance from the surface needs. A face that uses an edge twice, as a seam,
+    /// or that has a pole is left as it is, and `false` returned.
+    pub(crate) fn resurface(&mut self, f: FaceId, surface: Surface, reversed: bool) -> bool {
+        if !self.can_resurface(f) {
+            return false;
+        }
+        self.changed();
+        let face = &mut self.faces[f.index()];
+        face.surface = surface.clone();
+        face.reversed = reversed;
+        // Each coedge starts where the one before it in its loop ends, found by walking along that
+        // one's edge, so that a periodic parameter does not jump a period between them: a half
+        // turn's end projects as readily to one side of the period as to the other.
+        const WALK: usize = 32;
+        for lp in self.face(f).loops.clone() {
+            let mut at: Option<Vec2> = None;
+            for c in self.lp(lp).coedges.clone() {
+                let start = self.vertex(self.coedge_start(c)).point;
+                let seed = match at {
+                    Some(uv) => surface.project_near(start, uv),
+                    None => surface.project(start),
+                };
+                let edge = self.edge(self.coedge(c).edge);
+                let (t0, t1) = if self.coedge(c).reversed {
+                    (edge.range.1, edge.range.0)
+                } else {
+                    edge.range
+                };
+                let mut uv = seed;
+                if let Some(curve) = &edge.curve {
+                    for k in 1..=WALK {
+                        let t = t0 + (t1 - t0) * k as f64 / WALK as f64;
+                        uv = surface.project_near(curve.eval(t), uv);
+                    }
+                }
+                at = Some(uv);
+                self.set_pcurve(c, PCurve::Projected { seed });
+            }
+        }
+        true
     }
 
     /// Face `f`, of one loop, cut in two along a chain of new edges through `through`: its first
@@ -363,4 +499,66 @@ pub(crate) struct Link {
     pub(crate) forward: bool,
     pub(crate) kept: PCurve,
     pub(crate) taken: PCurve,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        boolean::difference,
+        math::Vec3,
+        measure,
+        primitive::{block, cylinder},
+    };
+
+    fn drum_face(b: &Brep) -> (FaceId, Frame) {
+        b.face_ids()
+            .find_map(|f| {
+                let frame = b.face(f).surface.band_frame()?;
+                (frame.z.cross(Vec3::Z).norm() < 1e-9).then_some((f, frame))
+            })
+            .unwrap()
+    }
+
+    fn at(azimuth: f64) -> Vec3 {
+        Vec3::new(azimuth.cos(), azimuth.sin(), 0.0)
+    }
+
+    // A hole stops the seam whether the new place is past it or runs through it.
+    #[test]
+    fn a_seam_slides_only_where_no_hole_is_in_the_way() {
+        let drum = cylinder(&Frame::WORLD, 1.0, 2.0, "drum").unwrap();
+        let from = Frame::new(Vec3::new(0.0, 0.0, 1.0), at(0.2), Vec3::Z).unwrap();
+        let hole = cylinder(&from, 0.05, 3.0, "hole").unwrap();
+        let body = difference(&drum, &hole).unwrap();
+        let (f, frame) = drum_face(&body);
+        for angle in [0.17, 0.2, 0.23, 0.4] {
+            assert!(body.slid_seam(f, &frame, angle).is_none(), "{angle}");
+        }
+        for angle in [0.1, -0.4] {
+            let slid = body.slid_seam(f, &frame, angle).unwrap();
+            assert!((measure::volume(&slid) - measure::volume(&body)).abs() < 1e-12);
+            let seam = slid.seams_along(f, &frame)[0];
+            let p = slid.vertex(slid.edge(seam).start).point;
+            assert!((p - at(angle)).cross(Vec3::Z).norm() < 1e-12);
+        }
+    }
+
+    // A notch's ledges hold the seam's ends: they slide along the ledges' arcs and not past them.
+    #[test]
+    fn a_seam_slides_along_the_ledges_that_hold_it() {
+        let drum = cylinder(&Frame::WORLD, 1.0, 2.0, "drum").unwrap();
+        let from = Frame::new(Vec3::new(0.8, -0.3, 0.5), Vec3::Z, Vec3::X).unwrap();
+        let notch = block(&from, Vec3::new(1.0, 0.6, 1.0), "notch").unwrap();
+        let body = difference(&drum, &notch).unwrap();
+        let (f, frame) = drum_face(&body);
+        assert_eq!(body.seams_along(f, &frame).len(), 2);
+        assert!(!body.band_turns_freely(f, &frame));
+        for angle in [0.1, -0.1] {
+            let slid = body.slid_seam(f, &frame, angle).unwrap();
+            assert!((measure::volume(&slid) - measure::volume(&body)).abs() < 1e-12);
+        }
+        assert!(body.slid_seam(f, &frame, 0.4).is_none());
+        assert!(body.slid_seam(f, &frame, -0.4).is_none());
+    }
 }

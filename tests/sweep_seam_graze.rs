@@ -3,10 +3,11 @@
 //! with its seam anywhere else, which is a closed form.
 
 use springrep::{
+    boolean::difference,
     check,
     math::{Frame, Vec2, Vec3},
     measure,
-    primitive::{cone, cylinder, sphere},
+    primitive::{block, cone, cylinder, sphere},
     profile::Profile,
     sweep::{Helix, Motion, revolve, solid},
     topo::Brep,
@@ -209,6 +210,86 @@ fn a_drum_is_turned_or_screwed_with_its_seam_beside_its_grazing_line() {
                 let expected = sector + PI * rise * angle;
                 assert_swept(&body, &screw, expected, &format!("screw, {what}"));
             }
+        }
+    }
+}
+
+/// Whether an edge of `body` with one face on both its sides, a seam, ends at height `z` inside
+/// the drum's height where `edges` edges meet.
+fn seam_ends_on_a_feature(body: &Brep, z: f64, edges: usize) -> bool {
+    body.edge_ids().any(|e| {
+        let uses = body.edge_uses(e);
+        let own = uses.len() == 2 && body.coedge_face(uses[0]) == body.coedge_face(uses[1]);
+        let edge = body.edge(e);
+        own && [edge.start, edge.end].into_iter().any(|v| {
+            let meet = body
+                .edge_ids()
+                .filter(|&d| [body.edge(d).start, body.edge(d).end].contains(&v));
+            (body.vertex(v).point.z - z).abs() < 1e-9 && meet.count() == edges
+        })
+    })
+}
+
+// A notch across the grazing line at y = 1 holds the drum's seam: the seam ends on the notch's two
+// ledges, at heights 0.5 and 1.5, and a notch does not turn. It is 0.6 wide and its floor is at
+// y = 0.8.
+//
+// Each section across y sweeps an area in its own plane, and the volume is their sum. For c = √(1 −
+// y²) half the drum's width there, the whole section, 2c by 2, sweeps 4c + 2·FAR + 2c·FAR·lean. One
+// the notch only bites into fills the bite as it goes and sweeps the same. Where c < 0.3 the notch
+// parts the section into two blocks 2c by 0.5, each of which sweeps c + FAR/2 + 2c·FAR·lean, clear
+// of the other while FAR·lean < 1: 2c + FAR − 2c·FAR·lean less in all. The integral of c over those
+// sections is half of asin 0.3 − 0.3·√0.91.
+#[test]
+fn a_notched_drum_is_pushed_with_its_held_seam_beside_its_grazing_line() {
+    let at = Frame::new(Vec3::new(-0.3, 0.8, 0.5), Vec3::Z, Vec3::X).unwrap();
+    let tool = block(&at, Vec3::new(0.6, 1.0, 1.0), "notch").unwrap();
+    let from = 0.91f64.sqrt();
+    let widths = 0.5 * (0.3f64.asin() - 0.3 * from);
+    for lean in [0.0, 1e-4, 1e-2] {
+        let less = FAR * (1.0 - from) + 2.0 * (1.0 - FAR * lean) * widths;
+        let expected = pushed_volume(&[(1.0, 1.0, 2.0)], lean) - less;
+        for off in OFF {
+            let drum = cylinder(&frame(FRAC_PI_2 + off), 1.0, 2.0, "body").unwrap();
+            let body = difference(&drum, &tool).unwrap();
+            assert!(seam_ends_on_a_feature(&body, 0.5, 3));
+            let what = format!("notched, lean {lean}, seam off {off}");
+            assert_swept(&body, &push(lean), expected, &what);
+        }
+    }
+}
+
+// A hole of radius 0.3 along the push keeps the seam from being turned all the way round, as its
+// rims are in the way.
+//
+// The section across y at a distance under 0.3 is two blocks 2c by 1 − m, for m = √(0.09 − y²)
+// half the hole's height there. Each sweeps (1 − m)·(2c + FAR) + 2c·FAR·lean, and the two are
+// clear of each other where m > c·lean: 4c·m + 2·FAR·(m − c·lean) less than the whole section's.
+// Where they are not the sections sweep as if whole, to within 4c²·lean over a stretch of y of
+// lean²/0.3 to either side, a part in 10⁹ of the volume at a lean of a thousandth at the very most.
+#[test]
+fn a_cross_drilled_drum_is_pushed_with_its_seam_beside_its_grazing_line() {
+    let at = Frame::new(Vec3::new(-2.0, 0.0, 1.0), Vec3::X, Vec3::Z).unwrap();
+    let tool = cylinder(&at, 0.3, 4.0, "hole").unwrap();
+    for lean in [0.0f64, 1e-3] {
+        // Over y = 0.3·sin a, by Simpson's rule: smooth up to where the two blocks meet.
+        let end = (lean * (0.91 / (0.09 * (1.0 - lean * lean))).sqrt()).acos();
+        let less = |a: f64| {
+            let (y, m) = (0.3 * a.sin(), 0.3 * a.cos());
+            let c = (1.0 - y * y).sqrt();
+            (4.0 * c * m + 2.0 * FAR * (m - c * lean)) * m
+        };
+        let (n, mut sum) = (1000, less(-end) + less(end));
+        for k in 1..n {
+            let weight = if k % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * less(end * (2.0 * k as f64 / n as f64 - 1.0));
+        }
+        let expected = pushed_volume(&[(1.0, 1.0, 2.0)], lean) - sum * 2.0 * end / (3.0 * n as f64);
+        for off in OFF {
+            let drum = cylinder(&frame(FRAC_PI_2 + off), 1.0, 2.0, "body").unwrap();
+            let body = difference(&drum, &tool).unwrap();
+            let what = format!("cross-drilled, lean {lean}, seam off {off}");
+            assert_swept(&body, &push(lean), expected, &what);
         }
     }
 }
