@@ -16,29 +16,38 @@ impl Brep {
     /// about the axis that is a loop by itself on that face, and no other edge holds a vertex of
     /// the loop. An inclined circle, a hole or a vertex held by another edge fixes its angle.
     pub(crate) fn band_turns_freely(&self, f: FaceId, frame: &Frame) -> bool {
-        let [lp] = self.face(f).loops[..] else {
-            return false;
-        };
+        self.stack_turns_freely(&[f], frame)
+    }
+
+    /// [`Brep::band_turns_freely`] for the bands `stack` turned as one by [`Brep::turn_seams`]:
+    /// a circle between two of them turns with both.
+    fn stack_turns_freely(&self, stack: &[FaceId], frame: &Frame) -> bool {
         let mut edges = HashSet::default();
         let mut vertices = HashSet::default();
-        for &c in &self.lp(lp).coedges {
-            let e = self.coedge(c).edge;
-            let edge = self.edge(e);
-            edges.insert(e);
-            vertices.extend([edge.start, edge.end]);
-            for &d in self.edge_uses(e) {
-                if self.coedge_face(d) == f {
-                    continue;
-                }
-                let Some(Curve::Circle(circle)) = &edge.curve else {
-                    return false;
-                };
-                let z = frame.z;
-                if self.lp(self.coedge(d).lp).coedges.len() != 1
-                    || z.cross(circle.frame.z).norm() > tol::ANGULAR
-                    || z.cross(circle.frame.origin - frame.origin).norm() > tol::LINEAR
-                {
-                    return false;
+        for &f in stack {
+            let [lp] = self.face(f).loops[..] else {
+                return false;
+            };
+            for &c in &self.lp(lp).coedges {
+                let e = self.coedge(c).edge;
+                let edge = self.edge(e);
+                edges.insert(e);
+                vertices.extend([edge.start, edge.end]);
+                for &d in self.edge_uses(e) {
+                    let g = self.coedge_face(d);
+                    if g == f {
+                        continue;
+                    }
+                    let Some(Curve::Circle(circle)) = &edge.curve else {
+                        return false;
+                    };
+                    let z = frame.z;
+                    if !(stack.contains(&g) || self.lp(self.coedge(d).lp).coedges.len() == 1)
+                        || z.cross(circle.frame.z).norm() > tol::ANGULAR
+                        || z.cross(circle.frame.origin - frame.origin).norm() > tol::LINEAR
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -107,15 +116,49 @@ impl Brep {
         true
     }
 
+    /// The bands about the axis of `frame` whose seams turn with face `f`'s: `f`, and each band
+    /// joined to one of them at a circle its seam ends on, as a chamfer is to its drum. `None`
+    /// where an edge or a hole fixes the angle of any.
+    pub(crate) fn turning_stack(&self, f: FaceId, frame: &Frame) -> Option<Vec<FaceId>> {
+        let mut stack = vec![f];
+        let mut next = 0;
+        while let Some(&f) = stack.get(next) {
+            next += 1;
+            for &lp in &self.face(f).loops {
+                for &c in &self.lp(lp).coedges {
+                    for &d in self.edge_uses(self.coedge(c).edge) {
+                        let g = self.coedge_face(d);
+                        if self.lp(self.coedge(d).lp).coedges.len() == 1 || stack.contains(&g) {
+                            continue;
+                        }
+                        let own = self.face(g).surface.band_frame()?;
+                        if own.z.cross(frame.z).norm() > tol::ANGULAR
+                            || frame.z.cross(own.origin - frame.origin).norm() > tol::LINEAR
+                        {
+                            return None;
+                        }
+                        stack.push(g);
+                    }
+                }
+            }
+        }
+        self.stack_turns_freely(&stack, frame).then_some(stack)
+    }
+
     /// Turn the seam of a full band about its axis, leaving the surface in its own frame.
     /// Each end is a pole or a whole circle that is a loop by itself on the adjoining face.
     /// The caller checks that no other edge holds any vertex of the loop.
     pub(crate) fn turn_seam(&mut self, f: FaceId, turn: &Transform, angle: f64) {
-        let lp = self.face(f).loops[0];
-        let edges: BTreeSet<_> = self
-            .lp(lp)
-            .coedges
+        self.turn_seams(&[(f, angle)], turn);
+    }
+
+    /// [`Brep::turn_seam`] for bands that share the circles their seams end on, each with the
+    /// angle `turn` is about its own axis: a band whose axis runs the other way turns by
+    /// the negative.
+    pub(crate) fn turn_seams(&mut self, stack: &[(FaceId, f64)], turn: &Transform) {
+        let edges: BTreeSet<_> = stack
             .iter()
+            .flat_map(|&(f, _)| &self.lp(self.face(f).loops[0]).coedges)
             .map(|&c| self.coedge(c).edge)
             .collect();
         let vertices: BTreeSet<_> = edges
@@ -135,7 +178,8 @@ impl Brep {
             *curve = curve.as_ref().map(|c| c.transformed(turn));
             for c in self.edge_uses(e).to_vec() {
                 let g = self.coedge_face(c);
-                let pc = if g == f {
+                let own = stack.iter().find(|&&(f, _)| f == g);
+                let pc = if let Some(&(_, angle)) = own {
                     self.coedge(c).pcurve.mapped(&|p| p + Vec2::new(angle, 0.0))
                 } else {
                     let p = self.vertex(self.coedge_start(c)).point;

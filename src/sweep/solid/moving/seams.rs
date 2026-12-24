@@ -7,6 +7,10 @@
 //! the body there has no vertex at. The band's seam is turned about its axis to where it grazes
 //! least at every such instant, as booleans turn a seam to meet another band's.
 //!
+//! Under a steady motion the grazing curves stay where they are on the body, and a seam so near
+//! one that the sheet swept from between them has no width to speak of is turned off it the same
+//! way before the body is cut ([`turned_off_steady`]).
+//!
 //! A whole sphere's axis is free too. Its rate is `n·W` for `W` its center's velocity, so it grazes
 //! along the great circle across `W`; where `W` lies across the axis, that circle runs through both
 //! poles, along the seam and the meridian half a turn from it, and the curve's place along the
@@ -19,7 +23,7 @@ use super::{
         iv::{D, Iv3},
         twist,
     },
-    Motion, held, stills,
+    Motion, Twist, cut, held, stills,
 };
 use crate::{
     geom::{Curve, Surface},
@@ -34,6 +38,9 @@ const ALONG: usize = 16;
 /// Turns of a band its seam may be turned to: whole fractions of a turn.
 const TURNS: usize = 64;
 
+/// The share of the speed along the normal at which a seam lies on a grazing curve to rounding.
+const ON: f64 = 1e-12;
+
 /// The body with each free band's seam that grazes along its whole length at an instant a span of
 /// `motion` starts or ends turned off it, or `None` where no seam does.
 pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
@@ -46,7 +53,7 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
     }
     let mut out: Option<Brep> = None;
     for f in body.face_ids() {
-        let Some(frame) = band_frame(&body.face(f).surface) else {
+        let Some(frame) = body.face(f).surface.band_frame() else {
             continue;
         };
         let Some(seam) = meridian(body, f, &frame) else {
@@ -75,7 +82,7 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
             }
             least
         };
-        if least(0.0) > 1e-12 {
+        if least(0.0) > ON {
             continue;
         }
         let angle = (1..TURNS)
@@ -88,15 +95,103 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
     out
 }
 
-/// The frame of a band about an axis, whose seam a turn about the axis moves.
-fn band_frame(s: &Surface) -> Option<Frame> {
-    match s {
-        Surface::Cylinder(c) => Some(c.frame),
-        Surface::Cone(c) => Some(c.frame),
-        Surface::Sphere(s) => Some(s.frame),
-        Surface::Torus(t) => Some(t.frame),
-        _ => None,
+/// The body with the seam of each free band that runs a hair beside a curve its face grazes along
+/// under the steady `twist` turned about its axis to where it grazes least, or `None` where no seam
+/// does. A seam on such a curve to rounding stays: the cut takes the seam for the curve. The bands a turn takes along with one, joined to it at the circles its seam
+/// ends on, are turned as one.
+///
+/// A whole ball grazes along the great circle across the way its center moves. Where its axis is
+/// outside the cone of [`CONE`] about that way, the circle may pass its poles at any distance, and
+/// the ball is turned about its center so that the circle is its equator.
+///
+/// Between a seam and a grazing curve close beside it lies a sliver of the face, and the arc of a
+/// rim across it sweeps a sheet between the paths of its two ends. Where the unit normal
+/// at the seam has the share `s` of the velocity along it, the curve is about `s` radians off, and
+/// on a band `r` from its axis the paths are `r·s²/2` apart where the motion is square to the
+/// axis. Paths that [`cut::ONE_PLACE`] does not tell apart would be two edges on one line.
+pub(in super::super) fn turned_off_steady(body: &Brep, twist: &Twist) -> Option<Brep> {
+    if let Some(Frame { origin: c, z, .. }) = whole_ball(body) {
+        let way = twist.at(c).unit()?;
+        if z.dot(way).abs() >= CONE {
+            return None;
+        }
+        return axis_turned(body, c, z, way);
     }
+    let mut out: Option<Brep> = None;
+    let mut seen: Vec<FaceId> = Vec::new();
+    for f in body.face_ids() {
+        if seen.contains(&f) {
+            continue;
+        }
+        let Some(frame) = body.face(f).surface.band_frame() else {
+            continue;
+        };
+        let Some(stack) = body.turning_stack(f, &frame) else {
+            continue;
+        };
+        seen.extend(&stack);
+        let seams: Vec<Vec<(Point3, Vec3)>> = stack
+            .iter()
+            .filter_map(|&g| Some(along(body, g, meridian(body, g, &frame)?)))
+            .filter(|pts| !pts.is_empty())
+            .collect();
+        // Each seam turned by `angle`: the share of the velocity along the normal at each point
+        // read along it.
+        let shares = |pts: &[(Point3, Vec3)], angle: f64| -> Vec<f64> {
+            let turn = Transform::rotation(frame.origin, frame.z, angle);
+            pts.iter()
+                .map(|&(p, n)| {
+                    let w = twist.at(turn.point(p));
+                    turn.vector(n).dot(w).abs() / w.norm().max(f64::MIN_POSITIVE)
+                })
+                .collect()
+        };
+        let beside = |angle: f64| {
+            seams.iter().any(|pts| {
+                let radius = pts
+                    .iter()
+                    .map(|&(p, _)| frame.z.cross(p - frame.origin).norm())
+                    .fold(f64::INFINITY, f64::min);
+                let shares = shares(pts, angle);
+                shares
+                    .iter()
+                    .all(|s| 0.5 * radius * s * s <= cut::ONE_PLACE)
+                    && shares.iter().any(|&s| s > ON)
+            })
+        };
+        if !beside(0.0) {
+            continue;
+        }
+        // A torus's seam round its tube crosses the grazing curves wherever it is turned, so a
+        // seam is judged by its mean share, and a stack by its worst seam.
+        let clear = |angle: f64| {
+            seams
+                .iter()
+                .map(|pts| shares(pts, angle).iter().sum::<f64>() / pts.len() as f64)
+                .fold(f64::INFINITY, f64::min)
+        };
+        // Half-steps, so that no curve a seam is turned off comes to lie on one of the evenly
+        // spaced points a rim is read at from its seam on.
+        let angle = (0..TURNS)
+            .map(|k| std::f64::consts::TAU * (k as f64 + 0.5) / TURNS as f64)
+            .max_by(|a, b| clear(*a).total_cmp(&clear(*b)))
+            .expect("a seam has turns to take");
+        // A band the motion all but carries along itself grazes nearly all over, wherever its seam
+        // is.
+        if beside(angle) {
+            continue;
+        }
+        let turns: Vec<(FaceId, f64)> = stack
+            .iter()
+            .filter_map(|&g| {
+                let own = body.face(g).surface.band_frame()?;
+                Some((g, angle.copysign(own.z.dot(frame.z))))
+            })
+            .collect();
+        out.get_or_insert_with(|| body.clone())
+            .turn_seams(&turns, &Transform::rotation(frame.origin, frame.z, angle));
+    }
+    out
 }
 
 /// The seam of face `f` that runs across the turns about the axis: an edge both of whose uses are
@@ -140,14 +235,7 @@ const WAYS: usize = 64;
 /// center's direction of motion over the motion. `None` where it is no such ball, or where the
 /// center moves no way on the whole.
 fn ball_turned(body: &Brep, motion: &Motion, stops: &[f64], size: f64) -> Option<Brep> {
-    let mut faces = body.face_ids();
-    let (Some(f), None) = (faces.next(), faces.next()) else {
-        return None;
-    };
-    let Surface::Sphere(sphere) = &body.face(f).surface else {
-        return None;
-    };
-    let (c, z) = (sphere.frame.origin, sphere.frame.z);
+    let Frame { origin: c, z, .. } = whole_ball(body)?;
     let across = stops.iter().any(|&tau| {
         let tw = motion.body_twist(tau);
         let speed = tw.omega.norm() * size + tw.v.norm();
@@ -160,12 +248,27 @@ fn ball_turned(body: &Brep, motion: &Motion, stops: &[f64], size: f64) -> Option
         .filter_map(|k| motion.body_twist(k as f64 / WAYS as f64).at(c).unit())
         .fold(Vec3::ZERO, |sum, w| sum + w)
         .unit()?;
+    axis_turned(body, c, z, way)
+}
+
+/// `body`, a whole ball about `c` with its axis along `z`, turned about `c` so its axis runs along
+/// the unit `way`; `None` where it does already.
+fn axis_turned(body: &Brep, c: Point3, z: Vec3, way: Vec3) -> Option<Brep> {
     let axis = z.cross(way);
     let angle = axis.norm().atan2(z.dot(way));
     let turn = Transform::rotation(c, axis.unit()?, angle);
     let mut b = body.clone();
     b.transform(&turn);
     Some(b)
+}
+
+/// The frame of `body` where it is one whole sphere: about its center, its poles on z.
+fn whole_ball(body: &Brep) -> Option<Frame> {
+    let only = body.face_ids().next()?;
+    match &body.face(only).surface {
+        Surface::Sphere(ball) if body.face_ids().count() == 1 => Some(ball.frame),
+        _ => None,
+    }
 }
 
 /// The least cosine between a ball's axis and the way its center moves, over a stretch of the
@@ -219,14 +322,8 @@ fn in_cone(motion: &Motion, c: Point3, axis: Vec3, (lo, hi): (f64, f64), depth: 
 /// whose axis already serves, or a motion whose twist has no bounds or leaves a stretch
 /// unproved.
 pub(super) fn ball_spans(body: &Brep, motion: &Motion) -> Option<Vec<((f64, f64), Brep)>> {
-    let mut faces = body.face_ids();
-    let (Some(f), None) = (faces.next(), faces.next()) else {
-        return None;
-    };
-    let Surface::Sphere(sphere) = &body.face(f).surface else {
-        return None;
-    };
-    let (c, z) = (sphere.frame.origin, sphere.frame.z);
+    let frame = whole_ball(body)?;
+    let (c, z) = (frame.origin, frame.z);
     let way = |t: f64| motion.body_twist(t).at(c).unit();
     let drawn = if z.dot(way(0.0)?) < 0.0 { -z } else { z };
     if in_cone(motion, c, drawn, (0.0, 1.0), HALVINGS) {
@@ -247,7 +344,7 @@ pub(super) fn ball_spans(body: &Brep, motion: &Motion) -> Option<Vec<((f64, f64)
             (hi, halved) = (0.5 * (lo + hi), halved + 1);
         };
         let cross = z.cross(axis);
-        let about = cross.unit().or_else(|| sphere.frame.x.unit())?;
+        let about = cross.unit().or_else(|| frame.x.unit())?;
         let turn = Transform::rotation(c, about, cross.norm().atan2(z.dot(axis)));
         let mut ball = body.clone();
         ball.transform(&turn);

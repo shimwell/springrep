@@ -92,6 +92,13 @@ the other patch when the predicted step leaves the first (#1005).
 At a tangent end shared by a cylinder and a spline patch, fitting
 the intersection keeps closely spaced points on the curved arm
 instead of swinging onto the other arm (#1016).
+`sweep::solid` sweeps a drum, a cone or a chamfered drum along a slide, a turn
+or a screw however close its seam lies to the line the motion grazes it along:
+the seam is turned off that line first, and where that sweep is refused the
+body is tried as it is drawn. It was refused from about 1e-10 mm to 3e-4 mm
+off. A pointed cone whose seam lay within about 0.01 radians of that line, and
+a ball grazed near its poles, could lose a sliver of the sweep, or all of it,
+without an error.
 
 An intersection walk stops at the slit of a spline wall that nearly
 closes, even when the slit is narrower than a step (#1017).

@@ -16,7 +16,7 @@ pub(super) use fit::fit_curve;
 pub(super) mod graph;
 mod region;
 pub(super) mod roots;
-mod seams;
+pub(super) mod seams;
 mod tails;
 #[cfg(test)]
 mod tests;

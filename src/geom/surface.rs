@@ -174,6 +174,18 @@ fn across(su: Vec3, sv: Vec3) -> Option<Vec3> {
 }
 
 impl Surface {
+    /// The frame of a band about an axis, whose seam a turn about the frame's z moves.
+    pub(crate) fn band_frame(&self) -> Option<Frame> {
+        let (Surface::Cylinder(Cylinder { frame, .. })
+        | Surface::Cone(Cone { frame, .. })
+        | Surface::Sphere(Sphere { frame, .. })
+        | Surface::Torus(Torus { frame, .. })) = self
+        else {
+            return None;
+        };
+        Some(*frame)
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Surface::Plane(_) => "plane",

@@ -52,6 +52,10 @@ pub(super) struct Cut {
     pub curves: Vec<Vec<usize>>,
 }
 
+/// How near a characteristic curve's end is to a vertex, or to an earlier split of an edge, to be
+/// that vertex.
+pub(super) const ONE_PLACE: f64 = 10.0 * tol::LINEAR;
+
 /// Samples along each coedge where the rate is looked for roots.
 const SAMPLES: usize = 64;
 
@@ -523,13 +527,13 @@ impl Places {
         let p = curve.eval(t);
         for v in [e.start, e.end] {
             let q = b.vertex(v).point;
-            if q.dist(p) <= 10.0 * tol::LINEAR {
+            if q.dist(p) <= ONE_PLACE {
                 return (v.index(), q);
             }
         }
         let list = self.splits.entry(edge).or_default();
         for &(_, vi) in list.iter() {
-            if self.pool[vi].dist(p) <= 10.0 * tol::LINEAR {
+            if self.pool[vi].dist(p) <= ONE_PLACE {
                 return (vi, self.pool[vi]);
             }
         }
@@ -743,8 +747,11 @@ fn closed_cuts(
                         });
                         match pole {
                             Some((v, q, at)) => {
+                                // It ends at the pole's own parameters, not where it came near
+                                // the seam: ended there, it would miss the pole's row and be
+                                // dropped as a loose end.
                                 span[k] = at;
-                                (v, q, uv)
+                                (v, q, closed.uv(run.branch, at).unwrap_or(uv))
                             }
                             None => {
                                 let (v, q) = places.on_boundary(b, f, p)?;

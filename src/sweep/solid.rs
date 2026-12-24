@@ -82,7 +82,25 @@ fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
     if body.solid(s).shells.len() != 1 {
         return Err(Error::Unsupported("a sweep of a solid with a void".into()));
     }
-    sweep(ctx, body, motion, feature, 0)
+    // A seam a hair beside a grazing curve is turned off it first: the solid is the same wherever
+    // its bands' seams are.
+    let turned = motion
+        .steady()
+        .and_then(|twist| moving::seams::turned_off_steady(body, &twist));
+    let Some(turned) = turned else {
+        return sweep(ctx, body, motion, feature, 0);
+    };
+    match sweep(ctx, &turned, motion, feature, 0) {
+        // The unions of a sweep in parts can be refused for one place of a seam and not for
+        // another, as where a push a millionth off square to a stepped shaft carries its shoulder
+        // through a slab a few tolerances thick. The body is then tried as it is drawn, so the
+        // turn makes no sweep refused that is not refused without it.
+        Err(e) if e != Error::Canceled => {
+            ctx.poll()?;
+            sweep(ctx, body, motion, feature, 0).map_err(crate::error::unless_canceled(e))
+        }
+        done => done,
+    }
 }
 
 /// Most halvings of a slide, a turn or a screw whose sweep in parts is refused.
