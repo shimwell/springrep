@@ -5,7 +5,7 @@
 use std::f64::consts::TAU;
 
 use super::domain::{Domain, Sampler, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::{Error, Result, geom::Surface, math::Vec2};
 
 /// How far apart, in mm along the surface, two parameter-plane images of one vertex may be and
@@ -130,7 +130,7 @@ impl Graph<'_> {
     ///
     /// Only beside a fold ([`folded`]): by a pole, the images of a point along the pole's circle
     /// are nodes of their own, which the curves into the point come to at angles of their own.
-    fn same_node(&self, a: Vec2, b: Vec2, vertex_tol: f64) -> bool {
+    fn same_node(&self, a: Vec2, b: Vec2, vertex_tol: f64, held_end: bool) -> bool {
         let gap = NODE_GAP.max(2.0 * vertex_tol);
         if self.metric(a, b) <= gap {
             return true;
@@ -147,7 +147,10 @@ impl Graph<'_> {
                 // NODE_GAP absorbs parameter noise, not an excursion
                 // between sheets. Use the vertex's own tolerance here.
                 Surface::Nurbs(n) => super::fold::within_vertex(n, a, b, vertex_tol),
-                _ => true,
+                // A rim can run beside a seam within tolerance. At an
+                // edge the face uses twice, keep the distant images
+                // separate unless the spline test above joins them.
+                _ => !held_end,
             }
     }
 }
@@ -389,9 +392,13 @@ pub(crate) fn split_sampled(
         .map(|lp| without_spikes(lp, &g, held))
         .filter(|lp| !lp.is_empty())
         .collect();
+    let mut held_ends = HashSet::default();
     let mut hs: Vec<Trim> = Vec::new();
     let mut twin: Vec<Option<usize>> = Vec::new();
     for tr in boundary.into_iter().flatten() {
+        if !matches!(surface, Surface::Nurbs(_)) && held(tr.piece) {
+            held_ends.extend([tr.v0, tr.v1]);
+        }
         hs.push(tr);
         twin.push(None);
     }
@@ -407,7 +414,7 @@ pub(crate) fn split_sampled(
     // Nodes: a vertex at one place in the parameter plane, or at one place on the surface.
     let (nodes, ends) = node_ids(
         hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
-        &|v, p, uv| g.same_node(p, uv, vertex_tol(v)),
+        &|v, p, uv| g.same_node(p, uv, vertex_tol(v), held_ends.contains(&v)),
     );
     let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
     let end: Vec<usize> = ends.iter().skip(1).step_by(2).copied().collect();
@@ -637,6 +644,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rim_and_a_seam_beside_it_keep_separate_nodes() {
+        use crate::{
+            geom::{Circle, Curve, Extrusion},
+            math::{Frame, Vec3},
+        };
+        let radius = 0.6;
+        let wall = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius,
+            }),
+            dir: Vec3::new(1., 0., 1e-6).unit().unwrap(),
+        }));
+        let g = Graph {
+            surface: &wall,
+            sigma: 1.,
+            scale: Vec2::new(radius, 1.),
+        };
+        // At π/2 the rim runs along −x. Going t farther round it
+        // and radius·t along the ruling leaves only radius·t²/2
+        // of radial separation, about 1.2e−8 mm.
+        let a = Vec2::new(PI / 2., 0.);
+        let at = |t| Vec2::new(a.x + t, radius * t);
+        let tol = crate::tol::LINEAR;
+        assert!(g.same_node(a, at(2e-4), tol, false));
+        assert!(!g.same_node(a, at(2e-4), tol, true));
+        assert!(g.same_node(a, at(1e-6), tol, true));
+    }
+
+    #[test]
     fn a_rational_fold_joins_nearby_images_but_not_separate_sheets() {
         use crate::{geom::NurbsSurface, math::Vec3};
         // S = (u/w + v, u²/w, 4e-5 u/w), w = 1 + u/10.
@@ -668,13 +705,14 @@ mod tests {
         for shift in [0.0, 4.0, -8.0] {
             let at = |u: f64| Vec2::new(u, shift - u / (1.0 + u / 10.0));
             for sign in [-1.0, 1.0] {
-                let joined = |t: f64| g.same_node(at(sign * t), at(-sign * t), crate::tol::LINEAR);
+                let joined =
+                    |t: f64| g.same_node(at(sign * t), at(-sign * t), crate::tol::LINEAR, false);
                 assert!(joined(1e-4));
                 assert!(!joined(1e-3));
             }
         }
         // Even the midpoint agrees after two full turns.
-        assert!(!g.same_node(Vec2::ZERO, Vec2::new(0.0, 8.0), crate::tol::LINEAR));
+        assert!(!g.same_node(Vec2::ZERO, Vec2::new(0.0, 8.0), crate::tol::LINEAR, false));
     }
 
     #[test]
@@ -704,7 +742,12 @@ mod tests {
             sigma: 1.0,
             scale: Vec2::new(1.0, 1.0),
         };
-        assert!(!g.same_node(Vec2::new(-t, t), Vec2::new(t, -t), crate::tol::LINEAR));
+        assert!(!g.same_node(
+            Vec2::new(-t, t),
+            Vec2::new(t, -t),
+            crate::tol::LINEAR,
+            false
+        ));
     }
 
     #[test]
@@ -731,13 +774,20 @@ mod tests {
             sigma: 1.,
             scale: Vec2::new(1., 1.),
         };
-        let joined = |t: f64| g.same_node(Vec2::new(t, -t), Vec2::new(-t, t), crate::tol::LINEAR);
+        let joined = |t: f64| {
+            g.same_node(
+                Vec2::new(t, -t),
+                Vec2::new(-t, t),
+                crate::tol::LINEAR,
+                false,
+            )
+        };
         assert!(!joined(1e-3));
         assert!(joined(1e-4));
         // At t=4e-4 the middle is 1.6e-7 below the ends. The
         // derivative along the segment bounds its length by 6.5e-7.
         assert!(!joined(4e-4));
-        assert!(g.same_node(Vec2::new(4e-4, -4e-4), Vec2::new(-4e-4, 4e-4), 1e-6));
+        assert!(g.same_node(Vec2::new(4e-4, -4e-4), Vec2::new(-4e-4, 4e-4), 1e-6, false));
     }
 
     // Nodes found through each vertex's own list are those a search of every node in order finds:

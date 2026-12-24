@@ -15,7 +15,7 @@ use crate::{
     measure,
     mesh::{
         Mesh, MeshOptions,
-        bvh::{Bvh, moved_box, on_triangle, ray_triangle, triangles},
+        bvh::{Bvh, line_crossing, moved_box, on_triangle, triangles},
         tessellate,
     },
     rays::{Rays, Region, Side},
@@ -188,31 +188,19 @@ impl Body {
         [0, 1, 2].map(|k| self.mesh.positions[t[k] as usize])
     }
 
-    /// Whether `p`, in this body's frame, lies inside its mesh: the parity of a ray's crossings,
-    /// taken along three directions and decided by two. `p` must lie well clear of the mesh.
+    /// Whether `p`, in this body's frame, lies inside its mesh: whether the ray from it along `x`
+    /// crosses the mesh an odd number of times. `p` must lie well clear of the mesh.
     fn holds(&self, p: Point3) -> bool {
-        const RAYS: [Vec3; 3] = [
-            Vec3::new(0.5773502691896258, 0.5773502691896258, 0.5773502691896258),
-            Vec3::new(-0.2672612419124244, 0.5345224838248488, 0.8017837257372732),
-            Vec3::new(0.8164965809277261, -0.4082482904638631, 0.4082482904638631),
-        ];
-        let reach = 2.0 * (self.bbox.max - self.bbox.min).norm() + 1.0;
-        let mut out = Vec::new();
-        let votes = RAYS
-            .iter()
-            .filter(|&&d| {
-                self.bvh.along(p, d, (0.0, reach), 0.0, &mut out);
-                let hits = out
-                    .iter()
-                    .filter(|&&i| {
-                        let [a, b, c] = self.triangle(i);
-                        ray_triangle(p, d, a, b, c).is_some_and(|s| s > 0.0)
-                    })
-                    .count();
-                hits % 2 == 1
-            })
-            .count();
-        votes >= 2
+        let mut near = Vec::new();
+        // The boxes are widened past any rounding in where the ray crosses a triangle, so that
+        // both triangles on a side it passes through are asked.
+        let ahead = (0.0, f64::INFINITY);
+        self.bvh.along(p, Vec3::X, ahead, tol::LINEAR, &mut near);
+        let crossed = near.iter().filter(|&&i| {
+            let seen = self.triangle(i).map(|q| q - p);
+            line_crossing(seen.map(|q| Vec3::new(q.y, q.z, q.x))).is_some_and(|x| x > 0.0)
+        });
+        crossed.count() % 2 == 1
     }
 }
 
@@ -781,17 +769,10 @@ impl Seen {
 
     /// Where the line across the plane at `(x, y)`, along the move, crosses the triangle.
     fn crossing(&self, x: f64, y: f64) -> Option<f64> {
-        let [p, q, r] = self.uv;
-        let (e1, e2) = ([q[0] - p[0], q[1] - p[1]], [r[0] - p[0], r[1] - p[1]]);
-        let det = e1[0] * e2[1] - e1[1] * e2[0];
-        if det.abs() <= 1e-300 {
-            return None;
-        }
-        let (dx, dy) = (x - p[0], y - p[1]);
-        let s = (dx * e2[1] - dy * e2[0]) / det;
-        let t = (e1[0] * dy - e1[1] * dx) / det;
-        (s >= 0.0 && t >= 0.0 && s + t <= 1.0)
-            .then(|| self.w[0] + s * (self.w[1] - self.w[0]) + t * (self.w[2] - self.w[0]))
+        line_crossing([0, 1, 2].map(|k| {
+            let [u, v] = self.uv[k];
+            Vec3::new(u - x, v - y, self.w[k])
+        }))
     }
 }
 
@@ -1052,7 +1033,7 @@ fn first_contact(
 /// Where the line across the plane at `(x, y)` runs inside the body the triangles `tris` of `s`
 /// bound: inside each solid between its crossings in pairs, and inside the body where inside any.
 /// A host's exit and its insert's entry fall at one place, which one list would cancel. `None`
-/// where a solid is crossed an odd number of times, through an edge or a corner.
+/// where a solid is crossed an odd number of times, which a closed mesh never is.
 fn stretches(s: &[Seen], tris: &[u32], x: f64, y: f64) -> Option<Vec<(f64, f64)>> {
     let mut ws: Vec<(u32, f64)> = tris
         .iter()
@@ -1062,7 +1043,6 @@ fn stretches(s: &[Seen], tris: &[u32], x: f64, y: f64) -> Option<Vec<(f64, f64)>
         })
         .collect();
     ws.sort_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
-    ws.dedup_by(|p, q| p.0 == q.0 && p.1 - q.1 <= 1e-9);
     let mut out: Vec<(f64, f64)> = Vec::new();
     for run in ws.chunk_by(|p, q| p.0 == q.0) {
         if !run.len().is_multiple_of(2) {
@@ -1476,6 +1456,137 @@ mod tests {
         }
     }
 
+    /// How `small` with its corner at `at` meets `host`, asked either way round.
+    fn either_way(host: &Body, small: &Body, at: [f64; 3]) -> [Overlap; 2] {
+        let at = moved(at[0], at[1], at[2]);
+        [
+            overlap(host, small, &at).unwrap(),
+            overlap(small, host, &at.inverse()).unwrap(),
+        ]
+    }
+
+    /// Whether each answer is `volume` shared, or none for 0.
+    fn all_share(got: [Overlap; 2], volume: f64) -> bool {
+        got.iter().all(|o| match o {
+            Overlap::Shared(v) => volume > 0.0 && (v - volume).abs() < 1e-9,
+            o => volume == 0.0 && *o == Overlap::Apart,
+        })
+    }
+
+    /// Every whole-millimetre place from `lo` to `hi`.
+    fn places(lo: [i32; 3], hi: [i32; 3]) -> impl Iterator<Item = [f64; 3]> {
+        (lo[0]..=hi[0]).flat_map(move |x| {
+            (lo[1]..=hi[1])
+                .flat_map(move |y| (lo[2]..=hi[2]).map(move |z| [x, y, z].map(f64::from)))
+        })
+    }
+
+    #[test]
+    fn a_block_whole_inside_a_cube_is_held_at_every_millimetre() {
+        // A 4 × 5 × 6 mm block at least 1 mm inside a 20 mm cube on every side shares its 120 mm³.
+        // From many of these places a straight line out runs through an edge, a corner or the side
+        // two of the cube's triangles share: from (5, 5, 5), along (1, 1, 1) and (−1, 2, 3).
+        let cube = block([0.0; 3], [20.0; 3]);
+        let small = block([0.0; 3], [4.0, 5.0, 6.0]);
+        for at in places([1; 3], [15, 14, 13]) {
+            let got = either_way(&cube, &small, at);
+            assert!(all_share(got, 120.0), "{got:?} at {at:?}");
+        }
+        for z in [5.0, 5.001, 6.0] {
+            let Meeting::Shared(v) = meeting(&cube, &small, &moved(5.0, 5.0, z)).unwrap() else {
+                panic!("a held block read as clear at z = {z}");
+            };
+            assert!((v - 120.0).abs() < 1e-9, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_way_out_through_a_corner_an_edge_or_a_diagonal_counts_as_one() {
+        // A 1 mm block with a corner at the middle of a 20 mm cube, which holds it, and of the
+        // same cube with an 8 mm void round its middle, which does not. Each cube is turned until
+        // the line from the middle to one of its corners, to a point of one of its edges or of a
+        // face's diagonal runs along each axis either way and along three slanting directions.
+        let cube = solid([-10.0; 3], [10.0; 3]);
+        let hollow = boolean::difference(&cube, &solid([-4.0; 3], [4.0; 3])).unwrap();
+        let hosts = [
+            (Body::new(cube).unwrap(), 1.0),
+            (Body::new(hollow).unwrap(), 0.0),
+        ];
+        let small = block([0.0; 3], [1.0; 3]);
+        let corner = small.points()[0];
+        let ways = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            -Vec3::X,
+            -Vec3::Y,
+            -Vec3::Z,
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(-1.0, 2.0, 3.0),
+            Vec3::new(2.0, -1.0, 1.0),
+        ];
+        for sign in places([-1; 3], [1; 3]).filter(|s| s.iter().all(|&x| x != 0.0)) {
+            for to in [[10.0, 10.0, 10.0], [10.0, 10.0, 3.0], [10.0, 4.0, 4.0]] {
+                let to = Vec3::new(sign[0] * to[0], sign[1] * to[1], sign[2] * to[2]);
+                for way in ways {
+                    let axis = to.cross(way);
+                    let turn = axis.norm().atan2(to.dot(way));
+                    let turn =
+                        Transform::rotation(Vec3::ZERO, axis.unit().unwrap_or(Vec3::Z), turn);
+                    for (host, volume) in &hosts {
+                        let at = (Vec3::ZERO - corner).to_array();
+                        let got = either_way(&host.moved(&turn), &small, at);
+                        assert!(all_share(got, *volume), "{got:?}, {to:?} along {way:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_in_a_void_is_apart_and_one_in_the_wall_round_it_is_held() {
+        // A 20 mm cube with a void from 5 to 15 mm along each axis. A 4 × 5 × 6 mm block at least
+        // 1 mm clear of the void's walls inside it is apart from the cube, and a 2 mm cube 1 mm
+        // clear of both skins of the 5 mm floor under the void shares its 8 mm³.
+        let void = solid([5.0; 3], [15.0; 3]);
+        let host = boolean::difference(&solid([0.0; 3], [20.0; 3]), &void).unwrap();
+        let host = Body::new(host).unwrap();
+        let small = block([0.0; 3], [4.0, 5.0, 6.0]);
+        for at in places([6; 3], [10, 9, 8]) {
+            let got = either_way(&host, &small, at);
+            assert!(all_share(got, 0.0), "{got:?} at {at:?}");
+        }
+        let small = block([0.0; 3], [2.0; 3]);
+        for at in places([1; 3], [17, 17, 2]) {
+            let got = either_way(&host, &small, at);
+            assert!(all_share(got, 8.0), "{got:?} at {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_is_held_by_any_solid_of_a_body_and_not_between_them() {
+        // Two 20 × 20 mm blocks 4 mm apart along x, as two bodies joined and as one block cut in
+        // two: a 2 mm cube 1 mm clear of all their faces lies in one of them or between them.
+        let (left, right) = ([0.0; 3], [24.0, 0.0, 0.0]);
+        let joined = Body::joined(&[&block(left, [20.0; 3]), &block(right, [44.0, 20.0, 20.0])]);
+        let cut = boolean::difference(
+            &solid(left, [44.0, 20.0, 20.0]),
+            &solid([20.0, -1.0, -1.0], [24.0, 21.0, 21.0]),
+        );
+        let small = block([0.0; 3], [2.0; 3]);
+        for host in [joined, Body::new(cut.unwrap()).unwrap()] {
+            for at in places([1; 3], [41, 17, 17]) {
+                let volume = match at[0] {
+                    21.0 => 0.0,
+                    x if (18.0..25.0).contains(&x) => continue,
+                    _ => 8.0,
+                };
+                let got = either_way(&host, &small, at);
+                assert!(all_share(got, volume), "{got:?} at {at:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_block_in_a_notch_inside_its_box_but_clear_of_it_is_apart() {
         // An L of two blocks with its 5 × 5 notch open at a corner: a 2 mm cube 1.5 mm into the
@@ -1523,6 +1634,35 @@ mod tests {
         assert!(hit < 1e-6, "{hit}");
         let tilted = Vec3::new(0.05, 0.0, 1.0);
         assert!(swept_contact(&shaft, &plate, tilted, &Sweep::default()).is_some_and(|t| t < 1e-6));
+    }
+
+    #[test]
+    fn a_swept_pin_meets_a_wall_whatever_edge_lies_behind_it() {
+        // A pin 0.1 mm square rising to a wall 4 mm above it. Behind the wall a tooth reaches in
+        // from one side, and its edge touches the one line the pin's only cell is judged by, 0.5618
+        // of the way across: a tooth the pin never comes to does not hide the wall.
+        let pin = block([0.0, 0.0, -2.0], [0.1, 0.1, 0.0]);
+        let tip = (0.5 + 0.0618) * 0.1;
+        let upright = Frame::new(Vec3::new(0.0, 3.0, 0.0), -Vec3::Y, Vec3::X).unwrap();
+        for side in [1.0, -1.0] {
+            let mut outline = [
+                [-3.0 * side, 4.0],
+                [5.0 * side, 4.0],
+                [5.0 * side, 9.0],
+                [4.0 * side, 9.0],
+                [tip, 7.0],
+                [4.0 * side, 5.0],
+                [-3.0 * side, 5.0],
+            ]
+            .map(|[x, z]| Vec2::new(x, z));
+            if side < 0.0 {
+                outline.reverse();
+            }
+            let outline = Profile::polygon(&outline, &["a", "b", "c", "d", "e", "f", "g"]);
+            let wall = Body::new(extrude(&outline, &upright, 6.0, "w").unwrap()).unwrap();
+            let t = swept_contact(&pin, &wall, Vec3::Z, &Sweep::default());
+            assert!(t.is_some_and(|t| (t - 4.0).abs() < 1e-9), "{t:?}");
+        }
     }
 
     #[test]

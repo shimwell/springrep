@@ -7,8 +7,15 @@ from different angles, whose parameters follow each other by a Möbius
 map, and no longer widens the guard of a projected trim past its ends
 where the trim's parameter runs unevenly across the face (#1039).
 
+Uniting a thin pushed ring with a stepped shaft keeps the seam and
+rim of the inner wall separate where they nearly touch (#1041).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
+
+Short steps along a spline edge on a cylinder, or another surface with an axis,
+skip the exact angle test, as those along a line or a conic do. Drilling 36
+cross holes in a rod takes about 60% of the work (#1033).
 
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
@@ -18,6 +25,11 @@ patch in either operand order (#1022).
 
 Fitting a cylinder cut can follow the curved branch when the first
 point lies just beyond a saddle on a spline patch (#1026).
+
+`overlap` and `meeting` find a solid whole inside another wherever it lies. A
+ray out through an edge or a corner of the outer one's mesh was counted twice, so
+some were called apart, and some in a void were called held. For the same reason
+`swept_contact` could pass over a wall when its ray touched an edge (#1024).
 
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
@@ -255,6 +267,11 @@ so the ruled rims can be written to STEP (#913).
 Meshing a long thread is faster. Each step along a spline edge on a cylinder,
 or another surface with an axis, read all of the edge's control points, so the
 time grew with the square of the number of turns (#936).
+
+Writing a STEP file works out each pcurve on an open spline face once, not up to
+three times, and a finer fit of one keeps the points it has. A threaded rod takes
+about a third of the work. The last digits of a fitted pcurve, and of a spline
+face's net, which is cut to its pcurves, can change (#1020).
 
 ## 2.6.1
 

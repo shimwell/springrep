@@ -1177,6 +1177,40 @@ impl Brep {
         }
     }
 
+    /// Puts a point into a walk of [`Brep::coedge_uvs`] along coedge `c`: from two points next to
+    /// each other in it, in the coedge's own direction, and an edge parameter between theirs, the
+    /// point a walk through all three gives there. It gives none where that walk would leave the
+    /// edge by more than its tolerance, where it looks for the track it lost, or would not come
+    /// to the second point as the first walk did. `None` where a walk is more than its steps: on a
+    /// surface with a period, where a step may skip a turn, and where its first point, `start`,
+    /// lies on a fold, which it goes back to.
+    pub(crate) fn uv_between(
+        &self,
+        c: CoedgeId,
+        start: Vec2,
+    ) -> Option<impl Fn([pcurve::UvAt; 2], f64) -> Option<Vec2> + '_> {
+        let co = self.coedge(c);
+        let surface = &self.face(self.coedge_face(c)).surface;
+        let curve = self.edge(co.edge).curve.as_ref()?;
+        if !matches!(co.pcurve, PCurve::Projected { .. })
+            || surface.u_period().is_some()
+            || surface.v_period().is_some()
+            || !pcurve::off_fold(surface, start)
+        {
+            return None;
+        }
+        let held = self.edge_tolerance(co.edge).max(tol::LINEAR);
+        let follow = |ts, uv| pcurve::follow(surface, curve, ts, uv, &|_| 0.0);
+        Some(move |[(t0, from), (t1, to)]: [pcurve::UvAt; 2], t: f64| {
+            let uv = follow((t0, t), from);
+            let on = |t, uv: Vec2| surface.eval(uv.x, uv.y).dist(curve.eval(t)) <= held;
+            // Two walks settle on one point of the surface, but where its rates nearly run together
+            // their parameters there differ by up to about 1e-10.
+            let met = |foot: Vec2| foot.dist(to) <= 1e-9 * (1.0 + to.norm());
+            (on(t, uv) && on(t1, to) && met(follow((t, t1), uv))).then_some(uv)
+        })
+    }
+
     /// Which way `u` turns, by half a period, where a coedge of face `f` passes through the pole of
     /// its sphere or surface of revolution that the parameters `at` lie beside; 0 on other
     /// surfaces. The face's loops, running with it on their left, cover the pole's line in the
@@ -1586,6 +1620,88 @@ mod tests {
         let leave = b.coedge_uvs(cs[0], &[range(cs[0]).0, range(cs[0]).1])[0];
         assert!(arrive.dist(leave) <= 1e-9, "{arrive:?} to {leave:?}");
         assert!(leave.dist(seeds[0]) <= 1e-9, "{leave:?}");
+    }
+
+    // The sheet x = u², y = v over −1 ≤ u ≤ 3 folds along u = 0 onto itself, so u and −u
+    // give one point. A point put into a walk is the one a walk over all three gives. None is put
+    // in where the walk's next point is on the other half, where the edge leaves the sheet, on an
+    // edge that starts on the fold, or on a surface with a period.
+    #[test]
+    fn a_point_put_into_a_walk_is_the_walks_or_none() {
+        use crate::geom::{Line, NurbsCurve, NurbsSurface};
+        let net = [1.0, -3.0, 9.0]
+            .into_iter()
+            .flat_map(|x| [0.0, 1.0].map(|y| Vec3::new(x, y, 0.0)))
+            .collect();
+        let knots = (
+            vec![-1.0, -1.0, -1.0, 3.0, 3.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let sheet = NurbsSurface::new((2, 1), knots, (3, 2), net, None).unwrap();
+        let sheet = Surface::Nurbs(Box::new(sheet));
+        let edge = |s: &Surface, from: Vec3, to: Vec3, seed: Vec2| {
+            let mut b = Brep::new();
+            let f = b.add_face(s.clone(), false, std::iter::empty());
+            let (p, q) = (b.add_vertex(from), b.add_vertex(to));
+            let line = Line {
+                origin: from,
+                dir: to - from,
+            };
+            let edge = b.add_edge(Curve::Line(line), (0.0, 1.0), p, q);
+            let pcurve = PCurve::Projected { seed };
+            let lp = b.add_loop(
+                f,
+                vec![CoedgeSpec {
+                    edge,
+                    reversed: false,
+                    pcurve,
+                }],
+            );
+            let c = b.lp(lp).coedges[0];
+            (b, c)
+        };
+        let (from, to) = (Vec3::new(0.04, 0.1, 0.0), Vec3::new(0.81, 0.9, 0.0));
+        for u in [0.2, -0.2] {
+            let (b, c) = edge(&sheet, from, to, Vec2::new(u, 0.1));
+            let ts = [0.0, 0.25, 0.375, 0.5, 1.0];
+            let walk = b.coedge_uvs(c, &ts);
+            assert!(walk.iter().all(|p| p.x * u > 0.0), "{walk:?}");
+            let between = b.uv_between(c, walk[0]).unwrap();
+            for k in 1..4 {
+                let ends = [k - 1, k + 1].map(|i| (ts[i], walk[i]));
+                let p = between(ends, ts[k]).unwrap();
+                assert!(p.dist(walk[k]) <= 1e-12, "{p:?}, walked {:?}", walk[k]);
+                let (t, q) = ends[1];
+                let other = (t, Vec2::new(-q.x, q.y));
+                assert_eq!(between([ends[0], other], ts[k]), None);
+            }
+        }
+        // A line 1e-5 off the sheet.
+        let up = Vec3::Z * 1e-5;
+        let (b, c) = edge(&sheet, from + up, to + up, Vec2::new(0.2, 0.1));
+        let ends = b.coedge_uvs(c, &[0.0, 1.0]);
+        let ends = [(0.0, ends[0]), (1.0, ends[1])];
+        assert_eq!(b.uv_between(c, ends[0].1).unwrap()(ends, 0.5), None);
+        // On the sheet up to its middle and off it from there to its end, where a walk that comes
+        // from a point on the sheet looks for its track.
+        let (mut b, c) = edge(&sheet, from, to, Vec2::new(0.2, 0.1));
+        let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let bent =
+            NurbsCurve::new(1, knots, vec![from, from.lerp(to, 0.5), to + up], None).unwrap();
+        b.edges[0].curve = Some(Curve::Nurbs(Box::new(bent)));
+        let ends = b.coedge_uvs(c, &[0.0, 1.0]);
+        let ends = [(0.0, ends[0]), (1.0, ends[1])];
+        assert_eq!(b.uv_between(c, ends[0].1).unwrap()(ends, 0.5), None);
+
+        // On the fold is where the walk starts, wherever its seed lies.
+        let (b, c) = edge(&sheet, Vec3::ZERO, to, Vec2::new(0.2, 0.0));
+        assert!(b.uv_between(c, Vec2::ZERO).is_none());
+        let rod = Surface::Cylinder(crate::geom::Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        });
+        let (b, c) = edge(&rod, Vec3::X, Vec3::X + Vec3::Z, Vec2::ZERO);
+        assert!(b.uv_between(c, Vec2::ZERO).is_none());
     }
 
     #[test]
@@ -2035,8 +2151,39 @@ mod tests {
         }
     }
 
-    /// Following the same turn of a thread's edge works out the distances of the same control
-    /// points, however many turns the edge goes on for.
+    /// The rim of a hole across a rod is a spline on both cylinders, in two edges as the hole's seam
+    /// cuts it. Short steps along them take no exact angle test, but for one that may close the
+    /// spline, and every image is on the rim.
+    #[test]
+    fn short_steps_along_the_rim_of_a_cross_hole_take_no_angle_test() {
+        let rod = primitive::cylinder(&Frame::WORLD, 20.0, 40.0, "rod").unwrap();
+        let across = Frame::new(Point3::new(15.0, 0.0, 20.0), Vec3::X, Vec3::Z).unwrap();
+        let hole = primitive::cylinder(&across, 1.5, 10.0, "hole").unwrap();
+        let drilled = crate::boolean::difference(&rod, &hole).unwrap();
+        let mut rims = 0;
+        for c in drilled.coedge_ids() {
+            let edge = drilled.edge(drilled.coedge(c).edge);
+            let Some(curve @ (Curve::BSpline(_) | Curve::Intersection(_))) = &edge.curve else {
+                continue;
+            };
+            let (t0, t1) = edge.range;
+            let ts: Vec<f64> = (0..=64).map(|k| t0 + (t1 - t0) * k as f64 / 64.0).collect();
+            let before = pcurve::azimuth_lifts();
+            let uvs = drilled.coedge_uvs_at(c, &ts);
+            let tests = pcurve::azimuth_lifts() - before;
+            assert!(tests <= 1, "{tests} exact angle tests in 64 steps");
+            let surface = &drilled.face(drilled.coedge_face(c)).surface;
+            for (&t, uv) in ts.iter().zip(&uvs) {
+                assert!(surface.eval(uv.x, uv.y).dist(curve.eval(t)) <= tol::LINEAR);
+            }
+            assert!(uvs.windows(2).all(|w| (w[1].x - w[0].x).abs() <= 0.2));
+            rims += 1;
+        }
+        assert_eq!(rims, 4);
+    }
+
+    /// Following the same turn of a thread's edge reads the same control points, however many turns
+    /// the edge goes on for.
     #[test]
     fn a_step_along_a_helix_costs_the_same_however_long_the_helix() {
         use crate::geom::{BSpline, Cylinder};
