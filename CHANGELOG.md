@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Imprinting again pairs two rational spline faces of one cylinder written
+from different angles, whose parameters follow each other by a Möbius
+map, and no longer widens the guard of a projected trim past its ends
+where the trim's parameter runs unevenly across the face (#1039).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 

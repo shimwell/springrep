@@ -24,7 +24,7 @@ mod bound;
 mod form;
 mod sweep;
 
-use super::super::domain::{Domain, Trim, UvMap};
+use super::super::domain::{Domain, Trim, UvMap, segment_distance};
 use crate::{
     Result,
     ctx::Ctx,
@@ -719,6 +719,13 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
     let Some((sa, sb, map, window)) = alike(a, own, b, (sa, sb, map, window)) else {
         return false;
     };
+    // Two rational spline surfaces may be one surface whose parameters follow each other by a
+    // Möbius map rather than an affine one, as two rational arcs of one circle from other angles
+    // do. Their splits' twins are then moved to their feet, and each pair of patches is put in
+    // one standard form before it is compared.
+    let moebius = matches!(a, Surface::Nurbs(_))
+        && matches!(b, Surface::Nurbs(_))
+        && (!uniform(&sa.net) || !uniform(&sb.net));
     // `b`'s window, cut to its domain, and `a`'s window cut to what that maps back from.
     let (b_lo, b_hi) = image(map, window);
     let mut a_win = [(0.0, 0.0); 2];
@@ -749,9 +756,16 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
             a_win[i],
         )
     };
-    let (Some(su), Some(sv)) = (split(0), split(1)) else {
+    let (Some(mut su), Some(mut sv)) = (split(0), split(1)) else {
         return false;
     };
+    if moebius {
+        for (i, splits) in [(0, &mut su), (1, &mut sv)] {
+            let across = 0.5 * (a_win[1 - i].0 + a_win[1 - i].1);
+            let domains = (sa.domain(i), sb.domain(map.ax[i].0));
+            meet(a, b, map, i, across, domains, splits);
+        }
+    }
     let (Some((pa, steps_a)), Some((pb, steps_b))) =
         (sa.patches(&cuts(&su, true), &cuts(&sv, true)), {
             // `b`'s own splits by its own parameter.
@@ -794,7 +808,14 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
             let shape = [sa.deg[0] + 1, sa.deg[1] + 1];
             let (anet, ra) = raised(anet.clone(), shape, len);
             let (bnet, rb) = raised(turned, len, shape);
-            let steps = steps_a.max(steps_b) + ra.max(rb);
+            let mut steps = steps_a.max(steps_b) + ra.max(rb);
+            let (anet, bnet) = if moebius {
+                let full = [shape[0].max(len[0]), shape[1].max(len[1])];
+                steps += STANDARD_STEPS;
+                (standard(anet, full), standard(bnet, full))
+            } else {
+                (anet, bnet)
+            };
             let d = gap(&anet, &bnet, steps);
             if d.is_nan() || d > tol::LINEAR {
                 return false;
@@ -802,6 +823,118 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
         }
     }
     true
+}
+
+/// Whether every weight of `net` is its first: a polynomial net, or one scaled as a whole.
+fn uniform(net: &[H]) -> bool {
+    net.iter().all(|h| h[3] == net[0][3])
+}
+
+/// `x` along parameter `i` and `y` along the other, as parameters.
+fn along(i: usize, x: f64, y: f64) -> Vec2 {
+    if i == 0 {
+        Vec2::new(x, y)
+    } else {
+        Vec2::new(y, x)
+    }
+}
+
+/// The period of `s` along parameter `i`, if it is closed that way.
+fn period(s: &Surface, i: usize) -> Option<f64> {
+    if i == 0 { s.u_period() } else { s.v_period() }
+}
+
+/// `x` moved by whole periods to the nearest to `guess`.
+fn nearest_turn(x: f64, guess: f64, period: Option<f64>) -> f64 {
+    period.map_or(x, |p| x + p * ((guess - x) / p).round())
+}
+
+/// The parameters of the foot of `p` on `s`, searched for from `hint`, where it lies within
+/// [`tol_of`] of `p`.
+fn foot_near(s: &Surface, p: Point3, hint: Vec2) -> Option<Vec2> {
+    let (uv, q, _) = s.project_near_at(p, hint);
+    (p.dist(q) <= tol_of(p)).then_some(uv)
+}
+
+/// Moves each twin of `splits` along `a`'s parameter `i` that the map only guessed, one not a
+/// knot or domain end of its own surface, to the foot on that surface of the other surface's
+/// point at the split, the other parameter at `across` of `a`'s, held to the forms' `domains`:
+/// where the two parameters do not follow each other by an affine map, each pair of patches
+/// then begins and ends at the same points. Leaves the splits as they were where a foot is not
+/// found or they would leave their order.
+fn meet(
+    a: &Surface,
+    b: &Surface,
+    map: Map,
+    i: usize,
+    across: f64,
+    (da, db): ((f64, f64), (f64, f64)),
+    splits: &mut [Split],
+) {
+    let j = map.ax[i].0;
+    let b_across = map.b_of(1 - i, across);
+    let mut moved = splits.to_vec();
+    for s in &mut moved {
+        if !s.b_own {
+            let at = along(i, s.a, across);
+            let Some(uv) = foot_near(b, a.eval(at.x, at.y), along(j, s.b, b_across)) else {
+                return;
+            };
+            s.b = nearest_turn(get(uv, j), s.b, period(b, j)).clamp(db.0, db.1);
+        } else if !s.a_own {
+            let at = along(j, s.b, b_across);
+            let Some(uv) = foot_near(a, b.eval(at.x, at.y), along(i, s.a, across)) else {
+                return;
+            };
+            s.a = nearest_turn(get(uv, i), s.a, period(a, i)).clamp(da.0, da.1);
+        }
+    }
+    let rising = map.rising(i);
+    let ordered = moved.windows(2).all(|w| {
+        w[0].a < w[1].a
+            && if rising {
+                w[0].b < w[1].b
+            } else {
+                w[0].b > w[1].b
+            }
+    });
+    if ordered {
+        splits.copy_from_slice(&moved);
+    }
+}
+
+/// The rounded steps [`standard`] adds to a net: its factors, and the products by them.
+const STANDARD_STEPS: usize = 2;
+
+/// The rational Bézier patch `net`, `shape` control points along each parameter and rows along
+/// the first, with each parameter moved by the Möbius map that keeps its ends and makes the
+/// weights at three corners one: each homogeneous control point times `λ ρ^r σ^c` (Piegl and
+/// Tiller, *The NURBS Book*, 2nd ed., §6.1). Such a map changes where a parameter lands on the
+/// patch but not its points, so two patches of one surface whose parameters differ by such maps
+/// come out the same, and [`gap`] can compare them. A net with a weight that is not positive is
+/// left as it is, for [`gap`] to refuse.
+fn standard(net: Vec<H>, shape: [usize; 2]) -> Vec<H> {
+    let [rows, cols] = shape;
+    let w = |r: usize, c: usize| net[r * cols + c][3];
+    let (w00, wr, wc) = (w(0, 0), w(rows - 1, 0), w(0, cols - 1));
+    if !(w00 > 0.0 && wr > 0.0 && wc > 0.0) {
+        return net;
+    }
+    let ratio = |end: f64, n: usize| {
+        if n > 1 {
+            (w00 / end).powf(1.0 / (n - 1) as f64)
+        } else {
+            1.0
+        }
+    };
+    let (rho, sigma) = (ratio(wr, rows), ratio(wc, cols));
+    net.iter()
+        .enumerate()
+        .map(|(k, h)| {
+            let f = rho.powi((k / cols) as i32) * sigma.powi((k % cols) as i32) / w00;
+            h.map(|x| x * f)
+        })
+        .collect()
 }
 
 /// Whether the curve form `a` over `a_win`, which holds the face's own part `face`, lies within
@@ -1097,7 +1230,12 @@ fn spline_guards(sp: &crate::geom::BSpline, tr: &Trim, size: f64, out: &mut Vec<
 }
 
 /// The guard of one chord of a projected trim, from `a` at its parameter `ta` to `b` at `tb`:
-/// halved where the trim stands off its middle by more than an eighth of its length.
+/// halved where the trim's middle lies farther than an eighth of the chord's length from the
+/// chord's middle. Once it lies nearer, its distance from the chord is nearly all of how far
+/// the trim bulges off it (fifteen sixteenths of it at least, were the bulge a parabola), and
+/// four times that holds the trim. How far the middle lies along the chord only says the trim's
+/// parameter runs unevenly across it, as one face's arc projected onto another face's spline
+/// does, and widens nothing; past the depth allowed, the whole distance is taken.
 fn band(
     s: &Surface,
     tr: &Trim,
@@ -1116,7 +1254,12 @@ fn band(
         return;
     }
     let e = 64.0 * f64::EPSILON * (1.0 + mid.norm());
-    out.push(Guard::Seg(a, b, 4.0 * dev + e));
+    let off = if dev * 8.0 > a.dist(b) {
+        dev
+    } else {
+        segment_distance(m, a, b)
+    };
+    out.push(Guard::Seg(a, b, 4.0 * off + e));
 }
 
 /// Whether the face lies on `b`, by halving its Bézier patches over the window until each is
@@ -1976,5 +2119,107 @@ mod tests {
             window,
             &revolution(backwards(&c))
         ));
+    }
+
+    /// `n` quarter turns of the cylinder of radius `r` about z from the angle `start`, over
+    /// heights `0..h`: along u one rational quadratic arc for each quarter turn, a knot every
+    /// `π/2`, each with its middle control point where the arc's end tangents meet and weighted
+    /// `1/√2`, and a line along v, as a cylinder converted to a spline is written.
+    fn quarters(r: f64, h: f64, start: f64, n: usize) -> Parts {
+        let at = |reach: f64, angle: f64, z: f64| {
+            Point3::new(reach * angle.cos(), reach * angle.sin(), z)
+        };
+        let corner = r * std::f64::consts::SQRT_2;
+        let rows: Vec<(f64, f64, f64)> = (0..=2 * n)
+            .map(|k| {
+                let angle = start + k as f64 * FRAC_PI_2 / 2.0;
+                if k % 2 == 0 {
+                    (r, angle, 1.0)
+                } else {
+                    (corner, angle, FRAC_1_SQRT_2)
+                }
+            })
+            .collect();
+        let mut ku = vec![0.0; 3];
+        for k in 1..n {
+            ku.extend([k as f64 * FRAC_PI_2; 2]);
+        }
+        ku.extend([n as f64 * FRAC_PI_2; 3]);
+        Parts {
+            deg: (2, 1),
+            ku,
+            kv: vec![0.0, 0.0, h, h],
+            n: (2 * n + 1, 2),
+            ctrl: rows
+                .iter()
+                .flat_map(|&(reach, angle, _)| [at(reach, angle, 0.0), at(reach, angle, h)])
+                .collect(),
+            w: rows.iter().flat_map(|&(_, _, w)| [w, w]).collect(),
+        }
+    }
+
+    #[test]
+    fn quarter_turns_of_one_cylinder_from_other_angles_are_proven_where_they_overlap() {
+        // Two quarter turns of one cylinder, the second from 45 degrees: they overlap from 45 to
+        // 90 degrees, the second half of the first and the first half of the second. Their
+        // parameters there are related by a Möbius map, not an affine one: the first's u at
+        // 3π/8 is at 68.4 degrees on the cylinder, the second's u at π/8 at 66.6.
+        let (a, b) = (
+            quarters(5.0, 10.0, 0.0, 1),
+            quarters(5.0, 10.0, FRAC_PI_2 / 2.0, 1),
+        );
+        let (sa, sb) = (a.surface(), b.surface());
+        let half = FRAC_PI_2 / 2.0;
+        for (face, other) in [
+            // The whole overlap from each side.
+            (
+                rect(&sa, Vec2::new(half, 0.0), Vec2::new(FRAC_PI_2, 10.0)),
+                &sb,
+            ),
+            (rect(&sb, Vec2::new(0.0, 0.0), Vec2::new(half, 10.0)), &sa),
+            // A face inside it whose ends are neither knots nor middles of either.
+            (rect(&sa, Vec2::new(0.9, 2.0), Vec2::new(1.4, 7.0)), &sb),
+            (rect(&sb, Vec2::new(0.1, 2.0), Vec2::new(0.6, 7.0)), &sa),
+        ] {
+            assert!(exact(&face, other));
+            assert_eq!(on(&face, other), Verdict::On);
+        }
+        // From -45 degrees instead, overlapping the first's first half, where the Möbius map
+        // bends the other way.
+        let c = quarters(5.0, 10.0, -FRAC_PI_2 / 2.0, 1).surface();
+        for (face, other) in [
+            (rect(&sa, Vec2::new(0.0, 0.0), Vec2::new(half, 10.0)), &c),
+            (
+                rect(&c, Vec2::new(half, 0.0), Vec2::new(FRAC_PI_2, 10.0)),
+                &sa,
+            ),
+        ] {
+            assert!(exact(&face, other));
+            assert_eq!(on(&face, other), Verdict::On);
+        }
+        // Before 45 degrees the first is not on the second, nor on a cylinder a micron wider.
+        let before = rect(&sa, Vec2::new(0.1, 0.0), Vec2::new(0.6, 10.0));
+        assert!(!exact(&before, &sb));
+        let inside = rect(&sa, Vec2::new(0.9, 2.0), Vec2::new(1.4, 7.0));
+        assert!(!exact(
+            &inside,
+            &quarters(5.001, 10.0, FRAC_PI_2 / 2.0, 1).surface()
+        ));
+    }
+
+    #[test]
+    fn half_turns_of_one_cylinder_from_other_angles_are_proven_across_their_knots() {
+        // Half turns as two arcs each, the second from 30 degrees: a face of the first from about
+        // 40 to 170 degrees spans the first's knot at 90 degrees and the second's at 120, each at
+        // a point of the other's arc that no affine map of the parameters reaches.
+        let (a, b) = (
+            quarters(5.0, 10.0, 0.0, 2).surface(),
+            quarters(5.0, 10.0, PI / 6.0, 2).surface(),
+        );
+        let face = rect(&a, Vec2::new(0.7, 1.0), Vec2::new(2.9, 9.0));
+        assert!(exact(&face, &b));
+        assert_eq!(on(&face, &b), Verdict::On);
+        let back = rect(&b, Vec2::new(0.2, 1.0), Vec2::new(2.4, 9.0));
+        assert!(exact(&back, &a));
     }
 }
