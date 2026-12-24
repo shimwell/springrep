@@ -716,16 +716,20 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
         Vec2::new(outline.lo.x.max(window.0.x), outline.lo.y.max(window.0.y)),
         Vec2::new(outline.hi.x.min(window.1.x), outline.hi.y.min(window.1.y)),
     );
-    let Some((sa, sb, map, window)) = alike(a, own, b, (sa, sb, map, window)) else {
+    let Some((sa, sb, mut map, window)) = alike(a, own, b, (sa, sb, map, window)) else {
         return false;
     };
     // Two rational spline surfaces may be one surface whose parameters follow each other by a
     // Möbius map rather than an affine one, as two rational arcs of one circle from other angles
-    // do. Their splits' twins are then moved to their feet, and each pair of patches is put in
-    // one standard form before it is compared.
+    // do. The affine map is then taken through the ends of the face's range, the splits' twins
+    // between them are moved to their feet, and each pair of patches is put in one standard form
+    // before it is compared.
     let moebius = matches!(a, Surface::Nurbs(_))
         && matches!(b, Surface::Nurbs(_))
         && (!uniform(&sa.net) || !uniform(&sb.net));
+    if moebius {
+        map = through_ends(a, b, own, map);
+    }
     // `b`'s window, cut to its domain, and `a`'s window cut to what that maps back from.
     let (b_lo, b_hi) = image(map, window);
     let mut a_win = [(0.0, 0.0); 2];
@@ -763,7 +767,8 @@ fn same_spline(a: &Surface, outline: &Outline, window: (Vec2, Vec2), b: &Surface
         for (i, splits) in [(0, &mut su), (1, &mut sv)] {
             let across = 0.5 * (a_win[1 - i].0 + a_win[1 - i].1);
             let domains = (sa.domain(i), sb.domain(map.ax[i].0));
-            meet(a, b, map, i, across, domains, splits);
+            let held = (get(own.0, i), get(own.1, i));
+            meet(a, b, map, i, across, domains, held, splits);
         }
     }
     let (Some((pa, steps_a)), Some((pb, steps_b))) =
@@ -856,12 +861,44 @@ fn foot_near(s: &Surface, p: Point3, hint: Vec2) -> Option<Vec2> {
     (p.dist(q) <= tol_of(p)).then_some(uv)
 }
 
+/// `map` with each parameter's affine map taken through the ends of the face's range `own`, at the
+/// middle of the other parameter, and their feet on `b`. Fitted to all the points of an outline
+/// where the parameters do not follow each other by an affine map, it misses those ends, and can
+/// carry the end of a face that reaches the end of `b` past it. A parameter is left as it was where
+/// a foot is not found or the two would turn it round.
+fn through_ends(a: &Surface, b: &Surface, own: (Vec2, Vec2), map: Map) -> Map {
+    let mut out = map;
+    for i in 0..2 {
+        let (j, fitted) = map.ax[i];
+        let across = 0.5 * (get(own.0, 1 - i) + get(own.1, 1 - i));
+        let foot = |x: f64| {
+            let at = along(i, x, across);
+            let hint = along(j, fitted.b_of(x), map.b_of(1 - i, across));
+            let uv = foot_near(b, a.eval(at.x, at.y), hint)?;
+            Some(nearest_turn(get(uv, j), fitted.b_of(x), period(b, j)))
+        };
+        let (lo, hi) = (get(own.0, i), get(own.1, i));
+        let (Some(p), Some(q)) = (foot(lo), foot(hi)) else {
+            continue;
+        };
+        let scale = (q - p) / (hi - lo);
+        if scale.is_finite() && scale * fitted.scale > 0.0 {
+            let off = p - scale * lo;
+            out.ax[i].1 = Affine { off, scale };
+        }
+    }
+    out
+}
+
 /// Moves each twin of `splits` along `a`'s parameter `i` that the map only guessed, one not a
 /// knot or domain end of its own surface, to the foot on that surface of the other surface's
 /// point at the split, the other parameter at `across` of `a`'s, held to the forms' `domains`:
 /// where the two parameters do not follow each other by an affine map, each pair of patches
-/// then begins and ends at the same points. Leaves the splits as they were where a foot is not
-/// found or they would leave their order.
+/// then begins and ends at the same points. The first and the last split keep the face's own range
+/// `held` between them: a face that runs on past the end of `b` is then compared there too, and
+/// not proven. Leaves the splits as they were where a foot is not found or they would leave their
+/// order.
+#[allow(clippy::too_many_arguments)]
 fn meet(
     a: &Surface,
     b: &Surface,
@@ -869,6 +906,7 @@ fn meet(
     i: usize,
     across: f64,
     (da, db): ((f64, f64), (f64, f64)),
+    held: (f64, f64),
     splits: &mut [Split],
 ) {
     let j = map.ax[i].0;
@@ -888,6 +926,12 @@ fn meet(
             };
             s.a = nearest_turn(get(uv, i), s.a, period(a, i)).clamp(da.0, da.1);
         }
+    }
+    if let Some(first) = moved.first_mut() {
+        first.a = first.a.min(held.0);
+    }
+    if let Some(last) = moved.last_mut() {
+        last.a = last.a.max(held.1);
     }
     let rising = map.rising(i);
     let ordered = moved.windows(2).all(|w| {
@@ -1142,9 +1186,9 @@ impl Guard {
 /// The guards of the face's boundary: a trim that runs straight in the parameter plane is its
 /// own segment; one that runs along a spline there lies in the boxes of the control points of
 /// its Bézier pieces, halved until small (the convex hull property); a trim projected onto the
-/// surface lies about its polyline, each chord grown by four times how far its curve stands off
-/// the chord's middle, chords halved until that is small beside them. That last is the margin
-/// the face's own winding takes each chord at, and rests on the sampling as it does.
+/// surface lies about its polyline, each chord grown by four times how far its curve's middle
+/// stands off it, chords halved until that middle is near the chord's ([`band`]). That last rests
+/// on the sampling, as the face's own winding does.
 fn guards(dom: &Domain) -> Vec<Guard> {
     let size = (dom.hi - dom.lo).norm();
     let mut out = Vec::new();
@@ -1354,32 +1398,10 @@ mod tests {
     /// The rectangle `lo..hi` of `surface`'s parameters as a face, its trims drawn in the
     /// parameter plane alone.
     fn rect(surface: &Surface, lo: Vec2, hi: Vec2) -> Owned {
-        let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)];
-        let trims = (0..4)
-            .map(|i| {
-                let (a, b) = (corners[i], corners[(i + 1) % 4]);
-                Trim {
-                    piece: i,
-                    forward: true,
-                    curve: None,
-                    pole: Vec3::new(0.0, 0.0, -100.0),
-                    t0: 0.0,
-                    t1: 1.0,
-                    map: UvMap::Affine {
-                        origin: a,
-                        dir: b - a,
-                    },
-                    uv0: a,
-                    uv1: b,
-                    v0: i,
-                    v1: (i + 1) % 4,
-                }
-            })
-            .collect();
-        Owned {
-            surface: surface.clone(),
-            loops: vec![trims],
-        }
+        polygon(
+            surface,
+            &[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)],
+        )
     }
 
     /// A surface's parts: degrees, knots, control points row by row along u, and weights.
@@ -2221,5 +2243,146 @@ mod tests {
         assert_eq!(on(&face, &b), Verdict::On);
         let back = rect(&b, Vec2::new(0.2, 1.0), Vec2::new(2.4, 9.0));
         assert!(exact(&back, &a));
+    }
+
+    /// The face of `surface` within the polygon `corners` of its parameters.
+    fn polygon(surface: &Surface, corners: &[Vec2]) -> Owned {
+        let n = corners.len();
+        let trims = (0..n)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % n]);
+                Trim {
+                    piece: i,
+                    forward: true,
+                    curve: None,
+                    pole: Vec3::new(0.0, 0.0, -100.0),
+                    t0: 0.0,
+                    t1: 1.0,
+                    map: UvMap::Affine {
+                        origin: a,
+                        dir: b - a,
+                    },
+                    uv0: a,
+                    uv1: b,
+                    v0: i,
+                    v1: (i + 1) % n,
+                }
+            })
+            .collect();
+        Owned {
+            surface: surface.clone(),
+            loops: vec![trims],
+        }
+    }
+
+    /// A rational quadratic arc of the cylinder of radius 5 about z from the angle `start`, turning
+    /// by `sweep`, over heights `0..10`.
+    fn arc(start: f64, sweep: f64) -> Surface {
+        let corner = (sweep / 2.0).cos();
+        let rows = [
+            (5.0, start, 1.0),
+            (5.0 / corner, start + sweep / 2.0, corner),
+            (5.0, start + sweep, 1.0),
+        ];
+        let at = |reach: f64, angle: f64, z: f64| {
+            Point3::new(reach * angle.cos(), reach * angle.sin(), z)
+        };
+        Parts {
+            deg: (2, 1),
+            ku: vec![0.0, 0.0, 0.0, sweep, sweep, sweep],
+            kv: vec![0.0, 0.0, 10.0, 10.0],
+            n: (3, 2),
+            ctrl: rows
+                .iter()
+                .flat_map(|&(reach, angle, _)| [at(reach, angle, 0.0), at(reach, angle, 10.0)])
+                .collect(),
+            w: rows.iter().flat_map(|&(_, _, w)| [w, w]).collect(),
+        }
+        .surface()
+    }
+
+    #[test]
+    fn a_face_past_the_end_of_an_arc_of_its_cylinder_is_not_proven() {
+        // A face with a tip past the end of the mate's arc, where the affine map fitted to the
+        // rest of its outline carries that tip to the mate's end exactly: the mate's end, moved to
+        // its foot on the face's surface, falls short of the tip, and the patches up to it say
+        // nothing of the face beyond.
+        let half = FRAC_PI_2 / 2.0;
+        let a = quarters(5.0, 10.0, 0.0, 1).surface();
+        for (start, end) in [(-half, FRAC_PI_2), (half, 0.0)] {
+            let b = quarters(5.0, 10.0, start, 1).surface();
+            // The mate from -45 degrees ends at the face's u of 45, and the one from 45 starts
+            // there.
+            let mirrored = start > 0.0;
+            let at = |u: f64, v: f64| Vec2::new(if mirrored { FRAC_PI_2 - u } else { u }, v);
+            let face = |tip: f64| {
+                let mut corners = vec![
+                    at(0.1, 2.0),
+                    at(0.3, 1.0),
+                    at(0.7, 2.0),
+                    Vec2::new(tip, 5.0),
+                    at(0.7, 8.0),
+                    at(0.3, 9.0),
+                    at(0.1, 8.0),
+                ];
+                if mirrored {
+                    corners.reverse();
+                }
+                polygon(&a, &corners)
+            };
+            // The tip is off the mate, so the fit leaves it out wherever it is.
+            let far = face(at(1.0, 0.0).x);
+            let map = fit(&a, &far.face().outline(), &b, [false; 2]).unwrap();
+            let tip = map.a_of(0, end);
+            assert!((tip - half).abs() > 0.05 && (tip > half) != mirrored);
+            let face = face(tip);
+            assert!(!exact(&face, &b));
+            assert_ne!(on(&face, &b), Verdict::On);
+        }
+    }
+
+    #[test]
+    fn faces_of_any_outline_over_the_whole_of_an_arc_of_their_cylinder_are_proven() {
+        // Outlines that reach both ends of what the two arcs share, with corners between them: an
+        // affine map fitted to all of them carries an end past the mate's, where the mate is an arc
+        // inside the face's.
+        for (own, mate) in [
+            ((0.0, 1.5), (0.3, 0.7)),
+            ((0.0, 1.5), (0.9, 0.5)),
+            ((0.0, 2.5), (0.2, 1.0)),
+            ((0.0, 1.0), (-0.5, 2.0)),
+            ((0.0, 1.0), (-0.2, 0.8)),
+        ] {
+            let (a, b) = (arc(own.0, own.1), arc(mate.0, mate.1));
+            let u = |angle: f64| {
+                a.project(Point3::new(5.0 * angle.cos(), 5.0 * angle.sin(), 5.0))
+                    .x
+            };
+            let lo = u(f64::max(own.0, mate.0));
+            let hi = u(f64::min(own.0 + own.1, mate.0 + mate.1));
+            let at = |&(t, v): &(f64, f64)| Vec2::new(lo + (hi - lo) * t, v);
+            for outline in [
+                &[(0.0, 0.0), (1.0, 0.0), (1.0, 10.0), (0.0, 10.0)][..],
+                &[(0.0, 0.0), (0.6, 0.0), (1.0, 2.0), (1.0, 10.0), (0.0, 10.0)],
+                &[(0.4, 0.0), (1.0, 0.0), (1.0, 10.0), (0.0, 10.0), (0.0, 2.0)],
+                &[
+                    (0.0, 5.0),
+                    (0.3, 0.0),
+                    (0.7, 0.0),
+                    (1.0, 5.0),
+                    (0.7, 10.0),
+                    (0.3, 10.0),
+                ],
+                &[(0.0, 0.0), (1.0, 0.0), (0.3, 10.0)],
+            ] {
+                let corners: Vec<Vec2> = outline.iter().map(at).collect();
+                let face = polygon(&a, &corners);
+                assert_eq!(
+                    on(&face, &b),
+                    Verdict::On,
+                    "{own:?} on {mate:?}: {outline:?}"
+                );
+            }
+        }
     }
 }
