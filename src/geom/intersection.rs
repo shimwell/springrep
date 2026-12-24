@@ -464,7 +464,8 @@ impl<'a> CylinderCut<'a> {
         })
     }
 
-    /// Newton along the parameter line more transverse to the cylinder.
+    /// Newton along the more transverse parameter line, or across
+    /// the cut in the tangent plane if both lines run along it.
     /// Keep only an improving solve within the patch, to rounding.
     fn point(&self, (a, b): UvPair) -> Option<Point3> {
         let mut w = if self.first { a } else { b };
@@ -495,7 +496,25 @@ impl<'a> CylinderCut<'a> {
             if gap.abs() <= 4. * f64::EPSILON * radius * (p.norm() + radius) {
                 best = Some(p);
             }
-            if i.abs() * v >= j.abs() * u {
+            // Hold one parameter fixed when the other moves at least
+            // as far across the cut as along it. Otherwise the travel
+            // along the cut can dwarf the error we want to measure.
+            let along_u = i.abs() * v >= j.abs() * u;
+            let dir = if along_u { du } else { dv };
+            let n = du.cross(dv);
+            let tangent = n.cross(r);
+            if n.norm() > POLE * u * v && dir.dot(tangent).abs() > dir.cross(tangent).norm() {
+                // Express the projection of the radial vector onto
+                // the tangent plane in the two patch derivatives.
+                let step = gap / tangent.norm2();
+                let delta = Vec2::new(r.dot(dv.cross(n)), r.dot(n.cross(du))) * step;
+                let next = w - delta;
+                if (u0..=u1).contains(&next.x) && (v0..=v1).contains(&next.y) {
+                    w = next;
+                    continue;
+                }
+            }
+            if along_u {
                 w.x -= gap / i;
             } else {
                 w.y -= gap / j;
@@ -1628,6 +1647,43 @@ mod tests {
         geom::{Cylinder, Extrusion, Plane, Surface},
         math::{Frame, Vec3},
     };
+
+    #[test]
+    fn a_cylinder_cut_across_a_skew_patch_corrects_across_the_ruling() {
+        // On z=0 the cylinder cuts two rulings y=±h. The patch
+        // (u+v, 0.03v, 0) has both parameter lines nearly along x.
+        // Correcting 2e−8 in y at fixed u moves over 6e−7 along x.
+        let h = 2e-4_f64;
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame {
+                origin: -Vec3::Z * (1. - h * h).sqrt(),
+                x: Vec3::Y,
+                y: Vec3::Z,
+                z: Vec3::X,
+            },
+            radius: 1.,
+        });
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|u| [-1., 1.].map(move |v| Vec3::new(u + v, 0.03 * v, 0.)))
+            .collect();
+        let knots = vec![-1., -1., 1., 1.];
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None)
+                .unwrap(),
+        ));
+        for y in [-h, h] {
+            let ends = [-0.5, 0.5].map(|x| Vec3::new(x, y, 0.));
+            for (a, b) in [(&patch, &cylinder), (&cylinder, &patch)] {
+                let cut = CylinderCut::new(a, b, &ends).unwrap();
+                for dy in [-2e-8, 2e-8] {
+                    let p = Vec3::new(0., y + dy, 0.);
+                    let q = cut.point((a.project(p), b.project(p))).unwrap();
+                    assert!(q.dist(Vec3::new(0., y, 0.)) < 1e-10);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_cluster_beside_a_tangent_end_keeps_the_cylinder_ruling() {

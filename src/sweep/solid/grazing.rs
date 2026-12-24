@@ -137,7 +137,19 @@ pub(super) fn trace(
     // found by bisection between samples of the rate round it.
     let first = {
         let (_, su, sv) = rate.surface.d1(uv0.x, uv0.y);
-        let r = 1e-3 * size;
+        // A curve that crosses a corner of the face ends on a root nearer than the circle is
+        // wide, and the circle would pass round the corner outside the face: it is drawn within
+        // half the way to the nearest other root, where the curve from here is still inside.
+        // A root on a seam is there twice, a period apart: the other image is no other root,
+        // and neither is one within the tolerance, which is the same place found again.
+        let nearest = roots
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, quv))| i != from && near_image(rate.surface, quv, uv0))
+            .map(|(_, &(q, _))| q.dist(p0))
+            .filter(|&d| d > crate::tol::LINEAR)
+            .fold(f64::INFINITY, f64::min);
+        let r = (1e-3 * size).min(0.5 * nearest);
         let n = 96;
         let at = |a: f64| -> Vec2 {
             let (c, s) = (a.cos(), a.sin());

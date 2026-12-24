@@ -2610,3 +2610,57 @@ fn a_leaning_ring_carried_along_a_spline_is_bounded_where_it_never_holds_a_point
         minor - (rho - major).hypot(h)
     });
 }
+
+// A wedge 15 degrees wide at its tip, and on its flat face the contour x = 0.001: it crosses the
+// corner, from one side to the other, a quarter of a thousandth of the wedge's size from root to
+// root. A circle a thousandth of the size about the first root passes round the tip outside the
+// face and finds no way in; one within half the way to the other root does, and the trace ends on
+// that root.
+#[test]
+fn a_contour_across_a_sharp_corner_is_traced_from_root_to_root() {
+    use super::grazing::{Arrival, Rate, trace};
+    use crate::math::Vec2;
+    let (far, at) = (10.0, 1e-3);
+    let half = 7.5f64.to_radians().tan();
+    let wedge = crate::profile::Profile::polygon(
+        &[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(far, -far * half),
+            Vec2::new(far, far * half),
+        ],
+        &["a", "b", "c"],
+    );
+    let body = crate::sweep::extrude(&wedge, &Frame::WORLD, 1.0, "w").unwrap();
+    let top = body
+        .face_ids()
+        .find(|&f| {
+            let s = &body.face(f).surface;
+            matches!(s, crate::geom::Surface::Plane(_)) && s.eval(0.0, 0.0).z == 1.0
+        })
+        .expect("the wedge has a top");
+    let surface = &body.face(top).surface;
+    let dom = crate::boolean::face_domain(&body, top);
+    let field = |p: Point3| Vec3::Z * (p.x - at);
+    let size = crate::measure::bbox(&body).diagonal();
+    let rate = Rate {
+        surface,
+        out: 1.0,
+        field: &field,
+        size,
+    };
+    let roots: Vec<(Point3, Vec2)> = [-1.0, 1.0]
+        .iter()
+        .map(|&side| {
+            let p = Point3::new(at, side * at * half, 1.0);
+            (p, surface.project(p))
+        })
+        .collect();
+    assert!(roots[0].0.dist(roots[1].0) < 1e-3 * size);
+    let (path, arrival) = trace(&rate, &dom, &roots, 0).unwrap();
+    assert!(matches!(arrival, Arrival::Root(1)));
+    assert!(path.points.len() >= 3);
+    for p in &path.points {
+        assert!((p.x - at).abs() <= 1e-12, "{p:?}");
+        assert!(p.y.abs() <= at * half + 1e-12, "{p:?}");
+    }
+}

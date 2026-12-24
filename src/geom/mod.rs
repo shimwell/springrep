@@ -31,6 +31,7 @@ pub use nurbs::{IsoLine, NurbsCurve, NurbsSurface, Patch};
 pub(crate) use plane_cut::control_values;
 pub(crate) use plane_cut::{
     azimuth_turns, plane_crossings, plane_meets, revolution_poles, side_leaving, spline_plane_hits,
+    spline_travel,
 };
 mod pipe;
 #[cfg(test)]

@@ -517,6 +517,35 @@ pub(crate) fn ray_triangle(p: Point3, d: Vec3, a: Point3, b: Point3, c: Point3) 
     (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then_some(t)
 }
 
+/// How far along itself a line crosses a triangle, given the triangle's corners as the line sees
+/// them: `x` and `y` across it, from the line, and `z` along it.
+///
+/// A line crosses a closed mesh an even number of times by this count, one through a side or a
+/// corner too. The half plane from the line towards `x` cuts two of a triangle's sides or none, a
+/// corner at `y = 0` counting as above it, and the line crosses the triangle where it cuts just
+/// one (the crossings test of Haines, "Point in Polygon Strategies", Graphics Gems IV, 1994).
+/// Each side is cut from its lower end to its upper one, so the triangles that share it agree to
+/// the bit, and rounding that puts the cut on the wrong side of the line does so for both.
+pub(crate) fn line_crossing(t: [Vec3; 3]) -> Option<f64> {
+    let (mut beyond, mut short) = (None, None);
+    for k in 0..3 {
+        let (p, q) = (t[k], t[(k + 1) % 3]);
+        let (low, high) = match (p.y < 0.0, q.y < 0.0) {
+            (true, false) => (p, q),
+            (false, true) => (q, p),
+            _ => continue,
+        };
+        let cut = low + (high - low) * (low.y / (low.y - high.y));
+        if cut.x > 0.0 {
+            beyond = Some(cut);
+        } else {
+            short = Some(cut);
+        }
+    }
+    let (p, q) = (short?, beyond?);
+    Some(p.z + (q.z - p.z) * (p.x / (p.x - q.x)))
+}
+
 pub(crate) fn on_segment(p: Point3, a: Point3, b: Point3) -> Point3 {
     let d = b - a;
     let l = d.dot(d);
@@ -750,6 +779,43 @@ mod tests {
                 let (p, q) = (s[k], s[(k + 1) % 3]);
                 assert!(crossing(p, q, t).is_none(), "side {k} crosses");
                 assert!(segment_triangle(p, q, t).0 > 4.0, "side {k} is near");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_through_a_corner_or_a_side_crosses_a_closed_mesh_an_even_number_of_times() {
+        // The octahedron |x| + |y| + |z| ≤ 4 against lines along z at every half unit, through its
+        // corners, along its sides seen edge on and through the sides that cross its shadow: a
+        // line at x, y inside the shadow crosses it at z = ±(4 − |x| − |y|), and one outside never.
+        let tip = |s: [f64; 3], k: usize| {
+            let mut p = Vec3::ZERO.to_array();
+            p[k] = 4.0 * s[k];
+            Vec3::new(p[0], p[1], p[2])
+        };
+        let signs = [-1.0, 1.0];
+        let faces: Vec<[Vec3; 3]> = signs
+            .iter()
+            .flat_map(|&x| signs.iter().flat_map(move |&y| signs.map(|z| [x, y, z])))
+            .map(|s| [tip(s, 0), tip(s, 1), tip(s, 2)])
+            .collect();
+        for i in -10..=10 {
+            for j in -10..=10 {
+                let at = Vec3::new(0.5 * f64::from(i), 0.5 * f64::from(j), 0.0);
+                let half = 4.0 - at.x.abs() - at.y.abs();
+                let mut found: Vec<f64> = faces
+                    .iter()
+                    .filter_map(|t| line_crossing(t.map(|p| p - at)))
+                    .collect();
+                found.sort_by(f64::total_cmp);
+                match found[..] {
+                    [] => assert!(half <= 0.0, "missed at {at:?}"),
+                    [lo, hi] => {
+                        assert!(half >= 0.0, "{found:?} at {at:?}");
+                        assert!((lo + half).abs() < 1e-12 && (hi - half).abs() < 1e-12);
+                    }
+                    _ => panic!("{found:?} at {at:?}"),
+                }
             }
         }
     }

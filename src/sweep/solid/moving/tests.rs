@@ -1219,3 +1219,132 @@ fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
         }
     }
 }
+
+// Six boxes of a funnel, all solved along v. The first two rise and share a side: one curve. The
+// third falls, and though it touches both it is another. The fourth and fifth rise again a turn
+// further up, apart from the first two, and meet along an edge: a third curve. The sixth rises a
+// period of u from the first: on a plane it is a curve of its own, and on a cylinder, which closes
+// along u, it is the first curve come round the seam.
+#[test]
+fn sheets_of_one_sense_whose_boxes_meet_are_one_curve() {
+    use crate::geom::{Cylinder, Plane, Surface};
+    use crate::sweep::solid::funnel::{Chart, Funnel, Sheet};
+    use std::f64::consts::TAU;
+    let sheet = |lo: [f64; 3], hi: [f64; 3], rising: bool| Sheet {
+        chart: Chart::Own,
+        lo,
+        hi,
+        along: 1,
+        rising,
+    };
+    let found = Funnel {
+        sheets: vec![
+            sheet([0.0, 0.0, 0.0], [1.0, 1.0, 0.5], true),
+            sheet([1.0, 0.5, 0.0], [2.0, 1.5, 0.5], true),
+            sheet([0.0, 1.0, 0.0], [2.0, 3.0, 0.5], false),
+            sheet([0.0, 4.0, 0.0], [1.0, 5.0, 0.5], true),
+            sheet([1.0, 4.5, 0.5], [2.0, 5.0, 1.0], true),
+            sheet([5.5, 0.0, 0.0], [TAU, 1.0, 0.5], true),
+        ],
+    };
+    let flat = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    assert_eq!(super::parts(&found, &flat), [0, 0, 1, 2, 2, 3]);
+    let round = Surface::Cylinder(Cylinder {
+        frame: Frame::WORLD,
+        radius: 1.0,
+    });
+    assert_eq!(super::parts(&found, &round), [0, 0, 1, 2, 2, 0]);
+}
+
+/// The half toward +y of a drum of radius 1 about the line through (3, 0, 0.7) along z, 1.6
+/// high, its round side the spline surface the extrusion of the whole rim is, over a wider span
+/// of its rulings than the side holds: the spline runs on past the side every way.
+fn spline_drum() -> crate::topo::Brep {
+    use crate::geom::NurbsCurve;
+    use crate::math::Point3;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let (pts, w, knots) = crate::sweep::solid::funnel::tests::circle9();
+    let ctrl = pts.map(|(x, y)| Vec3::X * x + Vec3::Y * y).to_vec();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w.to_vec())).unwrap();
+    let rim = Profile::outline(vec![NamedSegment::new(
+        Segment::Nurbs {
+            curve,
+            reversed: false,
+        },
+        "rim",
+    )]);
+    let at = Frame::WORLD.translated(Vec3::new(3.0, 0.0, 0.7));
+    let whole = crate::sweep::extrude(&rim, &at, 1.6, "d").unwrap();
+    let mut drum = crate::boolean::split(&whole, Point3::new(3.0, 0.0, 0.0), Vec3::Y)
+        .unwrap()
+        .0;
+    let wide = (
+        crate::math::Vec2::new(0.0, -1.0),
+        crate::math::Vec2::new(1.0, 2.6),
+    );
+    let side = drum
+        .face_ids()
+        .find_map(|f| {
+            crate::sweep::solid::funnel::spline_form(&drum.face(f).surface, wide).map(|n| (f, n))
+        })
+        .expect("the drum has a side");
+    drum.face_mut(side.0).surface = crate::geom::Surface::Nurbs(Box::new(side.1));
+    drum
+}
+
+// Tumbled, the half drum's round side grazes along a curve that leaves it through the end of
+// its arc. Past the instant it leaves, and a little past the span's instants, the curve is still
+// read: where the spline runs on past the side, at the rate's zero there, the same curve carried
+// on.
+#[test]
+fn a_solved_curve_is_carried_on_past_where_its_face_holds_it() {
+    let (_, motion) = tumbled_cylinder();
+    let body = spline_drum();
+    let span = Span {
+        at: (0.0, 1.0),
+        held: (false, false),
+    };
+    let ctx = Ctx::new(&crate::ctx::Ctx::NONE, &body, &motion, span, None).unwrap();
+    let (mut solved, mut past, mut beside) = (0, 0, 0);
+    for f in 0..ctx.faces.len() {
+        if ctx.faces[f].graph.is_none() {
+            continue;
+        }
+        let face = &ctx.faces[f];
+        let (lo, hi) = (face.dom.lo, face.dom.hi);
+        let zero = |tau: f64, uv: crate::math::Vec2| {
+            let way = ctx.twist(tau).at(face.surface.eval(uv.x, uv.y));
+            face.surface.normal(uv.x, uv.y).dot(way).abs() <= 1e-9 * way.norm()
+        };
+        for map in CharMap::of(&ctx, f).unwrap() {
+            solved += 1;
+            let (a, b) = map.bounds();
+            let n = 60;
+            for i in 0..=n {
+                for j in 0..=n {
+                    let q = a.lerp(b, i as f64 / n as f64);
+                    let q = crate::math::Vec2::new(q.x, a.y + (b.y - a.y) * j as f64 / n as f64);
+                    let Some(uv) = map.uv_at(q) else { continue };
+                    assert!(zero(q.x, uv), "{q:?} {uv:?}");
+                    if uv.x < lo.x || uv.x > hi.x || uv.y < lo.y || uv.y > hi.y {
+                        past += 1;
+                    }
+                }
+                // A little past the plane's own sides.
+                let x = a.y + (b.y - a.y) * i as f64 / n as f64;
+                for q in [
+                    crate::math::Vec2::new(a.x - 1e-7, x),
+                    crate::math::Vec2::new(b.x + 1e-7, x),
+                ] {
+                    if let Some(uv) = map.uv_at(q) {
+                        assert!(zero(q.x, uv), "{q:?} {uv:?}");
+                        beside += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(solved > 0 && past > 0 && beside > 0);
+}

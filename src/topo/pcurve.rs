@@ -333,14 +333,22 @@ pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
     }
 }
 
+/// An edge parameter and the parameter-plane point of a coedge there.
+pub(crate) type UvAt = (f64, Vec2);
+
+/// Whether the two rates of `s` at `uv` stand apart, which along a fold of a spline they do not.
+pub(super) fn off_fold(s: &Surface, uv: Vec2) -> bool {
+    let (_, u, v) = s.d1(uv.x, uv.y);
+    u.cross(v).norm2() > crate::measure::FOLD * u.norm2() * v.norm2()
+}
+
 /// A walk from a fold can run along a domain side within the edge's tolerance,
 /// then leap into the patch. Where the middle of a step strays by more than
 /// a quarter chord beyond the tolerance, try walking back from the far foot.
 /// Keep both ends fixed and change the intervening feet only if they all lie
 /// on the edge to its tolerance and no step strays as far as the original.
 pub(super) fn leave_fold(s: &Surface, curve: &Curve, ts: &[f64], out: &mut [Vec2], held: f64) {
-    let (_, u, v) = s.d1(out[0].x, out[0].y);
-    if u.cross(v).norm2() > crate::measure::FOLD * u.norm2() * v.norm2() {
+    if off_fold(s, out[0]) {
         return;
     }
     let error = |k: usize, l: Vec2, r: Vec2| {
@@ -379,6 +387,18 @@ pub(super) fn leave_fold(s: &Surface, curve: &Curve, ts: &[f64], out: &mut [Vec2
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread entered [`follow`].
+    static FOLLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has entered [`follow`].
+#[cfg(test)]
+pub(crate) fn follows() -> usize {
+    FOLLOWS.with(std::cell::Cell::get)
+}
+
 /// [`project_past`] of `curve(t1)`, continued from `hint` at `curve(t0)`. A periodic parameter
 /// continues to the image nearest the last one, which is the curve's own only while each step turns
 /// it by well under half a period; beside a pole a short step can turn it by nearly half, either
@@ -400,6 +420,8 @@ pub(crate) fn follow(
     hint: Vec2,
     side: &dyn Fn(Vec2) -> f64,
 ) -> Vec2 {
+    #[cfg(test)]
+    FOLLOWS.with(|n| n.set(n.get() + 1));
     let p1 = curve.eval(t1);
     let uv = project_past(s, p1, hint);
     let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
@@ -459,7 +481,7 @@ pub(crate) fn lift_onto(
 /// `uv` moved by whole periods of `u` onto the exact lift from `(tm, mid)` as [`lift_onto`] does,
 /// or `uv` unchanged where the lift does not apply or cannot move it by a whole turn.
 ///
-/// For an analytic curve whose arc-length upper bound `l` stays below `0.9·r` from a unit axis
+/// For a curve whose arc-length upper bound `l` stays below `0.9·r` from a unit axis
 /// (with `r` well clear of the axis and of coordinate rounding), the curve stays in the half-plane
 /// of `c(tm)` (so `turns = 0`) and its azimuth changes by strictly less than
 /// `arcsin(0.9) < 0.18·TAU`. Together with `|uv.x − mid.x| < 0.25·TAU`, `|want − uv.x| < 0.5·TAU`,
@@ -494,12 +516,13 @@ fn short_step_stays(
     if uv.x.to_bits() != (-0.0_f64).to_bits()
         && (uv.x - mid.x).abs() < 0.25 * TAU
         && (z.norm2() - 1.0).abs() <= 1e-9
-        && let Some(speed) = analytic_speed_bound(c)
+        && let Some(l) = analytic_speed_bound(c)
+            .map(|speed| speed * (to - tm).abs())
+            .or_else(|| crate::geom::spline_travel(c, if to < tm { (to, tm) } else { (tm, to) }))
     {
         let d = c.eval(tm) - o;
         let r = (d - z * d.dot(z)).norm();
         let scale = d.x.abs() + d.y.abs() + d.z.abs() + o.x.abs() + o.y.abs() + o.z.abs();
-        let l = speed * (to - tm).abs();
         r.is_finite() && r > 10.0 * tol::LINEAR + 1e-10 * scale && l < 0.9 * r
     } else {
         false
@@ -1046,9 +1069,9 @@ mod tests {
     }
 
     #[test]
-    fn short_analytic_steps_match_lift_onto_to_the_bit() {
+    fn short_steps_match_lift_onto_to_the_bit() {
         use crate::geom::{
-            Circle, Cone, Cylinder, Ellipse, Line, Plane, Revolution, Sphere, Torus,
+            Circle, Cone, Cylinder, Ellipse, Line, NurbsCurve, Plane, Revolution, Sphere, Torus,
         };
         // A fixed-seed linear congruential generator (Knuth's MMIX constants).
         let seed = std::cell::Cell::new(0x5b0a_7f43_u64);
@@ -1067,7 +1090,7 @@ mod tests {
                 scale * (2.0 * next() - 1.0),
             )
         };
-        let (mut skipped, mut lifted) = (0, 0);
+        let (mut skipped, mut lifted, mut spline_skips) = (0, 0, 0);
         let check_one = |s: &Surface,
                          c: &Curve,
                          tm: f64,
@@ -1132,6 +1155,13 @@ mod tests {
             let pts: Vec<Vec3> = (0..6)
                 .map(|k| on(0.7 * k as f64, 0.2 * k as f64) + vec(0.1 * r.max(1e-3)))
                 .collect();
+            // Of degree 4 with uneven knots and weights.
+            let rational = |ctrl: Vec<Vec3>| {
+                let inner = (5..ctrl.len()).map(|k| (k as f64 - 4.0 - 0.8 * next()) / 2.0);
+                let knots = [vec![0.0; 5], inner.collect(), vec![1.0; 5]].concat();
+                let weights = ctrl.iter().map(|_| 0.2 + 3.0 * next()).collect();
+                NurbsCurve::new(4, knots, ctrl, Some(weights)).unwrap()
+            };
             let mut cframe = Frame::new(frame.origin + vec(0.5 * r), vec(1.0), vec(1.0)).unwrap();
             if case % 7 == 6 {
                 cframe = Frame {
@@ -1159,10 +1189,20 @@ mod tests {
                     minor: 0.6 * r,
                 }),
                 Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+                Curve::BSpline(BSpline::interpolate_periodic(&pts).unwrap()),
+                Curve::Nurbs(Box::new(rational(pts.clone()))),
+                Curve::Nurbs(Box::new(rational([&pts[..], &pts[..1]].concat()))),
             ];
             for c in &curves {
+                // On a spline, from beside one end of it to beside the other.
+                let spline = c.spline().map(BSpline::domain);
+                let spline = spline.or(matches!(c, Curve::Nurbs(_)).then_some((0.0, 1.0)));
+                let (first, unit) =
+                    spline.map_or((0.0, 1.0), |(a, b)| (0.5 * (a + b), (b - a) / 3.5));
+                let before = skipped;
                 for span in [0.0, 0.05, 0.4, 1.5, 8.0] {
-                    let tm = 4.0 * next() - 2.0;
+                    let span = span * unit;
+                    let tm = first + (4.0 * next() - 2.0) * unit;
                     let to = tm + if next() < 0.5 { span } else { -span };
                     let hint = Vec2::new(TAU * (3.0 * next() - 1.5), 2.0 * next() - 1.0);
                     let mid = s.project_near(c.eval(tm), hint);
@@ -1171,6 +1211,9 @@ mod tests {
                     let shifted =
                         Vec2::new(near.x + if next() < 0.5 { 0.1 * TAU } else { TAU }, near.y);
                     check_one(&s, c, tm, mid, to, shifted, &mut skipped, &mut lifted);
+                }
+                if spline.is_some() {
+                    spline_skips += skipped - before;
                 }
             }
         }
@@ -1245,6 +1288,18 @@ mod tests {
         );
         assert!(azimuth_lifts() - before >= 2);
 
+        // A step to no number is not a short one, along a spline as along a line.
+        let spline = Curve::BSpline(BSpline::interpolate(&[Vec3::X, Vec3::X + Vec3::Z]).unwrap());
+        for c in [&spline, &far_line] {
+            let cyl = Surface::Cylinder(Cylinder {
+                frame: Frame::WORLD,
+                radius: 1.0,
+            });
+            let before = azimuth_lifts();
+            lift_onto_or_keep(&cyl, c, (0.0, Vec2::ZERO), f64::NAN, Vec2::ZERO);
+            assert_eq!(azimuth_lifts() - before, 1);
+        }
+
         // `lift_onto` itself still returns `None` when `uv` lies on another sheet, while
         // `lift_onto_or_keep` returns `uv` unchanged.
         let cyl = Surface::Cylinder(Cylinder {
@@ -1263,8 +1318,8 @@ mod tests {
             off_sheet
         );
         assert!(
-            skipped > 1000 && lifted > 500,
-            "{skipped} skipped, {lifted} lifted"
+            skipped > 1000 && lifted > 500 && spline_skips > 500,
+            "{skipped} skipped, {spline_skips} of them on splines, {lifted} lifted"
         );
     }
 

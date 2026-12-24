@@ -24,6 +24,7 @@ pub(crate) use kept::{Faces, Meetings};
 pub(crate) use kept::{forget, kept};
 mod orbits;
 mod parallel_arc;
+pub(crate) use parallel_arc::rolled_contact;
 mod shared_iso;
 mod sweep;
 mod tori;

@@ -472,7 +472,8 @@ fn pole_rate(
     ))
 }
 
-fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+/// The distance from `p` to the segment from `a` to `b`.
+pub(in crate::boolean) fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     segment_distance_squared(p, a, b).sqrt()
 }
 

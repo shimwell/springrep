@@ -14,28 +14,55 @@ use crate::{
     math::{Frame, Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
     tol,
-    topo::{Brep, CoedgeId, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId},
+    topo::{Brep, CoedgeId, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, pcurve::UvAt},
 };
 
-/// A STEP real: always with a decimal point, exponent in upper case.
-fn real(x: f64) -> String {
-    let s = format!("{x:?}");
-    match s.split_once('e') {
-        Some((m, e)) if m.contains('.') => format!("{m}E{e}"),
-        Some((m, e)) => format!("{m}.E{e}"),
-        None if s.contains('.') => s,
-        None => format!("{s}."),
+/// Appends `x` to `out` as a STEP real: always with a decimal point, exponent in upper case.
+fn write_real(out: &mut String, x: f64) {
+    let start = out.len();
+    let _ = write!(out, "{x:?}");
+    let pointed = out[start..].contains('.');
+    match out[start..].find('e') {
+        Some(e) => out.replace_range(start + e..=start + e, if pointed { "E" } else { ".E" }),
+        None if pointed => {}
+        None => out.push('.'),
     }
 }
 
+fn real(x: f64) -> String {
+    let mut out = String::new();
+    write_real(&mut out, x);
+    out
+}
+
+/// `items` in brackets with commas between, each appended by `write` and mostly under `width` long.
+fn list<T>(
+    items: impl IntoIterator<Item = T>,
+    width: usize,
+    write: impl Fn(&mut String, T),
+) -> String {
+    let items = items.into_iter();
+    let mut out = String::with_capacity(2 + width * items.size_hint().0);
+    out.push('(');
+    for (i, x) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write(&mut out, x);
+    }
+    out.push(')');
+    out
+}
+
 fn reals(xs: impl IntoIterator<Item = f64>) -> String {
-    let v: Vec<String> = xs.into_iter().map(real).collect();
-    format!("({})", v.join(","))
+    // Room for every digit a double has.
+    list(xs, 24, write_real)
 }
 
 fn refs(ids: &[usize]) -> String {
-    let v: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
-    format!("({})", v.join(","))
+    list(ids, 8, |out, i| {
+        let _ = write!(out, "#{i}");
+    })
 }
 
 /// Distinct knots and their multiplicities.
@@ -53,8 +80,9 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 fn ints(xs: &[f64]) -> String {
-    let v: Vec<String> = xs.iter().map(|x| format!("{}", *x as i64)).collect();
-    format!("({})", v.join(","))
+    list(xs, 4, |out, x| {
+        let _ = write!(out, "{}", *x as i64);
+    })
 }
 
 /// A curve as a B-spline: degree, knots, control points and weights (`None` when polynomial).
@@ -344,7 +372,9 @@ pub(super) enum Rebased {
 /// has ends in that the kernel's does not, the whole periods by which each coedge is moved so that
 /// the face lies in that domain and each loop meets end to end, a pole's coedge among them, its
 /// coedges' pcurves so moved, and the surface itself where it is written from the face's own
-/// start. A face on any other surface keeps its pcurves as [`pcurve`] finds them.
+/// start. A face on any other surface keeps its pcurves as [`pcurve`] finds them. Those on an open
+/// NURBS surface say where its net and its edges are cut as well, so they are found once, and kept
+/// in `pcurves` with those not found.
 ///
 /// A face that fits no one turn of its surface, as a loop that runs round a closed direction and
 /// on across its own seam does, has no such form: it is `kept` on its surface as the kernel has
@@ -356,7 +386,7 @@ pub(super) enum Rebased {
 pub(super) struct FaceForm {
     pub(super) ended: Ends,
     pub(super) shift: HashMap<CoedgeId, Vec2>,
-    pcurves: HashMap<CoedgeId, Curve2>,
+    pcurves: HashMap<CoedgeId, Option<Curve2>>,
     pub(super) surface: Option<Rebased>,
     pub(super) kept: bool,
     pub(super) half: Option<Half>,
@@ -366,7 +396,7 @@ impl FaceForm {
     /// Coedge `c`'s pcurve as it is written on this face.
     pub(super) fn pcurve(&self, b: &Brep, c: CoedgeId) -> Option<Curve2> {
         match self.pcurves.get(&c) {
-            Some(c2) => Some(c2.clone()),
+            Some(c2) => c2.clone(),
             None if self.ended == (None, None) && self.half.is_none() => pcurve(b, c),
             None => None,
         }
@@ -486,7 +516,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         for &lp in &face.loops {
             for &c in &b.lp(lp).coedges {
                 if let Some(c2) = half.pcurve(b, c, &turned) {
-                    form.pcurves.insert(c, c2);
+                    form.pcurves.insert(c, Some(c2));
                 }
             }
         }
@@ -501,7 +531,12 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     let dom = [domains.0, domains.1];
     if dom == [None, None] {
         if let Surface::Nurbs(n) = s {
-            form.surface = net_over_face(b, f, n);
+            for &c in face.loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+                if !b.edge(b.coedge(c).edge).is_degenerate() {
+                    form.pcurves.insert(c, pcurve(b, c));
+                }
+            }
+            form.surface = net_over_face(b, f, n, &form);
         }
         return form;
     }
@@ -620,7 +655,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
             let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
             form.shift.insert(*c, own);
             if let Some(c2) = fitted.remove(c) {
-                form.pcurves.insert(*c, c2.shifted(own));
+                form.pcurves.insert(*c, Some(c2.shifted(own)));
             }
         }
     }
@@ -742,7 +777,7 @@ impl Half {
                 .collect()
         };
         let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
-        let fit = fitted(edge.range, sampled, off)?;
+        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off)?;
         Some(Curve2::Spline {
             degree: fit.degree(),
             knots: fit.knots().to_vec(),
@@ -767,7 +802,12 @@ impl Half {
 /// itself, ran on past the fold and back under the face, and an edge of the face starts on the
 /// fold: an independent reader found the edge on the sheet past the fold, and read the face 5.5%
 /// short of its area.
-fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<Rebased> {
+fn net_over_face(
+    b: &Brep,
+    f: FaceId,
+    n: &crate::geom::NurbsSurface,
+    form: &FaceForm,
+) -> Option<Rebased> {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for &lp in &b.face(f).loops {
         for &c in &b.lp(lp).coedges {
@@ -776,7 +816,7 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
             let pts = if b.edge(co.edge).is_degenerate() {
                 b.coedge_uvs(c, &[t0, t1])
             } else {
-                let c2 = pcurve(b, c)?;
+                let c2 = form.pcurve(b, c)?;
                 if !matches!(c2, Curve2::Line { .. } | Curve2::Spline { .. }) {
                     return None;
                 }
@@ -854,7 +894,8 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
 /// on an open NURBS surface and an end of the coedge lies on a fold of it, where the surface's two
 /// rates run together (their angle's squared sine under [`crate::measure::FOLD`]): from each such
 /// end, where the coedge's pcurve first crosses a knot line of the surface, one the end does not
-/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line.
+/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
+/// the coedge's face is written.
 ///
 /// A reader may find an edge on a face by inverting its points onto the face's surface by Newton's
 /// method, each from the last, and from a fold, where the surface's derivative loses its rank, the
@@ -865,7 +906,7 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
 /// the solid, ten times larger, 0.7% short of its volume. Cut at the first knot line, the stretch
 /// from the fold lies on one span of the surface, and the rest of the edge has an end the reader
 /// inverts afresh where the surface is regular; the edge's curve, and the face, are as they were.
-fn fold_cuts(b: &Brep, c: CoedgeId) -> Vec<f64> {
+fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
     let face = b.face(b.coedge_face(c));
     let Surface::Nurbs(n) = &face.surface else {
         return Vec::new();
@@ -873,7 +914,7 @@ fn fold_cuts(b: &Brep, c: CoedgeId) -> Vec<f64> {
     if ended(&face.surface) != (None, None) || b.edge(b.coedge(c).edge).is_degenerate() {
         return Vec::new();
     }
-    let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = pcurve(b, c) else {
+    let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = form.pcurve(b, c) else {
         return Vec::new();
     };
     let (t0, t1) = b.edge(b.coedge(c).edge).range;
@@ -1084,10 +1125,10 @@ impl Writer {
         std::rc::Rc::clone(form)
     }
 
-    fn add(&mut self, body: impl AsRef<str>) -> usize {
+    fn add(&mut self, body: impl std::fmt::Display) -> usize {
         let id = self.next;
         self.next += 1;
-        let _ = writeln!(self.out, "#{id}={};", body.as_ref());
+        let _ = writeln!(self.out, "#{id}={body};");
         id
     }
 
@@ -1098,7 +1139,10 @@ impl Writer {
         if let Some(&id) = self.points.get(&key(p)) {
             return Ok(id);
         }
-        let id = self.add(format!("CARTESIAN_POINT('',{})", reals([p.x, p.y, p.z])));
+        let id = self.add(format_args!(
+            "CARTESIAN_POINT('',{})",
+            reals([p.x, p.y, p.z])
+        ));
         self.points.insert(key(p), id);
         Ok(id)
     }
@@ -1307,7 +1351,7 @@ impl Writer {
                 "STEP: a pcurve point is not finite".into(),
             ));
         }
-        Ok(self.add(format!("CARTESIAN_POINT('',{})", reals([p.x, p.y]))))
+        Ok(self.add(format_args!("CARTESIAN_POINT('',{})", reals([p.x, p.y]))))
     }
 
     fn curve_2d(&mut self, c: &Curve2) -> Result<usize> {
@@ -1521,7 +1565,9 @@ impl Writer {
             )),
         };
         let (t0, t1) = edge.range;
-        let mut cuts: Vec<f64> = uses.iter().flat_map(|&c| fold_cuts(b, c)).collect();
+        let mut cuts: Vec<f64> = (uses.iter())
+            .flat_map(|&c| fold_cuts(b, c, &self.form(b, b.coedge_face(c))))
+            .collect();
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
         let mut ends = vec![s];
@@ -1956,6 +2002,18 @@ pub(super) fn steady_rate(
     (!crosses).then_some(Vec2::new(0.0, rate))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pcurves this thread has looked for with [`pcurve`].
+    static PCURVES_SOUGHT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pcurves this thread has looked for with [`pcurve`].
+#[cfg(test)]
+pub(super) fn pcurves_sought() -> usize {
+    PCURVES_SOUGHT.with(std::cell::Cell::get)
+}
+
 /// Coedge `c`'s pcurve in its face's STEP surface parameters. An affine pcurve is a line and a
 /// spline one its spline; on a plane a line or a spline is mapped exactly onto it, and a circle or
 /// an ellipse turning the plane's way is that conic. A curve that is a parameter line of its
@@ -1968,6 +2026,8 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     let co = b.coedge(c);
     let edge = b.edge(co.edge);
     let curve = edge.curve.as_ref()?;
+    #[cfg(test)]
+    PCURVES_SOUGHT.with(|n| n.set(n.get() + 1));
     let s = &b.face(b.coedge_face(c)).surface;
     let (k, h) = step_affine(s)?;
     let scaled = |p: Vec2| Vec2::new(p.x * k.x, p.y * k.y);
@@ -2070,9 +2130,13 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             });
         }
     }
-    let fit = fitted((t0, t1), sampled, |t, uv| {
-        s.eval(uv.x, uv.y).dist(curve.eval(t))
-    })?;
+    let off = |t: f64, uv: Vec2| s.eval(uv.x, uv.y).dist(curve.eval(t));
+    let between = |uvs: &[Vec2]| {
+        let start = if co.reversed { uvs.last() } else { uvs.first() };
+        let put = b.uv_between(c, *start?)?;
+        Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
+    };
+    let fit = fitted((t0, t1), sampled, between, off)?;
     Some(Curve2::Spline {
         degree: fit.degree(),
         knots: fit.knots().to_vec(),
@@ -2085,17 +2149,25 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     })
 }
 
+/// What puts no point between two others.
+type NoPoint = fn([UvAt; 2], f64) -> Option<Vec2>;
+
 /// A cubic over `(t0, t1)` through the parameter-plane points `sampled` gives at enough edge
 /// parameters that `off`, how far the surface at a point of it lies from the edge's curve at its
-/// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`].
-fn fitted(
+/// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`]. A finer fit keeps the
+/// points of the one before it and takes its new ones from what `between` gives for the first
+/// points sampled: the point at a parameter between two others, from theirs. Once there is none,
+/// every finer fit is sampled whole.
+fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
     (t0, t1): (f64, f64),
     sampled: impl Fn(&[f64]) -> Vec<Vec2>,
+    between: impl Fn(&[Vec2]) -> Option<P>,
     off: impl Fn(f64, Vec2) -> f64,
 ) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
-    while ts.len() <= MAX_PCURVE_SAMPLES {
-        let uvs = sampled(&ts);
+    let mut uvs = sampled(&ts);
+    let mut put = between(&uvs);
+    loop {
         let pts: Vec<Vec3> = uvs.iter().map(|uv| Vec3::new(uv.x, uv.y, 0.0)).collect();
         let fit = BSpline::interpolate_at(&pts, &ts).ok()?;
         let off = |t: f64| {
@@ -2106,20 +2178,36 @@ fn fitted(
         // curve needs there. Each span is read at seven points against 0.45 of the tolerance, so a
         // stray peaking between them still stays within half: read at three against half, one
         // reached 5.2e-8 on a lofted helical gear.
-        let mut next = Vec::with_capacity(2 * ts.len());
-        for w in ts.windows(2) {
+        let strays: Vec<bool> = (ts.windows(2))
+            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT))
+            .collect();
+        let more = strays.iter().filter(|&&stray| stray).count();
+        if more == 0 {
+            return Some(fit);
+        }
+        if ts.len() + more > MAX_PCURVE_SAMPLES {
+            return None;
+        }
+        let mut next = Vec::with_capacity(ts.len() + more);
+        let mut points = Vec::with_capacity(ts.len() + more);
+        for ((w, uv), stray) in ts.windows(2).zip(uvs.windows(2)).zip(strays) {
             next.push(w[0]);
-            if (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT) {
-                next.push(0.5 * (w[0] + w[1]));
+            points.push(uv[0]);
+            if stray {
+                let mid = 0.5 * (w[0] + w[1]);
+                next.push(mid);
+                let ends = [(w[0], uv[0]), (w[1], uv[1])];
+                match put.as_ref().and_then(|put| put(ends, mid)) {
+                    Some(uv) => points.push(uv),
+                    None => put = None,
+                }
             }
         }
         next.push(t1);
-        if next.len() == ts.len() {
-            return Some(fit);
-        }
+        points.extend(uvs.last());
         ts = next;
+        uvs = if put.is_some() { points } else { sampled(&ts) };
     }
-    None
 }
 
 /// The two rails of a ruled surface as B-splines with one knot vector and one set of weights, on
@@ -2633,6 +2721,42 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
 mod tests {
     use super::*;
 
+    // A finer fit is sampled whole once a point is refused it, so no other is asked for.
+    #[test]
+    fn a_fit_refused_a_point_asks_for_no_more() {
+        let on = |t: f64| Vec2::new(t, (6.0 * t).sin());
+        let (sampled, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let whole = |ts: &[f64]| {
+            sampled.set(sampled.get() + 1);
+            ts.iter().map(|&t| on(t)).collect()
+        };
+        let refuse = |_: &[Vec2]| {
+            Some(|_, _| {
+                asked.set(asked.get() + 1);
+                None
+            })
+        };
+        fitted((0.0, 1.0), whole, refuse, |t, uv| uv.dist(on(t))).unwrap();
+        assert!(sampled.get() > 2, "{sampled:?}");
+        assert_eq!(asked.get(), 1);
+    }
+
+    // A fit that never comes near enough takes no points for the round past the most it may have.
+    #[test]
+    fn a_fit_given_up_takes_no_points_it_does_not_use() {
+        let asked = std::cell::Cell::new(9);
+        let on = |t: f64| Vec2::new(t, t);
+        let put = |_: &[Vec2]| {
+            Some(|_, t| {
+                asked.set(asked.get() + 1);
+                Some(on(t))
+            })
+        };
+        let whole = |ts: &[f64]| ts.iter().map(|&t| on(t)).collect();
+        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0).is_none());
+        assert!(asked.get() <= MAX_PCURVE_SAMPLES, "{asked:?}");
+    }
+
     #[test]
     fn reals_are_step_reals() {
         assert_eq!(real(25.0), "25.0");
@@ -2643,6 +2767,13 @@ mod tests {
             let s = real(x);
             assert_eq!(s.parse::<f64>().unwrap(), x);
         }
+        assert_eq!(
+            reals([-0.0, 2.0, 1e16, -1.25e-7]),
+            "(-0.0,2.0,1.E16,-1.25E-7)"
+        );
+        assert_eq!(reals([]), "()");
+        assert_eq!(refs(&[1, 20]), "(#1,#20)");
+        assert_eq!(ints(&[4.0, 1.0]), "(4,1)");
     }
 
     #[test]

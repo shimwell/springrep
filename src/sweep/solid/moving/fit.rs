@@ -3,10 +3,13 @@
 //! "A Practical Guide to Splines", 1978, chapter XVII), its grid refined where it strays until it
 //! lies within [`SHEET_FIT`] of the map halfway between the grid's points.
 
+use std::cell::RefCell;
+
 use super::super::grazing::FIT;
 use crate::{
     Error, Result,
     geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface},
+    hash::HashMap,
     math::{Frame, Point3, Transform, Vec2},
     tol,
 };
@@ -37,6 +40,18 @@ pub(super) fn surface(
     sites: &[Vec2],
     drops: &[Vec2],
 ) -> Result<Surface> {
+    // Each point of the map is read once: a round's grid keeps the lines of the round before,
+    // and the middles a round strays at are the lines the next one adds.
+    let read: RefCell<HashMap<(u64, u64), Point3>> = RefCell::default();
+    let map = &|q: Vec2| -> Point3 {
+        let key = (q.x.to_bits(), q.y.to_bits());
+        if let Some(&p) = read.borrow().get(&key) {
+            return p;
+        }
+        let p = map(q);
+        read.borrow_mut().insert(key, p);
+        p
+    };
     let at = |i: usize, j: usize, n: usize| {
         map(Vec2::new(
             lo.x + (hi.x - lo.x) * i as f64 / n as f64,

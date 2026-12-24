@@ -41,7 +41,7 @@
 
 pub(crate) mod iv;
 #[cfg(test)]
-mod tests;
+pub(in crate::sweep::solid) mod tests;
 
 use self::iv::{Ad, D, D2, D3, Iv, Iv3};
 use super::motion::Motion;
@@ -97,6 +97,15 @@ pub(crate) struct Sheet {
     pub rising: bool,
 }
 
+impl Sheet {
+    /// How far the point `p` of the chart and τ lies outside the box, by the coordinate it is
+    /// furthest out in: zero in the box.
+    pub(crate) fn beyond(&self, p: [f64; 3]) -> f64 {
+        let nearest = |k: usize| p[k].clamp(self.lo[k], self.hi[k]);
+        (0..3).fold(0.0, |most, k| (p[k] - nearest(k)).abs().max(most))
+    }
+}
+
 /// The funnel of a face over a span of the motion, as boxes of the prism: every zero of `f` in
 /// the prism lies in a [`Sheet`].
 #[derive(Clone, Debug, Default)]
@@ -109,6 +118,15 @@ pub(crate) struct Funnel {
 pub(crate) fn rate(surface: &Surface, motion: &Motion, u: f64, v: f64, tau: f64) -> f64 {
     let tw = motion.body_twist(tau);
     surface.normal(u, v).dot(tw.at(surface.eval(u, v)))
+}
+
+/// The grazing rate at the point `uv` of an extrusion or a spline, as [`rate`] gives it, and its
+/// derivatives along `u`, `v` and `τ`, exact to rounding: from the surface's derivatives to the
+/// second order and the twist `tw` with its rate ([`twist`] at the one instant). `None` for
+/// another surface, and at a point where the surface's two tangents span no plane.
+pub(crate) fn rate_d1(surface: &Surface, tw: &(D3, D3), uv: Vec2) -> Option<(f64, [f64; 3])> {
+    let (g, grad, _) = Patch::at(surface, uv)?.rates(surface.eval(uv.x, uv.y), tw);
+    Some((g.mid(), grad.map(Iv::mid)))
 }
 
 /// The funnel of `surface` over the parameter box `uv` while `motion` runs over `span`, with
@@ -592,8 +610,8 @@ fn stereo(
     }
 }
 
-/// An analytic surface over a box of its parameters: the point, the unit normal, and their
-/// derivatives along u and v, each bounded.
+/// An analytic surface over a box of its parameters, or an extrusion or a spline at one point: the
+/// point, the unit normal, and their derivatives along u and v, each bounded over a box.
 struct Patch {
     p: Iv3,
     pu: Iv3,
@@ -676,6 +694,36 @@ impl Patch {
             }
             _ => unreachable!("solve takes only these kinds"),
         }
+    }
+
+    /// The patch of an extrusion or a spline at its one point `uv`, as evaluated there. Their
+    /// normal is the unit vector along `c = S_u × S_v`, so its derivatives are those of `c`,
+    /// `S_uu × S_v + S_u × S_uv` along `u` and alike along `v`, less their parts along the
+    /// normal, over `|c|`.
+    fn at(surface: &Surface, uv: Vec2) -> Option<Patch> {
+        // The point and its derivatives to the second order, from one evaluation.
+        let [p, su, sv, suu, suv, svv] = match surface {
+            Surface::Nurbs(n) => n.d2(uv.x, uv.y),
+            Surface::Extrusion(e) => {
+                let (q, slope, bend) = e.curve.d2(uv.x);
+                let still = Vec3::ZERO;
+                [q + e.dir * uv.y, slope, e.dir, bend, still, still]
+            }
+            _ => return None,
+        };
+        let c = su.cross(sv);
+        let (normal, len) = (c.unit()?, c.norm());
+        let [nu, nv] = [suu.cross(sv) + su.cross(suv), suv.cross(sv) + su.cross(svv)]
+            .map(|dc| Iv3::point((dc - normal * normal.dot(dc)) / len));
+        let [p, pu, pv, n] = [p, su, sv, normal].map(Iv3::point);
+        Some(Patch {
+            p,
+            pu,
+            pv,
+            n,
+            nu,
+            nv,
+        })
     }
 
     /// Bounds of `f` and its gradient over the patch and the twist's span, about `center`, and

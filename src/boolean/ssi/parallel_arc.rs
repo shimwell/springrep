@@ -1,4 +1,4 @@
-//! Tangent iso-curves shared by a polynomial spline patch and a torus or cylinder.
+//! Tangent iso-curves shared by a spline patch and a torus or cylinder.
 
 use super::{Curve, Frame, Point3, SsiCurve, Surface, Vec3, tol};
 use crate::geom::{NurbsCurve, NurbsSurface, bernstein::Net, bezier_runs};
@@ -191,6 +191,65 @@ fn cylinder_edges(
     arcs
 }
 
+/// A roll's sections run along v. Its known contact with the wall
+/// can lie at either end. Check the whole side and exclude a second
+/// contact band before telling the boolean about it.
+pub(crate) fn rolled_contact(
+    patch: &NurbsSurface,
+    c: &crate::geom::Cylinder,
+) -> Option<NurbsCurve> {
+    let (v0, v1) = patch.domain().1;
+    for v in [v0, v1] {
+        let iso = patch.iso_curve(false, v);
+        if certified(patch, &iso, false, v, c.frame, c.radius, None)
+            && only_contact(patch, c.frame, c.radius, v)
+        {
+            return Some(iso);
+        }
+    }
+    None
+}
+
+/// Bound the whole patch in homogeneous coordinates. In each transverse
+/// section the first two coefficients of squared radial gap are within
+/// the contact band and all others strictly outside on the same side.
+/// By variation diminution the section leaves the band exactly once.
+fn only_contact(patch: &NurbsSurface, frame: Frame, r: f64, fixed: f64) -> bool {
+    let mut sign = 0.;
+    patch.beziers().iter().all(|b| {
+        let (rows, cols) = b.shape();
+        let net = |axis: Vec3| Net {
+            rows,
+            cols,
+            c: b.points()
+                .iter()
+                .map(|&[x, y, z, h]| (Vec3::new(x, y, z) - frame.origin * h).dot(axis))
+                .collect(),
+        };
+        let x = net(frame.x);
+        let y = net(frame.y);
+        let h = Net {
+            rows,
+            cols,
+            c: b.points().iter().map(|p| p[3]).collect(),
+        };
+        let d = x.times(&x).plus(&y.times(&y));
+        let w = h.times(&h);
+        d.c.iter().zip(w.c).enumerate().all(|(k, (a, w))| {
+            let i = k % d.cols;
+            let gap = a - r * r * w;
+            if (fixed == b.lo.y && i < 2) || (fixed == b.hi.y && i >= d.cols - 2) {
+                gap.abs() <= tol::LINEAR * r * w
+            } else {
+                if sign == 0. {
+                    sign = gap.signum();
+                }
+                sign * gap > tol::LINEAR * (2. * r + tol::LINEAR) * w
+            }
+        })
+    })
+}
+
 /// Restrict the net and its transverse derivative to the proposed
 /// parameter. Both use the free direction's basis, so knot insertion
 /// gives their Bernstein coefficients over exactly the same spans.
@@ -233,15 +292,18 @@ fn certified(
         let ctrl: Vec<_> = (0..free)
             .map(|j| {
                 let mut sum = Vec3::ZERO;
+                let mut denom = 0.;
                 for (h, &weight) in basis[order][..=p].iter().enumerate() {
                     let index = if along_v {
                         (i - p + h) * nv + j
                     } else {
                         j * nv + i - p + h
                     };
-                    sum += frame.to_local(patch.control_points()[index]) * weight;
+                    let h = weight * patch.weights().map_or(1., |w| w[index]);
+                    sum += frame.to_local(patch.control_points()[index]) * h;
+                    denom += h;
                 }
-                [sum.x, sum.y, sum.z, 1.]
+                [sum.x, sum.y, sum.z, denom]
             })
             .collect();
         bezier_runs(iso.degree(), iso.knots(), &ctrl, &cuts)
@@ -261,19 +323,43 @@ fn certified(
         .zip(across.iter())
         .all(|(a, b)| match latitude {
             Some(lat) => span(nets(a), nets(b), r, lat),
-            None => cylinder_span(nets(a), nets(b), r),
+            None => {
+                let weight = |row: &[[f64; 4]]| Net {
+                    rows: 1,
+                    cols: row.len(),
+                    c: row.iter().map(|q| q[3]).collect(),
+                };
+                cylinder_span(nets(a), nets(b), weight(a), weight(b), r)
+            }
         })
 }
 
 /// With R = (x,y,0) and N the patch normal, bound |R × N| by
 /// TANGENT times a positive lower bound on |R · N|. This also
 /// excludes a singular patch anywhere along the span.
-fn cylinder_span([x, y, z]: [Net; 3], [u, v, w]: [Net; 3], r: f64) -> bool {
-    let d = x.times(&x).plus(&y.times(&y));
-    if !d.c.iter().all(|a| (a - r * r).abs() <= tol::LINEAR * r) {
+fn cylinder_span(pos: [Net; 3], across: [Net; 3], h: Net, dh: Net, r: f64) -> bool {
+    let [x, y, _] = &pos;
+    let d = x.times(x).plus(&y.times(y));
+    if h.range().0 <= 0.
+        || !d
+            .c
+            .iter()
+            .zip(h.times(&h).c)
+            .all(|(a, b)| (a - r * r * b).abs() <= tol::LINEAR * r * b)
+    {
         return false;
     }
-    let [dx, dy, dz] = [&x, &y, &z].map(|n| n.derivative(false));
+    // The numerators of the quotient rule share the same positive
+    // denominator, which cancels from the angle test.
+    let along = pos.each_ref().map(|n| n.derivative(false));
+    let polynomial = h.range() == (1., 1.) && dh.range() == (0., 0.);
+    let ([u, v, w], [dx, dy, dz]) = if polynomial {
+        (across, along)
+    } else {
+        let partial =
+            |dp: [Net; 3], dw: &Net| [0, 1, 2].map(|i| dp[i].times(&h).minus(&pos[i].times(dw)));
+        (partial(across, &dh), partial(along, &h.derivative(false)))
+    };
     let nx = v.times(&dz).minus(&w.times(&dy));
     let ny = w.times(&dx).minus(&u.times(&dz));
     let nz = u.times(&dy).minus(&v.times(&dx));
@@ -281,8 +367,9 @@ fn cylinder_span([x, y, z]: [Net; 3], [u, v, w]: [Net; 3], r: f64) -> bool {
     let (lo, hi) = radial.range();
     let bound = lo.max(-hi);
     let max = |n: Net| n.c.iter().map(|v| v.abs()).fold(0., f64::max);
+    let axial = if polynomial { nz } else { h.times(&nz) };
     bound > 0.
-        && max(x.times(&ny).minus(&y.times(&nx))).hypot((r + tol::LINEAR) * max(nz))
+        && max(x.times(&ny).minus(&y.times(&nx))).hypot((r + tol::LINEAR) * max(axial))
             <= tol::TANGENT * bound
 }
 
@@ -342,28 +429,85 @@ mod tests {
         for (bulge, slope) in [(1e-4, 0.0), (0.0, 1e-3)] {
             // At u=0 the boundary either bows away from x=1 between
             // the ends, or lies on it but crosses the cylinder.
-            let net = [0.0, 1.0]
+            let net: Vec<_> = [0.0, 1.0]
                 .into_iter()
                 .flat_map(|u| {
                     [-1.0, 0.0, 1.0]
                         .map(|z| Vec3::new(1.0 + slope * u + bulge * (1.0 - z * z), u, z))
                 })
                 .collect();
-            let patch = NurbsSurface::new(
-                (1, 2),
-                (
-                    vec![0.0, 0.0, 1.0, 1.0],
-                    vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
-                ),
-                (2, 3),
-                net,
-                None,
-            )
-            .unwrap();
-            let mut seeds = std::borrow::Cow::Owned(vec![Vec3::X - Vec3::Z, Vec3::X + Vec3::Z]);
-            assert!(cylinder_edges(&patch, &cylinder, &mut seeds).is_empty());
-            assert_eq!(seeds.len(), 2);
+            for weights in [None, Some(vec![1., 2., 4., 3., 6., 12.])] {
+                let patch = NurbsSurface::new(
+                    (1, 2),
+                    (
+                        vec![0.0, 0.0, 1.0, 1.0],
+                        vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                    ),
+                    (2, 3),
+                    net.clone(),
+                    weights,
+                )
+                .unwrap();
+                let side = patch.iso_curve(true, 0.);
+                assert!(!certified(&patch, &side, true, 0., Frame::WORLD, 1., None));
+                let mut seeds = std::borrow::Cow::Owned(vec![Vec3::X - Vec3::Z, Vec3::X + Vec3::Z]);
+                assert!(cylinder_edges(&patch, &cylinder, &mut seeds).is_empty());
+                assert_eq!(seeds.len(), 2);
+            }
         }
+    }
+
+    #[test]
+    fn a_rational_tangent_side_is_certified_over_the_whole_ruling() {
+        // A rationally parameterized plane x=1 touches the cylinder
+        // only at y=0. A seed inside the contact band need not be
+        // within LINEAR of the ruling.
+        let patch = NurbsSurface::new(
+            (1, 1),
+            (vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]),
+            (2, 2),
+            vec![
+                Vec3::X,
+                Vec3::X + Vec3::Y,
+                Vec3::X + Vec3::Z,
+                Vec3::X + Vec3::Y + Vec3::Z,
+            ],
+            Some(vec![1., 2., 3., 6.]),
+        )
+        .unwrap();
+        let cylinder = Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.,
+        };
+        let c = rolled_contact(&patch, &cylinder).unwrap();
+        assert!(c.eval(0.).dist(Vec3::X) <= tol::LINEAR);
+        assert!(c.eval(1.).dist(Vec3::X + Vec3::Z) <= tol::LINEAR);
+    }
+
+    #[test]
+    fn a_roll_with_another_crossing_does_not_supply_a_contact() {
+        // (1-t²,t,z) has the same tangent ruling at t=0 as the
+        // plane x=1, but also crosses at t=1. Geometric progressions
+        // of weights only change the parameterization.
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|z| [(1., 0.), (1., 1.), (-3., 2.)].map(|(x, y)| Vec3::new(x, y, z)))
+            .collect();
+        let patch = NurbsSurface::new(
+            (1, 2),
+            (vec![0., 0., 1., 1.], vec![0., 0., 0., 1., 1., 1.]),
+            (2, 3),
+            net,
+            Some(vec![1., 2., 4., 3., 6., 12.]),
+        )
+        .unwrap();
+        let cylinder = Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.,
+        };
+        let side = patch.iso_curve(false, 0.);
+        assert!(certified(&patch, &side, false, 0., Frame::WORLD, 1., None));
+        assert!(rolled_contact(&patch, &cylinder).is_none());
     }
 
     #[test]

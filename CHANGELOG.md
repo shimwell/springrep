@@ -5,13 +5,32 @@
 `boolean::imprint_within` imprints parts modelled separately whose faces meant
 to touch lie up to a contact tolerance apart, each a fit of its own. A face
 within the tolerance of its mate's surface is laid on it, its edges keeping
-their distance from it as local tolerances. Faces that touch through one
-another take one surface. A face spanning two faces of its mate, or staggered
-from its mate, is first cut along its mate's outline. `Glue::Off` is refused
-with a tolerance (#999).
+their distance from it as local tolerances. The distance is bounded over the
+whole face, and a face not shown to lie within the tolerance is refused. Faces
+that touch through one another take one surface. A face spanning two faces of
+its mate, or staggered from its mate, is first cut along its mate's outline.
+`Glue::Off` is refused with a tolerance (#999).
+
+A shallow cylinder cut can be fitted where both parameter lines of
+a spline patch run nearly along the cut (#1043).
+
+Imprinting again pairs two rational spline faces of one cylinder written
+from different angles, whose parameters follow each other by a Möbius
+map, and no longer widens the guard of a projected trim past its ends
+where the trim's parameter runs unevenly across the face (#1039).
+
+Rounding a leaning rod's foot across a wall and a cylindrical deck
+keeps the round's contact with the deck as the radius varies (#1045).
+
+Uniting a thin pushed ring with a stepped shaft keeps the seam and
+rim of the inner wall separate where they nearly touch (#1041).
 
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
+
+Short steps along a spline edge on a cylinder, or another surface with an axis,
+skip the exact angle test, as those along a line or a conic do. Drilling 36
+cross holes in a rod takes about 60% of the work (#1033).
 
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
@@ -21,6 +40,11 @@ patch in either operand order (#1022).
 
 Fitting a cylinder cut can follow the curved branch when the first
 point lies just beyond a saddle on a spline patch (#1026).
+
+`overlap` and `meeting` find a solid whole inside another wherever it lies. A
+ray out through an edge or a corner of the outer one's mesh was counted twice, so
+some were called apart, and some in a void were called held. For the same reason
+`swept_contact` could pass over a wall when its ray touched an edge (#1024).
 
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
@@ -259,6 +283,11 @@ Meshing a long thread is faster. Each step along a spline edge on a cylinder,
 or another surface with an axis, read all of the edge's control points, so the
 time grew with the square of the number of turns (#936).
 
+Writing a STEP file works out each pcurve on an open spline face once, not up to
+three times, and a finer fit of one keeps the points it has. A threaded rod takes
+about a third of the work. The last digits of a fitted pcurve, and of a spline
+face's net, which is cut to its pcurves, can change (#1020).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted
@@ -374,6 +403,14 @@ read in the ball itself, by more than its axis can stay clear of: the motion is
 cut into stretches and the ball is swept over each with its axis along the way
 the center moves there. Such a sweep was refused before, naming a sphere whose
 grazing circle runs over a pole.
+
+`sweep::solid` reads each grazing curve of a spline face on its own where the
+face has several that run the same way, as a thread's flank that winds more
+than once round the motion's axis has. They were read as one curve that jumped
+from one to the other, and the sweep failed with a swept surface's fit not
+reaching its tolerance. A curve is also carried on smoothly past where its face
+holds it, where the surface fitted to its sweep reaches past the face, and a
+grazing curve that crosses a sharp corner of a face is traced across it.
 
 `step::read` reads a ball with a hole in its side, such as a flat cut or a bite
 taken out by another ball, when the file marks a pole with a vertex loop. It is

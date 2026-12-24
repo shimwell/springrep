@@ -585,6 +585,96 @@ fn a_weighted_patch_parts_from_a_plane_at_an_interior_knot() {
     }
 }
 
+/// A quarter turn of the cylinder of radius `r` about z from the angle `start`, over heights
+/// `-h/2..h/2`: along u one rational quadratic arc, its middle control point where the arc's end
+/// tangents meet and weighted `1/√2`, and a line along v, as a cylinder converted to a spline is
+/// written.
+fn spline_quarter(r: f64, h: f64, start: f64) -> Surface {
+    use springrep::{geom::NurbsSurface, math::Point3};
+    let rows = [
+        (r, start, 1.0),
+        (r * 2f64.sqrt(), start + PI / 4.0, 0.5f64.sqrt()),
+        (r, start + PI / 2.0, 1.0),
+    ];
+    let ctrl = rows
+        .iter()
+        .flat_map(|&(reach, angle, _)| {
+            [-h / 2.0, h / 2.0].map(|z| Point3::new(reach * angle.cos(), reach * angle.sin(), z))
+        })
+        .collect();
+    let weights = rows.iter().flat_map(|&(_, _, w)| [w, w]).collect();
+    let knots = (
+        vec![0.0, 0.0, 0.0, PI / 2.0, PI / 2.0, PI / 2.0],
+        vec![0.0, 0.0, h, h],
+    );
+    let s = NurbsSurface::new((2, 1), knots, (3, 2), ctrl, Some(weights)).unwrap();
+    Surface::Nurbs(Box::new(s))
+}
+
+#[test]
+fn spline_quarter_turns_of_one_cylinder_from_other_angles_meet_where_they_overlap() {
+    // A quarter cylinder of radius 5 from 0 to 90 degrees, and a quarter shell from 5 to 7 from 45
+    // to 135, both 10 high: they meet on the cylinder of radius 5 from 45 to 90 degrees. With the
+    // faces on that cylinder written as rational spline arcs, each from its own angle, the two
+    // splines' parameters follow each other by a Möbius map, not an affine one.
+    use springrep::math::Vec2;
+    let (r, t, h) = (5.0, 2.0, 10.0);
+    let polar = |reach: f64, angle: f64| Vec2::new(reach * angle.cos(), reach * angle.sin());
+    let frame = Frame::new(Vec3::new(0.0, 0.0, -h / 2.0), Vec3::Z, Vec3::X).unwrap();
+    let core = Profile::outline(vec![
+        NamedSegment::line(Vec2::new(0.0, 0.0), polar(r, 0.0), "start"),
+        NamedSegment::arc(Vec2::new(0.0, 0.0), r, 0.0, PI / 2.0, "round"),
+        NamedSegment::line(polar(r, PI / 2.0), Vec2::new(0.0, 0.0), "end"),
+    ]);
+    let (q, three_q) = (PI / 4.0, 3.0 * PI / 4.0);
+    let shell = Profile::outline(vec![
+        NamedSegment::line(polar(r, q), polar(r + t, q), "start"),
+        NamedSegment::arc(Vec2::new(0.0, 0.0), r + t, q, PI / 2.0, "outer"),
+        NamedSegment::line(polar(r + t, three_q), polar(r, three_q), "end"),
+        NamedSegment::arc(Vec2::new(0.0, 0.0), r, three_q, -PI / 2.0, "inner"),
+    ]);
+    // Each solid with its face on the cylinder of radius `r` put on the spline quarter turn from
+    // `start`, the same cylinder.
+    let on_spline = |profile: &Profile, start: f64, name: &str| {
+        let b = extrude(profile, &frame, h, name).unwrap();
+        let f = b
+            .face_ids()
+            .find(|&f| matches!(&b.face(f).surface, Surface::Cylinder(c) if (c.radius - r).abs() < 1e-12))
+            .unwrap();
+        springrep::edit::move_faces(&b, &[(f, spline_quarter(r, h, start))].into()).unwrap()
+    };
+    let core = on_spline(&core, 0.0, "core");
+    let shell = on_spline(&shell, q, "shell");
+    close(measure::volume(&core), PI * r * r * h / 4.0);
+    close(
+        measure::volume(&shell),
+        PI * ((r + t) * (r + t) - r * r) * h / 4.0,
+    );
+    // One contact, over the quarter of the turn they share: r·(π/4)·h. The shell's two pieces
+    // of its face on the cylinder are not unified again: its contact piece takes the core's
+    // spline, another form of the same cylinder.
+    let area = r * q * h;
+    for (parts, counts) in [([&core, &shell], [6, 7]), ([&shell, &core], [7, 6])] {
+        for glue in [Glue::Off, Glue::Partial] {
+            let out = imprint(&parts, glue).unwrap();
+            for (k, b) in out.parts.iter().enumerate() {
+                assert_eq!(b.face_count(), counts[k]);
+                assert_eq!(out.sources[k].len(), counts[k]);
+                assert!(check::check(b).is_empty());
+                close(measure::volume(b), measure::volume(parts[k]));
+            }
+            let [c] = &out.contacts[..] else {
+                panic!("{:?}", out.contacts)
+            };
+            close(measure::face_area(&out.parts[c.a.0], c.a.1), area);
+            close(measure::face_area(&out.parts[c.b.0], c.b.1), area);
+        }
+        // Neither face meets the other whole.
+        let out = imprint(&parts, Glue::Full).unwrap();
+        assert!(out.contacts.is_empty());
+    }
+}
+
 #[test]
 fn roofs_that_part_past_a_knot_are_refused() {
     // The base follows z = 2 + x(2 − x)/2 up to its knot at x = 1 and bends down after it: with

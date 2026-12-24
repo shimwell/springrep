@@ -394,7 +394,7 @@ fn a_tumbled_ball_funnel_lies_on_its_closed_form() {
 }
 
 /// The nine-point rational circle of degree two: its unit control points and weights.
-fn circle9() -> ([(f64, f64); 9], [f64; 9], Vec<f64>) {
+pub(in crate::sweep::solid) fn circle9() -> ([(f64, f64); 9], [f64; 9], Vec<f64>) {
     let h = std::f64::consts::FRAC_1_SQRT_2;
     let pts = [
         (1.0, 0.0),
@@ -622,6 +622,57 @@ fn the_twist_bounds_hold_a_motion_along_a_path() {
     for c in 0..3 {
         assert!(o2[c].d.lo <= o1.0[c].d.hi && o1.0[c].d.lo <= o2[c].d.hi);
         assert!(v2[c].d.lo <= v1.0[c].d.hi && v1.0[c].d.lo <= v2[c].d.hi);
+    }
+}
+
+// The rate's derivatives on a rational spline and on an extrusion, tumbled and riding a path, are
+// those its values give by central differences: of a step of the cube root of the rounding unit,
+// each good to the square of that (Press et al., Numerical Recipes, 3rd ed., sec. 5.7).
+#[test]
+fn the_rate_s_derivatives_are_those_of_its_values() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let rim = crate::geom::NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![Vec3::X, Vec3::X + Vec3::Y, Vec3::Y],
+        Some(vec![1.0, w, 1.0]),
+    )
+    .unwrap();
+    let extrusion = Surface::Extrusion(Box::new(crate::geom::Extrusion {
+        curve: Curve::Nurbs(Box::new(rim)),
+        dir: Vec3::new(0.2, 0.1, 1.0),
+    }));
+    let mut net = Vec::new();
+    for i in 0..3 {
+        for j in 0..3 {
+            net.push(Vec3::new(i as f64, j as f64, 0.3 * (i * i + 2 * j) as f64));
+        }
+    }
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let weights = vec![1.0, 0.8, 1.0, 0.7, 1.2, 0.9, 1.0, 1.1, 1.0];
+    let spline =
+        NurbsSurface::new((2, 2), (knots.clone(), knots), (3, 3), net, Some(weights)).unwrap();
+    let h = f64::EPSILON.cbrt();
+    for s in [extrusion, Surface::Nurbs(Box::new(spline))] {
+        for m in [tumble(), along_a_bezier()] {
+            // The last is past the end of `v`, where the surface runs on.
+            for x in [[0.3, 0.4, 0.2], [0.7, 0.2, 0.6], [0.55, 1.1, 0.85]] {
+                let at = |x: [f64; 3]| rate(&s, &m, x[0], x[1], x[2]);
+                let tw = twist(&m, D::var(x[2], x[2])).unwrap();
+                let (g, d) = rate_d1(&s, &tw, Vec2::new(x[0], x[1])).unwrap();
+                let size = 1.0 + tw.0.value().mag() + tw.1.value().mag();
+                assert!((g - at(x)).abs() <= 1e-13 * size, "{g} {}", at(x));
+                for k in 0..3 {
+                    let (mut a, mut b) = (x, x);
+                    a[k] -= h;
+                    b[k] += h;
+                    let want = (at(b) - at(a)) / (b[k] - a[k]);
+                    // A hundred for the third derivatives, against the rate's size.
+                    let error = 100.0 * h * h * size;
+                    assert!((d[k] - want).abs() <= error, "{k}: {} {want}", d[k]);
+                }
+            }
+        }
     }
 }
 

@@ -81,13 +81,15 @@ enum Kind {
     Across {
         minus: bool,
     },
-    /// Where the face has a [`Graph`](super::Graph), the parameter `along` solved inside its
-    /// sheets that rise along it where `rising` and fall where not, the coordinate the other.
-    /// Each sheet proves the rate monotone along `along` over its box, so where it changes sign
-    /// between the box's two sides it has the one zero between, found to rounding.
+    /// Where the face has a [`Graph`](super::Graph), the parameter `along` solved inside the
+    /// sheets of its curve `part`, which rise along it where `rising` and fall where not, the
+    /// coordinate the other. Each sheet proves the rate monotone along `along` over its box, so
+    /// where it changes sign between the box's two sides it has the one zero between, found to
+    /// rounding.
     Solved {
         along: usize,
         rising: bool,
+        part: usize,
     },
 }
 
@@ -119,6 +121,11 @@ fn steep(ctx: &Ctx, f: usize) -> bool {
     // A rate the same all along each ruling grazes along whole rulings.
     change <= 1e-9 * size || (on > 0 && (on as f64) < 0.1 * ((n + 1) * m) as f64)
 }
+
+/// The most steps of Newton's a curve is carried past an end of its solved parameter by: a stop,
+/// not a setting. The steps near a simple zero by squares, so they are down to rounding in a few;
+/// where they are not by this many the curve is not carried on there, and no point is given.
+const NEWTON: usize = 64;
 
 /// The grazing curve of face `face` over the span.
 pub(super) struct CharMap<'c, 'a> {
@@ -156,14 +163,18 @@ impl<'c, 'a> CharMap<'c, 'a> {
                             .into(),
                     ));
                 }
-                [true, false]
-                    .into_iter()
-                    .filter(|&r| g.funnel.sheets.iter().any(|s| s.rising == r))
-                    .map(|rising| Kind::Solved {
-                        along: g.along,
-                        rising,
-                    })
-                    .collect()
+                // One curve for each part of the graph, in the order the parts are counted.
+                let mut kinds = Vec::new();
+                for (sheet, &part) in g.funnel.sheets.iter().zip(&g.parts) {
+                    if part == kinds.len() {
+                        kinds.push(Kind::Solved {
+                            along: g.along,
+                            rising: sheet.rising,
+                            part,
+                        });
+                    }
+                }
+                kinds
             }
             (None, surface) => CharMap::closed_kinds(ctx, f, surface),
         };
@@ -369,8 +380,138 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let u = self.across(tau, x)?;
                 Some(Vec2::new(if minus { u.1 } else { u.0 }, x))
             }
-            Kind::Solved { along, rising } => self.solved(tau, x, along, rising),
+            Kind::Solved {
+                along,
+                rising,
+                part,
+            } => self.continued(tau, x, (along, part), rising),
         }
+    }
+
+    /// [`CharMap::solved`], carried on past where the curve's boxes reach. A surface fitted to the
+    /// curve's sweep is fitted over a whole box of the plane, and asks for the curve where the
+    /// graph does not hold it: a rounding past the face's own parameters or the span's instants,
+    /// where a side of the face's sweep ends there, and past the instant the curve leaves the face
+    /// through an end of the parameter it is solved along. The graph is proved inside its boxes
+    /// alone, so there the curve is carried on along its tangent, which the fit can follow: where
+    /// the rate `g` is zero along the curve, the solved parameter moves by `−g_x / g_y` for each
+    /// step of the coordinate and by `−g_τ / g_y` for each step of the instant; and where the
+    /// curve has left through an end of the solved parameter, it is the zero of the rate past
+    /// that end, where the surface runs on, found by Newton's steps from the end. The rate's
+    /// derivatives are the exact ones the funnel's bounds are of ([`funnel::rate_d1`]). `None`
+    /// where the steps find no such zero, or the surface has no tangent plane.
+    fn continued(&self, tau: f64, x: f64, of: (usize, usize), rising: bool) -> Option<Vec2> {
+        if let Some(on) = self.solved(tau, x, of, rising) {
+            return Some(on);
+        }
+        let g = self.ctx.faces[self.face].graph.as_ref()?;
+        let (along, other) = (of.0, 1 - of.0);
+        // How far the curve's boxes reach: in the coordinate, the solved parameter, the instant.
+        let axes = [other, along, 2];
+        let mut reach: Option<[(f64, f64); 3]> = None;
+        for (sh, _) in g
+            .funnel
+            .sheets
+            .iter()
+            .zip(&g.parts)
+            .filter(|x| *x.1 == of.1)
+        {
+            let r = reach.get_or_insert(axes.map(|k| (sh.lo[k], sh.hi[k])));
+            for (r, k) in r.iter_mut().zip(axes) {
+                *r = (r.0.min(sh.lo[k]), r.1.max(sh.hi[k]));
+            }
+        }
+        let reach = reach?;
+        let (c, t) = (
+            x.clamp(reach[0].0, reach[0].1),
+            tau.clamp(reach[2].0, reach[2].1),
+        );
+        let step = |k: usize, h: f64| {
+            if k == 0 {
+                Vec2::new(h, 0.0)
+            } else {
+                Vec2::new(0.0, h)
+            }
+        };
+        // The motion at the instant, with its rate, which the rate's derivatives are read from.
+        let tw = funnel::twist(self.ctx.motion, D::var(t, t))?;
+        let s = self.surface();
+        let on = match self.solved(t, c, of, rising) {
+            Some(on) => on,
+            None => {
+                // The rate as the graph reads it, turned to rise along the solved parameter.
+                let turn = if rising { 1.0 } else { -1.0 };
+                let line = |y: f64| step(other, c) + step(along, y);
+                let rate = |y: f64| {
+                    let uv = line(y);
+                    turn * funnel::rate(s, self.ctx.motion, uv.x, uv.y, t)
+                };
+                let (lo, hi) = reach[1];
+                // Positive at the low end, the zero is below it; negative at the high end, above.
+                let end = if rate(lo) > 0.0 {
+                    lo
+                } else if rate(hi) < 0.0 {
+                    hi
+                } else {
+                    return None;
+                };
+                // Newton's steps from that end, to the zero the curve runs on to past it, where
+                // the surface does: the same curve, as smooth past the end as before it. No
+                // further from the end than the boxes reach along the parameter, and nowhere
+                // the rate does not rise: past either the curve is not carried on.
+                let far = hi - lo;
+                let mut y = end;
+                let mut settled = false;
+                for _ in 0..NEWTON {
+                    let (g, d) = funnel::rate_d1(s, &tw, line(y))?;
+                    let slope = turn * d[along];
+                    if slope <= 0.0 {
+                        return None;
+                    }
+                    let next = y - turn * g / slope;
+                    if (next - end).abs() > far {
+                        return None;
+                    }
+                    let moved = (next - y).abs();
+                    y = next;
+                    // The step just taken, which bounds what is left once the steps shrink by
+                    // squares, is within the rounding of the parameter it moves.
+                    if moved <= 4.0 * f64::EPSILON * (y.abs() + far) {
+                        settled = true;
+                        break;
+                    }
+                }
+                if !settled {
+                    return None;
+                }
+                line(y)
+            }
+        };
+        if t == tau && c == x {
+            return Some(on);
+        }
+        let (_, d) = funnel::rate_d1(s, &tw, on)?;
+        let (gy, gx, drift) = (d[along], d[other], d[2]);
+        if gy == 0.0 {
+            return None;
+        }
+        let y = -(gx * (x - c) + drift * (tau - t)) / gy;
+        Some(on + step(other, x - c) + step(along, y))
+    }
+
+    /// The curve of the face's graph that its point `uv` at `tau` is on, among those of the sense
+    /// `rising` along `along`: the one whose sheet holds the point, or is nearest it where the
+    /// point is a rounding outside them all.
+    fn part_at(&self, tau: f64, uv: Vec2, along: usize, rising: bool) -> Option<usize> {
+        let g = self.ctx.faces[self.face].graph.as_ref()?;
+        let p = [uv.x, uv.y, tau];
+        g.funnel
+            .sheets
+            .iter()
+            .zip(&g.parts)
+            .filter(|(sh, _)| sh.along == along && sh.rising == rising)
+            .min_by(|a, b| a.0.beyond(p).total_cmp(&b.0.beyond(p)))
+            .map(|(_, &part)| part)
     }
 
     /// The sign of the rate's slope along `along` at the face's point `uv` at `tau`, as a sheet
@@ -396,10 +537,16 @@ impl<'c, 'a> CharMap<'c, 'a> {
     }
 
     /// The curve's point at `x` at `tau` where the face's graph gives it ([`Kind::Solved`]): the
-    /// one zero of the rate along `along` in a sheet that holds `x` and `tau` and changes sign
-    /// across it, rising or falling as `rising` says. `None` where no sheet holds one, or where
-    /// two sheets hold different ones.
-    fn solved(&self, tau: f64, x: f64, along: usize, rising: bool) -> Option<Vec2> {
+    /// one zero of the rate along `along` in a sheet of the curve `part` that holds `x` and `tau`
+    /// and changes sign across it, rising or falling as `rising` says. `None` where no sheet
+    /// holds one, or where two sheets hold different ones.
+    fn solved(
+        &self,
+        tau: f64,
+        x: f64,
+        (along, part): (usize, usize),
+        rising: bool,
+    ) -> Option<Vec2> {
         let g = self.ctx.faces[self.face].graph.as_ref()?;
         let other = 1 - along;
         let s = self.surface();
@@ -411,13 +558,16 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 Vec2::new(x, y)
             }
         };
+        // The rate at a point of the line: the normal's part of the velocity there.
         let rate = |y: f64| {
             let uv = at(y);
-            s.normal(uv.x, uv.y).dot(tw.at(s.eval(uv.x, uv.y)))
+            let (p, normal) = s.eval_with_normal(uv.x, uv.y);
+            normal.dot(tw.at(p))
         };
         let mut found: Option<f64> = None;
-        for sh in &g.funnel.sheets {
-            if sh.along != along
+        for (sh, &of) in g.funnel.sheets.iter().zip(&g.parts) {
+            if of != part
+                || sh.along != along
                 || sh.rising != rising
                 || x < sh.lo[other]
                 || x > sh.hi[other]
@@ -550,9 +700,15 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (mine, other) = if minus { (m, p) } else { (p, m) };
                 gap(uv.x, mine) <= gap(uv.x, other)
             }),
-            Kind::Solved { along, rising } => self
-                .slope(tau, uv, along)
-                .is_some_and(|d| (d > 0.0) == rising),
+            Kind::Solved {
+                along,
+                rising,
+                part,
+            } => {
+                self.slope(tau, uv, along)
+                    .is_some_and(|d| (d > 0.0) == rising)
+                    && self.part_at(tau, uv, along, rising) == Some(part)
+            }
             _ => true,
         }
     }
@@ -560,7 +716,18 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// The curve's point at `x` at `tau`, on the body.
     pub(super) fn point(&self, tau: f64, x: f64) -> Option<Point3> {
         let uv = self.uv(tau, x)?;
-        Some(self.surface().eval(uv.x, uv.y))
+        let s = self.surface();
+        if let (Kind::Solved { .. }, Surface::Nurbs(n)) = (self.kind, s) {
+            // Past its own parameters a spline surface has no point: its tangent plane at their
+            // side carries the curve on.
+            let ((u0, u1), (v0, v1)) = n.domain();
+            let on = Vec2::new(uv.x.clamp(u0, u1), uv.y.clamp(v0, v1));
+            if on != uv {
+                let (p, su, sv) = s.d1(on.x, on.y);
+                return Some(p + su * (uv.x - on.x) + sv * (uv.y - on.y));
+            }
+        }
+        Some(s.eval(uv.x, uv.y))
     }
 
     /// The coordinate of the face's point `uv`, on the curve at `tau`.

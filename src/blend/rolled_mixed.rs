@@ -1211,8 +1211,13 @@ pub(super) fn blend(
             }
         }
     }
+    let faces_of = |members: &[usize]| -> BTreeSet<FaceId> {
+        members.iter().flat_map(|&i| picked[i].faces).collect()
+    };
+    let mut rolled_walls = Vec::new();
     for (r, members) in runs.iter().enumerate() {
         let run_ends = ends_of(members);
+        let walls = faces_of(members);
         for f in tools[r].face_ids() {
             let names = &tools[r].face(f).names;
             if names.is_empty() || !names.iter().all(|n| blend_names.contains(n)) {
@@ -1221,6 +1226,12 @@ pub(super) fn blend(
             let Surface::Nurbs(s) = &tools[r].face(f).surface else {
                 continue;
             };
+            // Remember which cylinders this round rolled against.
+            for &wall in &walls {
+                if matches!(body.face(wall).surface, Surface::Cylinder(_)) {
+                    rolled_walls.push((&body.face(wall).surface, &tools[r].face(f).surface));
+                }
+            }
             let ((u0, u1), _) = s.domain();
             for k in 0..8 {
                 let u = u0 + (u1 - u0) * (k as f64 + 0.5) / 8.0;
@@ -1255,9 +1266,6 @@ pub(super) fn blend(
         }
     }
     // The kept side lies on its face of the body; every other face but the blend's is cut away.
-    let faces_of = |members: &[usize]| -> BTreeSet<FaceId> {
-        members.iter().flat_map(|&i| picked[i].faces).collect()
-    };
     // A piece the boolean does not take is tried again once after the rest: where its faces meet
     // the body's nearly along a contact, as where a neighbour's piece has just cut a face it lies
     // on, joining it to the body the neighbour left can come out where joining it before does not.
@@ -1303,12 +1311,44 @@ pub(super) fn blend(
         } else {
             boolean::Op::Difference
         };
+        // The fitted round can dip just inside its own wall. Supply
+        // the contact both when joining the round and when a later
+        // piece's cut face meets it. Check the actual cylinder.
+        let mut contacts = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(wall, patch) in &rolled_walls {
+            for (x, y, swap) in [(&out, &tool, false), (&tool, &out, true)] {
+                for i in x.face_ids().filter(|&i| x.face(i).surface == *patch) {
+                    let Surface::Nurbs(s) = &x.face(i).surface else {
+                        continue;
+                    };
+                    for j in y.face_ids() {
+                        let other = &y.face(j).surface;
+                        let Surface::Cylinder(c) = other else {
+                            continue;
+                        };
+                        let faces = if swap { [j, i] } else { [i, j] };
+                        if !boolean::same_domain(other, wall) || !seen.insert(faces) {
+                            continue;
+                        }
+                        let Some(iso) = boolean::ssi::rolled_contact(s, c) else {
+                            continue;
+                        };
+                        let range = iso.domain();
+                        contacts.push(boolean::Touching {
+                            faces,
+                            at: boolean::Touched::Along(Curve::Nurbs(Box::new(iso)), range),
+                        });
+                    }
+                }
+            }
+        }
         // A piece joined after one it crosses meets that one's round along the crease found
         // from its sections, as the corner between them did.
         let known = boolean::Known {
             cuts: cuts_along(&out, &tool, &every_crease),
             facts,
-            ..Default::default()
+            contacts,
         };
         match boolean::boolean_known(ctx, &out, &tool, op, &known) {
             Ok(joined) => out = joined,
@@ -1583,6 +1623,12 @@ mod tests {
 
     #[test]
     fn a_leaning_rod_s_foot_round_crosses_from_a_plane_wall_onto_a_cylindrical_deck() {
+        for r in [0.2, f64::from_bits(0.2_f64.to_bits() - 1)] {
+            leaning_rod(r);
+        }
+    }
+
+    fn leaning_rod(r: f64) {
         // A floor 2 thick with a wall at x ≤ 0 standing on it, the wall's top the cylinder of
         // radius 20 about the line x = −2.5, z = −16 along y, and a rod of radius 1.5 leaning back
         // into the wall through the floor and out above the wall's top, as a boat's rod holder
@@ -1590,7 +1636,6 @@ mod tests {
         // the wall for its top the chain turns over the wall's convex top edge: the runs cross
         // there, each stopping on the other's wall, the top cut by its own cylinder. Every point
         // of the round lies on a ball of the round's radius touching the rod and one of the three.
-        let r = 0.2;
         let p = Vec2::new;
         let (xc, zc, big) = (-2.5f64, -16.0f64, 20.0f64);
         let top_x = |x: f64| zc + (big * big - (x - xc).powi(2)).sqrt();

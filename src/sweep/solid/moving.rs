@@ -496,6 +496,67 @@ struct Face {
 struct Graph {
     along: usize,
     funnel: Funnel,
+    /// Of each sheet, the curve it is a piece of: sheets that rise or fall alike and whose boxes
+    /// touch, one after another, are one curve's. A face that winds more than once round the
+    /// motion's axis, as a thread's flank does, has several curves of one sense, each a graph of
+    /// its own.
+    parts: Vec<usize>,
+}
+
+/// The curve each sheet of the funnel `found` of `surface` is a piece of, counted from zero: two
+/// sheets of one chart and one sense whose closed boxes meet are of one curve, and so are any two
+/// joined through others. Where the surface closes on itself along a parameter, boxes a period
+/// apart along it meet as well, as a curve that runs over the seam passes between them. A curve
+/// is connected, and it passes from box to box only through where they meet, so no curve is
+/// split; two curves are taken for one only where a box of each meets a box of the other.
+fn parts(found: &Funnel, surface: &Surface) -> Vec<usize> {
+    let sheets = &found.sheets;
+    let periods = [surface.u_period(), surface.v_period(), None];
+    let meet = |a: &funnel::Sheet, b: &funnel::Sheet| {
+        a.chart == b.chart
+            && a.along == b.along
+            && a.rising == b.rising
+            && (0..3).all(|k| {
+                let touch = |shift: f64| a.lo[k] <= b.hi[k] + shift && b.lo[k] + shift <= a.hi[k];
+                let round = periods[k].filter(|_| a.chart == funnel::Chart::Own);
+                touch(0.0) || round.is_some_and(|p| touch(p) || touch(-p))
+            })
+    };
+    // In order of the instants they start at, a sheet meets none that starts after it ends: the
+    // instants close on nothing, whatever the surface does.
+    let mut order: Vec<usize> = (0..sheets.len()).collect();
+    order.sort_by(|&i, &j| sheets[i].lo[2].total_cmp(&sheets[j].lo[2]));
+    let mut beside: Vec<Vec<usize>> = vec![Vec::new(); sheets.len()];
+    for (at, &i) in order.iter().enumerate() {
+        for &j in &order[at + 1..] {
+            if sheets[j].lo[2] > sheets[i].hi[2] {
+                break;
+            }
+            if meet(&sheets[i], &sheets[j]) {
+                beside[i].push(j);
+                beside[j].push(i);
+            }
+        }
+    }
+    let mut part = vec![usize::MAX; sheets.len()];
+    let mut count = 0;
+    for start in 0..sheets.len() {
+        if part[start] != usize::MAX {
+            continue;
+        }
+        part[start] = count;
+        let mut open = vec![start];
+        while let Some(i) = open.pop() {
+            for &j in &beside[i] {
+                if part[j] == usize::MAX {
+                    part[j] = count;
+                    open.push(j);
+                }
+            }
+        }
+        count += 1;
+    }
+    part
 }
 
 /// The funnel of a moving face whose grazing curves have no closed form: a spline face, or an
@@ -537,7 +598,14 @@ fn graph_of(
         // its curve's parameter their closed form reads them: that graph is taken wherever there
         // is one, however soon the other is proved.
         Ok((1, _)) if ruled => Ok(None),
-        Ok((along, funnel)) => Ok(Some(Graph { along, funnel })),
+        Ok((along, funnel)) => {
+            let parts = parts(&funnel, surface);
+            Ok(Some(Graph {
+                along,
+                funnel,
+                parts,
+            }))
+        }
         // An extrusion whose curves turn back both ways is left to its closed form.
         Err(Error::Unsupported(_)) if ruled => Ok(None),
         Err(Error::Unsupported(first)) => Err(Error::Unsupported(format!(

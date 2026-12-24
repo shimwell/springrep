@@ -95,11 +95,11 @@ fn spline_parts(c: &Curve) -> Option<SplineParts<'_>> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many control points' distances from a plane this thread has worked out.
+    /// How many control points this thread has read for a plane's crossings or a spline's travel.
     static CONTROL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many control points' distances from a plane this thread has worked out.
+/// How many control points this thread has read for a plane's crossings or a spline's travel.
 #[cfg(test)]
 pub(crate) fn control_values() -> usize {
     CONTROL_VALUES.with(std::cell::Cell::get)
@@ -152,6 +152,74 @@ fn spline_spans(
                 (z > a).then_some((i, shift, a, z))
             })
     })
+}
+
+/// A bound on how far spline `c` runs from parameter `lo` to `hi`, read off the control points of
+/// the knot spans between them alone. `None` for a line or a conic, past the ends of an open spline,
+/// over more than half the period of a closed one or across its seam, where its ends may meet only to
+/// a tolerance, across a knot the spline may jump at, for weights so small or large that their
+/// products with the points may lose their digits, and where `lo` to `hi` is no range of numbers.
+///
+/// With `A = Σ Nⱼwⱼ(Pⱼ − C)` over the span, `C` the point at `t`, the spline's rate there is `A′/w`,
+/// and `A′` is a mean, by the functions of degree `p − 1`, of `p/(tⱼ₊ₚ − tⱼ)` times the differences
+/// `wⱼ(Pⱼ − C) − wⱼ₋₁(Pⱼ₋₁ − C) = wⱼ(Pⱼ − Pⱼ₋₁) + (wⱼ − wⱼ₋₁)(Pⱼ₋₁ − C)` (Piegl and Tiller, *The
+/// NURBS Book*, 2nd ed., 1997, §3.3 and §4.3). `C` lies in the hull of the span's points, so it is
+/// no farther from any of them than their polygon is long, and `w` is at least their least weight.
+///
+/// A share of the polygon's length covers the rounding of the spline's evaluation about its points.
+/// The rounding of the points' own coordinates, which counts for a small spline far from the origin,
+/// is left to the caller.
+pub(crate) fn spline_travel(c: &Curve, (lo, hi): (f64, f64)) -> Option<f64> {
+    let (p, knots, ctrl, weights, period) = spline_parts(c)?;
+    let (start, end) = (knots[p], knots[ctrl.len()]);
+    let within = match period {
+        Some(per) => (hi - start) - (lo - start) <= 0.5 * per,
+        None => lo >= start && hi <= end,
+    };
+    if !(lo <= hi && within) {
+        return None;
+    }
+    // The parameters the spline is evaluated at, to the bit: a knot moved by many periods to meet
+    // `lo` and `hi` instead would round, and a narrow span be lost.
+    let wrap = |t: f64| match period.map(|per| start + (t - start).rem_euclid(per)) {
+        Some(w) if w >= end => start,
+        Some(w) => w,
+        None => t,
+    };
+    let (lo, hi) = (wrap(lo), wrap(hi));
+    if hi < lo {
+        return None;
+    }
+    let weight = |j: usize| weights.map_or(1.0, |w| w[j]);
+    let mut travel = 0.0;
+    let mut last = None;
+    let first = knots.partition_point(|&k| k <= lo).max(p + 1) - 1;
+    // The span that starts at `hi` counts too: the spline is evaluated on it there.
+    for i in (first..ctrl.len()).take_while(|&i| knots[i] <= hi) {
+        if knots[i] == knots[i + 1] {
+            continue;
+        }
+        #[cfg(test)]
+        CONTROL_VALUES.with(|n| n.set(n.get() + p + 1));
+        if last.replace(i).is_some_and(|k| i > k + p)
+            || (i - p..=i).any(|j| !(1e-250..=1e250).contains(&weight(j)))
+        {
+            return None;
+        }
+        let (mut least, mut polygon) = (weight(i - p), 0.0);
+        let (mut speed, mut swing) = (0.0f64, 0.0f64);
+        for j in i - p + 1..=i {
+            let per = p as f64 / (knots[j + p] - knots[j]);
+            let run = ctrl[j].dist(ctrl[j - 1]);
+            speed = speed.max(per * weight(j) * run);
+            swing = swing.max(per * (weight(j) - weight(j - 1)).abs());
+            least = least.min(weight(j));
+            polygon += run;
+        }
+        let length = knots[i + 1].min(hi) - knots[i].max(lo);
+        travel += (speed + swing * polygon) / least * length + 1e-10 * polygon;
+    }
+    Some(travel)
 }
 
 /// The Bernstein coefficients over `(a, z)`, within span `i`, of the spline whose control values
@@ -826,6 +894,155 @@ mod tests {
             .collect();
         let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap())
+    }
+
+    /// The chords along any stretch of a spline are no longer than [`spline_travel`] says: of every
+    /// degree, rational or not, open or closed, with knots and weights far apart, inside a span and
+    /// across several, and any number of periods round. Past an open spline's ends, across a closed
+    /// one's seam and across a jump there is no bound.
+    #[test]
+    fn a_spline_runs_no_farther_than_its_control_points_say() {
+        use crate::geom::NurbsCurve;
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x1033_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut nearest: f64 = 0.0;
+        for case in 0..600 {
+            let p = [1, 2, 3, 5, 9, 15][case % 6];
+            let (closed, rational) = (case / 6 % 2 == 1, case / 12 % 2 == 1);
+            let ring = closed && !rational && p <= 3;
+            let n = p + 8;
+            let mut ctrl: Vec<Vec3> = (0..n)
+                .map(|_| Vec3::new(next(), next(), next()) * (6.0 * next() - 3.0).exp2())
+                .collect();
+            // Knots from a thousandth apart to one, some of them repeated up to `p` times.
+            let mut inner = vec![0.0; 9];
+            let mut run = 1;
+            for k in 1..9 {
+                let same = k > 1 && k < 8 && run < p && next() < 0.3;
+                run = if same { run + 1 } else { 1 };
+                inner[k] = inner[k - 1] + if same { 0.0 } else { (-10.0 * next()).exp2() };
+            }
+            let end = inner[8];
+            let spline = if ring {
+                ctrl.truncate(8);
+                ctrl.extend_from_within(..p);
+                let knot = |k: usize| inner[k % 8] + end * (k / 8) as f64 - end;
+                let knots = (8 - p..=16 + p).map(knot).collect();
+                Curve::BSpline(BSpline::periodic(p, knots, ctrl).unwrap())
+            } else {
+                if closed {
+                    ctrl[n - 1] = ctrl[0];
+                }
+                let knots = [vec![0.0; p], inner, vec![end; p]].concat();
+                let weights =
+                    rational.then(|| ctrl.iter().map(|_| (12.0 * next() - 6.0).exp2()).collect());
+                Curve::Nurbs(Box::new(NurbsCurve::new(p, knots, ctrl, weights).unwrap()))
+            };
+            assert_eq!(spline.period().is_some(), closed);
+            for k in 0..40 {
+                let turn = if closed {
+                    end * (k % 5) as f64 - 2.0 * end
+                } else {
+                    0.0
+                };
+                let from = end * next();
+                // A closed spline's stretch may be half its period, where a longer one has no bound.
+                let most = (end - from).min(if closed { 0.5 * end } else { end });
+                let to = from + most * next() * [1.0, 0.1, 1e-3][k % 3];
+                let (lo, hi) = (turn + from, turn + to);
+                let points: Vec<Point3> = (0..=64)
+                    .map(|j| spline.eval(lo + (hi - lo) * j as f64 / 64.0))
+                    .collect();
+                let chords: f64 = points.windows(2).map(|w| w[0].dist(w[1])).sum();
+                let travel = spline_travel(&spline, (lo, hi)).unwrap();
+                assert!(
+                    chords <= travel,
+                    "case {case}, {lo} to {hi}: {chords} over {travel}"
+                );
+                nearest = nearest.max(chords / travel);
+                // Round the end, or past it, by as little as a stretch inside runs.
+                assert_eq!(
+                    spline_travel(&spline, (turn + end - (to - from), turn + end * 1.25)),
+                    None
+                );
+                if !closed {
+                    assert_eq!(spline_travel(&spline, (-1e-9, to)), None);
+                }
+            }
+        }
+        assert!(nearest > 0.99, "no nearer than {nearest}");
+
+        // Two pieces with a gap between them at 1, where the knot has one more than the degree.
+        let ctrl = [0.0, 1.0, 5.0, 6.0].map(|x| Vec3::X * x).to_vec();
+        let knots = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
+        let gap = Curve::BSpline(BSpline::new(1, knots, ctrl).unwrap());
+        assert_eq!(spline_travel(&gap, (0.9, 1.1)), None);
+        // At 1 the spline is already past the gap.
+        assert_eq!(spline_travel(&gap, (0.9, 1.0)), None);
+        let beside = spline_travel(&gap, (1.0, 1.5)).unwrap();
+        assert!((beside - 0.5).abs() <= 1e-9, "{beside}");
+    }
+
+    /// The bound of [`spline_travel`] holds for the points the spline is evaluated at, however
+    /// their parameters and weights round, or there is none.
+    #[test]
+    fn a_spline_s_travel_holds_where_its_parameters_and_weights_round() {
+        use crate::geom::NurbsCurve;
+        let holds = |c: &Curve, (lo, hi): (f64, f64)| {
+            let chord = c.eval(lo).dist(c.eval(hi));
+            let travel = spline_travel(c, (lo, hi));
+            assert!(travel.is_none_or(|l| chord <= l), "{chord} over {travel:?}");
+            chord
+        };
+        // Half a turn between knots nearer each other than parameters a hundred million periods on.
+        let (a, b) = (0.5 + 3.5e-9, 0.5 + 7e-9);
+        let knots = vec![b - 1.0, 0.0, 0.5, a, b, 1.0, 1.5];
+        let points = [(1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.1), (1.0, 0.0)];
+        let ctrl = points.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec();
+        let ring = Curve::BSpline(BSpline::periodic(1, knots, ctrl).unwrap());
+        let far = 1e8 + 0.5;
+        assert!(holds(&ring, (far, far.next_up())) > 2.0);
+        // Almost a whole period round, so far on that the ends round to one point.
+        let far = (52.0f64).exp2();
+        assert_eq!(spline_travel(&ring, (far, far + 1.0)), None);
+        for (lo, hi) in [
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (0.1, f64::NAN),
+            (f64::NAN, 0.1),
+            (0.3, 0.2),
+            (1.1, 0.9),
+        ] {
+            assert_eq!(spline_travel(&ring, (lo, hi)), None, "{lo} to {hi}");
+        }
+
+        let cubic = |(a, b): (f64, f64), points: [(f64, f64); 4], weights| {
+            let ctrl = points.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec();
+            let knots = [[a; 4], [b; 4]].concat();
+            Curve::Nurbs(Box::new(NurbsCurve::new(3, knots, ctrl, weights).unwrap()))
+        };
+        // Weights so small that a point times its weight keeps no digits.
+        let points = [(10.0, 0.0), (10.0, 1e-3), (10.001, 1e-3), (10.001, 0.0)];
+        let weights = vec![5e-324, 1e-323, 2e-323, 5e-324];
+        let light = cubic((0.0, 1.0), points, Some(weights));
+        assert!(holds(&light, (0.5, 0.5 + 1e-14)) > 0.1);
+        // Ends a hair apart, and a parameter that rounds across them.
+        let points = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.99 * tol::LINEAR, 0.0),
+        ];
+        let nearly = cubic((0.1, 0.4), points, None);
+        assert!(holds(&nearly, (0.09999999999999992, 0.09999999999999994)) > 0.9 * tol::LINEAR);
     }
 
     /// A circle of radius 2 about (5, 0, 0) in the plane z = 0 turns about the z axis where the

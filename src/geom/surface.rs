@@ -166,6 +166,13 @@ fn angle_of(local: Vec3) -> f64 {
     }
 }
 
+/// The unit vector across the partial derivatives `su` and `sv`; `None` where their cross product
+/// vanishes, as at a pole, and the normal is a limit [`Surface::normal`] takes.
+fn across(su: Vec3, sv: Vec3) -> Option<Vec3> {
+    let c = su.cross(sv);
+    c.unit().filter(|_| c.norm() > 1e-12)
+}
+
 impl Surface {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -420,7 +427,7 @@ impl Surface {
             }
             _ => {
                 let (_, su, sv) = self.d1(u, v);
-                if let Some(n) = su.cross(sv).unit().filter(|_| su.cross(sv).norm() > 1e-12) {
+                if let Some(n) = across(su, sv) {
                     return n;
                 }
                 // At a pole where `su` vanishes it grows as `suv·(v − v_pole)`, so the normal is
@@ -482,6 +489,18 @@ impl Surface {
                 Vec3::ZERO
             }
         }
+    }
+
+    /// The point and [`Surface::normal`] there: a spline's from one evaluation, where the normal
+    /// is its two partial derivatives' cross product.
+    pub(crate) fn eval_with_normal(&self, u: f64, v: f64) -> (Point3, Vec3) {
+        if let Surface::Nurbs(s) = self {
+            let (p, su, sv) = s.d1(u, v);
+            if let Some(n) = across(su, sv) {
+                return (p, n);
+            }
+        }
+        (self.eval(u, v), self.normal(u, v))
     }
 
     /// [`Surface::normal`] at `(u, v)` read for a face that `inside`, the parameters of a point of
@@ -1001,11 +1020,7 @@ impl Surface {
             | Surface::Cone(_)
             | Surface::Sphere(_)
             | Surface::Torus(_) => self.normal(out.x, out.y),
-            _ => su
-                .cross(sv)
-                .unit()
-                .filter(|_| su.cross(sv).norm() > 1e-12)
-                .unwrap_or_else(|| self.normal(out.x, out.y)),
+            _ => across(su, sv).unwrap_or_else(|| self.normal(out.x, out.y)),
         };
         (out, q, n)
     }

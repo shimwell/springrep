@@ -4271,8 +4271,12 @@ fn pcurves_follow_their_edges_on_every_surface() {
         assert_pcurves_follow(&d);
         round_trip(&d);
     }
-    // A twisted loft's sides crossed by a rod: traced curves on rational B-spline sides, and the
-    // loft's own edges on its plane caps.
+    // Traced curves on rational B-spline sides, and the loft's own edges on its plane caps.
+    assert_pcurves_follow(&drilled_twist());
+}
+
+/// A twisted loft with a rod through its sides.
+fn drilled_twist() -> Brep {
     let sq = Profile::rect(Vec2::ZERO, 6.0, 6.0);
     let sections: Vec<crate::loft::Section> = (0..2)
         .map(|i| {
@@ -4296,7 +4300,125 @@ fn pcurves_follow_their_edges_on_every_surface() {
         "r",
     )
     .unwrap();
-    assert_pcurves_follow(&boolean::difference(&loft, &rod).unwrap());
+    boolean::difference(&loft, &rod).unwrap()
+}
+
+/// Whether `s` is a spline open in both parameters.
+fn open_spline(s: &Surface) -> bool {
+    matches!(s, Surface::Nurbs(_)) && s.u_period().is_none() && s.v_period().is_none()
+}
+
+// The net of an open spline face and the cuts of its edges are read off its pcurves, which are
+// written as well: each is worked out once for all three, and so is one no fit is found for, on
+// faces moved off their edges by less than the tolerance but more than a fit may stray.
+#[test]
+fn each_pcurve_is_worked_out_once() {
+    let sound = drilled_twist();
+    let mut off = sound.clone();
+    let up = Transform::translation(Vec3::new(8e-8, 8e-8, 0.0));
+    for f in off.face_ids().collect::<Vec<_>>() {
+        let s = &mut off.face_mut(f).surface;
+        if open_spline(s) {
+            *s = s.transformed(&up);
+        }
+    }
+    for (b, all) in [(sound, true), (off, false)] {
+        let coedges = (b.coedge_ids())
+            .filter(|&c| !b.edge(b.coedge(c).edge).is_degenerate())
+            .count();
+        let before = super::write::pcurves_sought();
+        let text = write(&b, "part").unwrap();
+        assert_eq!(super::write::pcurves_sought() - before, coedges);
+        assert_eq!(text.matches("=PCURVE(").count() == coedges, all);
+    }
+}
+
+// A finer fit keeps the points of the one before it, so a pcurve is worked out in about two steps
+// along its edge for each of its points: one to the point, and one on to the next, which shows
+// that a walk through them all would come to the same.
+#[test]
+fn a_finer_fit_follows_its_new_points_only() {
+    use crate::topo::pcurve::follows;
+    let b = drilled_twist();
+    let mut finest = 0;
+    for c in b.coedge_ids() {
+        if !open_spline(&b.face(b.coedge_face(c)).surface) {
+            continue;
+        }
+        let before = follows();
+        let c2 = super::write::pcurve(&b, c).unwrap();
+        let steps = follows() - before;
+        let super::write::Curve2::Spline { ctrl, .. } = c2 else {
+            continue;
+        };
+        // The fit has a pole for each point it goes through.
+        let points = ctrl.len();
+        finest = finest.max(points);
+        assert!(steps <= 2 * points, "{steps} steps for {points} points");
+    }
+    assert!(finest > 64, "{finest} points");
+}
+
+/// A rod with a V groove of three turns cut round it, off both its ends.
+fn threaded_rod() -> Brep {
+    use crate::sweep::{Helix, helix};
+    let v = [(4.4, 0.0), (5.1, -0.4), (5.1, 0.4)].map(|(x, y)| Vec2::new(x, y));
+    let groove = Profile::polygon(&v, &["g0", "g1", "g2"]);
+    let screw = Helix {
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        rise: 1.0 / TAU,
+        sign: 1.0,
+    };
+    let plane = Frame::new(-Vec3::Z, -Vec3::Y, Vec3::X).unwrap();
+    let thread = helix(&groove, &plane, &screw, 3.0 * TAU, "t").unwrap();
+    let rod = crate::primitive::cylinder(&Frame::WORLD, 5.0, 1.0, "rod").unwrap();
+    boolean::difference(&rod, &thread).unwrap()
+}
+
+// The points a fitted pcurve goes through are those of one walk along its coedge over all of them:
+// on a loft's twisted sides, a thread's flanks, and a swept tooth flank with a bore through it.
+#[test]
+fn a_fitted_pcurve_goes_through_the_points_of_one_walk() {
+    let flank = include_bytes!("../../tests/fixtures/bevel-pinion-flank-swept.step");
+    let flank = super::read_part(flank, "flank").unwrap();
+    let bb = measure::bbox(&flank);
+    let along = Vec3::new(1.0, 0.13, 0.07);
+    let bore = Frame::from_axis((bb.min + bb.max) * 0.5 - along * 40.0, along).unwrap();
+    let bore = crate::primitive::cylinder(&bore, 1.0, 80.0, "bore").unwrap();
+    let flank = boolean::difference(&flank, &bore).unwrap();
+    let mut fitted = 0;
+    for b in [drilled_twist(), threaded_rod(), flank] {
+        for c in b.coedge_ids() {
+            let s = &b.face(b.coedge_face(c)).surface;
+            let co = b.coedge(c);
+            if !open_spline(s) || !matches!(co.pcurve, crate::topo::PCurve::Projected { .. }) {
+                continue;
+            }
+            let Some(super::write::Curve2::Spline { knots, ctrl, .. }) =
+                super::write::pcurve(&b, c)
+            else {
+                continue;
+            };
+            fitted += 1;
+            // The fit's points stand at its knots, but for the second and the last but one, which
+            // a cubic with no knot there takes from its ends.
+            let mut ts = knots[3..knots.len() - 3].to_vec();
+            if co.reversed {
+                ts.reverse();
+            }
+            let c2 = super::write::Curve2::Spline {
+                degree: 3,
+                knots,
+                ctrl,
+                weights: None,
+            };
+            for (p, q) in c2.track(&ts).iter().zip(b.coedge_uvs(c, &ts)) {
+                assert!(p.dist(q) <= 1e-9 * (1.0 + q.norm()), "{p:?}, walked {q:?}");
+            }
+        }
+    }
+    assert!(fitted > 12, "{fitted}");
 }
 
 /// A written 2D line, circle or ellipse as a function of its parameter; `None` for any other curve.
