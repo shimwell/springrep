@@ -34,7 +34,7 @@ fn a_tumbled_circles_sweep_meets_the_cylinder_it_lies_on_halfway() {
     });
     let map = |q: Vec2| motion.rate(q.x).0.point(circle.eval(q.y));
     let (lo, hi) = (Vec2::new(0.0, 0.307), Vec2::new(0.634, 3.489));
-    let swept = super::fit::surface(&map, lo, hi, 1.4, &|_| true, &[], &[]).unwrap();
+    let swept = super::fit::surface(&map, lo, hi, 1.4, &|_, _| true, &[], &[]).unwrap();
     let side = Surface::Cylinder(Cylinder {
         frame: axis,
         radius: 0.6,
@@ -116,7 +116,7 @@ fn a_wheeled_rings_wall_meets_the_ring_along_the_circle_they_share() {
         ))
     };
     let (lo, hi) = (Vec2::new(0.0, 1.574), Vec2::new(1.0, 4.709));
-    let wall = super::fit::surface(&map, lo, hi, 30.0, &|_| true, &[], &[]).unwrap();
+    let wall = super::fit::surface(&map, lo, hi, 30.0, &|_, _| true, &[], &[]).unwrap();
     for i in 1..100 {
         let t = f64::from(i) / 100.;
         let place = pose(t);
@@ -176,7 +176,7 @@ fn a_tangent_parallel_does_not_hide_a_second_crossing() {
         Vec2::new(-0.4, -0.5),
         Vec2::new(1.2, 0.5),
         4.,
-        &|_| true,
+        &|_, _| true,
         &[],
         &[],
     )
@@ -221,7 +221,7 @@ fn a_tangent_parallel_between_two_seeded_crossings_keeps_both() {
         Vec2::new(-1.2, -0.5),
         Vec2::new(1.2, 0.5),
         4.,
-        &|_| true,
+        &|_, _| true,
         &[],
         &[],
     )
@@ -293,7 +293,7 @@ fn grazing_curves_run_on_to_a_span_end_where_faces_stand_still() {
         if ctx.faces[f].still {
             continue;
         }
-        for map in CharMap::of(&ctx, f).unwrap() {
+        for map in CharMap::of(&ctx, f, None).unwrap() {
             let (lo, hi) = map.range();
             let x = 0.5 * (lo + hi);
             let Some(end) = map.point(0.5, x) else {
@@ -743,7 +743,7 @@ fn a_fold_search_toward_a_held_end_reads_alike_either_way_and_only_where_the_fac
                 continue;
             }
             let holds = super::held(&body, &motion, ctx.size, ctx.faces[f].id, tau_e);
-            for map in CharMap::of(&ctx, f).unwrap() {
+            for map in CharMap::of(&ctx, f, None).unwrap() {
                 let ends = map.still_ends();
                 assert_eq!(ends[1 - end], None, "face {f}");
                 assert_eq!(ends[end], holds.then_some(tau_e), "face {f}");
@@ -804,7 +804,7 @@ fn a_fold_search_along_the_reversed_crossing_finds_each_change_of_sign() {
     let ctx = Ctx::new(&crate::ctx::Ctx::NONE, &ring, &motion, span, None).unwrap();
     let mut most = 0;
     for f in 0..ctx.faces.len() {
-        for map in CharMap::of(&ctx, f).unwrap() {
+        for map in CharMap::of(&ctx, f, None).unwrap() {
             let (lo, hi) = map.range();
             let (q0, q1) = (Vec2::new(0.75, lo), Vec2::new(0.75, hi));
             let events = super::roots::on_segment(&map, q0, q1).unwrap();
@@ -937,7 +937,7 @@ fn a_crossing_with_the_face_at_a_span_end_reads_smoothly_from_its_end_line() {
         let ctx = Ctx::new(&crate::ctx::Ctx::NONE, &ring, &motion, span, None).unwrap();
         let mut planned = 0;
         for f in 0..ctx.faces.len() {
-            for map in CharMap::of(&ctx, f).unwrap() {
+            for map in CharMap::of(&ctx, f, None).unwrap() {
                 crossing_reads_smoothly(&ctx, &map);
                 let sheet = super::tails::Sheet::new(&map);
                 if turn == 1.0 && !sheet.roots_along(span.at.0, 2048).is_empty() {
@@ -1145,6 +1145,43 @@ fn a_balls_stretches_each_keep_its_centers_way_within_the_cone_about_its_axis() 
     assert!(super::seams::ball_spans(&ball, &slid).is_none());
 }
 
+// The round of an upright mill grazes along two whole meridians throughout a flat path, and is
+// tangent to the flat below it, which does not sweep. Leaning, or as a whole ring, or where the path
+// climbs, more of it grazes, or less.
+#[test]
+fn an_upright_round_grazes_along_two_meridians_throughout() {
+    use crate::geom::{BSpline, Curve, Torus};
+    let along = |z: f64| {
+        let points = vec![
+            Vec3::ZERO,
+            Vec3::new(4.0, 1.0, 0.0),
+            Vec3::new(5.0, 5.0, z),
+            Vec3::new(2.0, 8.0, z),
+        ];
+        let knots = crate::sweep::solid::trim::tests::cubic_knots(&[]);
+        Motion::Along {
+            path: Curve::BSpline(BSpline::new(3, knots, points).unwrap()),
+            range: (0.0, 1.0),
+            up: Vec3::Z,
+        }
+    };
+    let round = |lean: f64| {
+        let axis = Vec3::new(lean.sin(), 0.0, lean.cos());
+        Torus {
+            frame: Frame::new(Vec3::ZERO, axis, Vec3::Y).unwrap(),
+            major: 1.4,
+            minor: 0.4,
+        }
+    };
+    let quarter = (-0.5 * PI, 0.0);
+    let taken = |t: &Torus, vs, z| super::whole::meridians(t, vs, &along(z)).is_some();
+    assert!(taken(&round(0.0), quarter, 0.0));
+    assert!(!taken(&round(0.4), quarter, 0.0));
+    assert!(!taken(&round(0.0), quarter, 1.0));
+    assert!(!taken(&round(0.0), (0.0, 2.0 * PI), 0.0));
+    assert!(!taken(&round(0.0), (-0.75 * PI, 0.0), 0.0));
+}
+
 #[test]
 fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
     use crate::boolean::csi::curve_distance;
@@ -1164,7 +1201,7 @@ fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
         Point3::new(c * x + s * y, c * y - s * x, radius * sin)
     };
     let (lo, hi) = (Vec2::new(-0.2, -0.5), Vec2::new(0.5, 0.0));
-    let sheet = super::fit::surface(&map, lo, hi, 20.0, &|_| true, &[], &[]).unwrap();
+    let sheet = super::fit::surface(&map, lo, hi, 20.0, &|_, _| true, &[], &[]).unwrap();
     let Surface::Nurbs(net) = &sheet else {
         panic!("a spline sheet")
     };
@@ -1318,7 +1355,7 @@ fn a_solved_curve_is_carried_on_past_where_its_face_holds_it() {
             let way = ctx.twist(tau).at(face.surface.eval(uv.x, uv.y));
             face.surface.normal(uv.x, uv.y).dot(way).abs() <= 1e-9 * way.norm()
         };
-        for map in CharMap::of(&ctx, f).unwrap() {
+        for map in CharMap::of(&ctx, f, None).unwrap() {
             solved += 1;
             let (a, b) = map.bounds();
             let n = 60;

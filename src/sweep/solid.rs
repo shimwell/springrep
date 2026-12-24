@@ -5,6 +5,8 @@
 //! body, and the solid's boundary is that boundary swept, capped by the rest of the body at the
 //! start and the region at the end.
 
+mod carve;
+pub(crate) use carve::Bend;
 mod contour;
 mod cut;
 mod flat;
@@ -31,7 +33,7 @@ use crate::{
     Error, Result, boolean,
     ctx::Ctx,
     error::invalid,
-    geom::Curve,
+    geom::{Curve, Surface},
     hash::HashMap,
     math::{Point3, Transform},
     sweep::Helix,
@@ -75,6 +77,8 @@ pub(crate) mod twins {
 /// [`solid`] under `ctx`, leaving it as it is.
 fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     motion.validate()?;
+    let joined = motion.slides();
+    let motion = joined.as_ref().unwrap_or(motion);
     let mut solids = body.solid_ids();
     let (Some(s), None) = (solids.next(), solids.next()) else {
         return invalid("a sweep moves one solid");
@@ -82,6 +86,21 @@ fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
     if body.solid(s).shells.len() != 1 {
         return Err(Error::Unsupported("a sweep of a solid with a void".into()));
     }
+    let steady = sheet::Steady::of(motion).is_some() && motion.steady().is_some();
+    if !steady && carve::first(body) {
+        return carved_first(ctx, body, motion, feature);
+    }
+    match seamed(ctx, body, motion, feature) {
+        Err(e) if !matches!(e, Error::Canceled | Error::InvalidInput(_)) => {
+            ctx.poll()?;
+            carve::sweep(ctx, body, motion, feature).map_err(|c| refused(c, &e))
+        }
+        other => other,
+    }
+}
+
+/// The sweep of a body in parts, its seams turned off the curves they graze.
+fn seamed(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     // A seam a hair beside a grazing curve is turned off it first: the solid is the same wherever
     // its bands' seams are.
     let turned = motion
@@ -101,6 +120,50 @@ fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
         }
         done => done,
     }
+}
+
+/// The sweep of a body found not to be convex along a motion whose velocity on it changes. Where its
+/// grazing curves all have closed forms, the faces its sweep is built from are soon had, and are
+/// taken where they bound it as they are. Else the sweep is carved ([`carve`]) before what each
+/// face sweeps is united, which takes minutes for such a body and is mostly refused; that is left
+/// for where the carve is refused.
+fn carved_first(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    if let Some(flat) = flat::sweep(body, motion, feature)? {
+        return Ok(flat);
+    }
+    let closed = body.face_ids().all(|f| {
+        // All but the surfaces drawn from curves.
+        !matches!(
+            body.face(f).surface,
+            Surface::Nurbs(_) | Surface::Ruled(_) | Surface::Extrusion(_) | Surface::Revolution(_)
+        )
+    });
+    if closed {
+        match moving::direct(ctx, body, motion, feature) {
+            Ok(Some(swept)) => return Ok(swept),
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            _ => {}
+        }
+    }
+    ctx.poll()?;
+    match carve::sweep(ctx, body, motion, feature) {
+        Err(c) if c != Error::Canceled => {
+            moving::sweep(ctx, body, motion, feature).map_err(|e| refused(c, &e))
+        }
+        other => other,
+    }
+}
+
+/// The refusal of a sweep neither carved, for `carved`, nor built from its faces, for `built`.
+fn refused(carved: Error, built: &Error) -> Error {
+    if carved == Error::Canceled || *built == Error::Canceled {
+        return Error::Canceled;
+    }
+    let carved = match carved {
+        Error::Unsupported(why) => why,
+        e => format!("a sweep by carving: {e}"),
+    };
+    Error::Unsupported(format!("{carved}; built from its faces: {built}"))
 }
 
 /// Most halvings of a slide, a turn or a screw whose sweep in parts is refused.
@@ -190,7 +253,7 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
 /// What the body reaches into over the whole motion, read against the product's faces: the swept
 /// faces are fitted within [`grazing::FIT`], and a point on one that the body only touches may
 /// read as reached by that much, as along the grazing curve of a torus slid across its axis.
-fn fitted_reach<'a>(body: &Brep, motion: &'a Motion) -> Option<trim::Reach<'a>> {
+fn fitted_reach<'a>(body: &'a Brep, motion: &'a Motion) -> Option<trim::Reach<'a>> {
     let mut reach = trim::Reach::new(body, motion, (0.0, 1.0))?;
     reach.hair = reach.hair.max(grazing::FIT);
     Some(reach)

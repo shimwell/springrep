@@ -104,6 +104,8 @@ const SEEDS: [MeshOptions; 3] = [
 #[derive(Debug)]
 pub(crate) struct SeedMesh {
     pub mesh: Mesh,
+    /// Each triangle's corners' parameters on its face, by triangle ([`tessellate_placed`]).
+    pub placed: Vec<[Vec2; 3]>,
     pub options: MeshOptions,
 }
 
@@ -112,8 +114,15 @@ pub(crate) fn seed_mesh(b: &Brep) -> Result<Arc<SeedMesh>> {
     let build = || {
         let mut err = None;
         for options in SEEDS.iter().map(|o| seeding(o, b)) {
-            match tessellate(b, &options) {
-                Ok(mesh) => return Ok(Arc::new(SeedMesh { mesh, options })),
+            let threads = if plain(b) { 1 } else { usize::MAX };
+            match tessellate_placed(&Ctx::NONE, threads, b, &options) {
+                Ok((mesh, placed)) => {
+                    return Ok(Arc::new(SeedMesh {
+                        mesh,
+                        placed,
+                        options,
+                    }));
+                }
                 Err(e) => err = Some(e),
             }
         }

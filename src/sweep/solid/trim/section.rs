@@ -5,6 +5,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use super::body::Body;
 use crate::{
     boolean::face_domain,
     geom::Surface,
@@ -315,14 +316,15 @@ impl Section {
 
 /// A body whose depth at a point has a closed form: a body of revolution, read in its meridian
 /// section, or a convex polyhedron, the meet of its faces' half-spaces.
-#[derive(Clone, Debug)]
-pub(crate) enum Shape {
+pub(crate) enum Shape<'a> {
     Revolved(Section),
     /// Each face's plane as its outward unit normal `n` and offset `d`: the body is where
     /// `n·p ≤ d` for every face.
     Convex(Vec<(Vec3, f64)>),
     /// A right prism over an outline of straight sides, convex or not, holes and all.
     Prism(Prism),
+    /// Any other solid, by its mesh and its faces.
+    Meshed(Box<Body<'a>>),
 }
 
 /// A right prism: the points whose height along `axis` lies between `low` and `high` and whose
@@ -359,24 +361,31 @@ impl Prism {
     }
 }
 
-impl Shape {
-    /// The shape of `body`, where it is one of the two kinds; else `None`.
-    pub(crate) fn of(body: &Brep) -> Option<Shape> {
+impl<'a> Shape<'a> {
+    /// The shape of `body`: a body of revolution, a convex polyhedron or a right prism of
+    /// straight sides in closed form, any other solid by its mesh; `None` where it has none.
+    pub(crate) fn of(body: &'a Brep) -> Option<Shape<'a>> {
         if let Some(s) = Section::of(body) {
             return Some(Shape::Revolved(s));
         }
-        convex(body)
-            .map(Shape::Convex)
-            .or_else(|| prism(body, None).map(Shape::Prism))
+        if let Some(planes) = convex(body) {
+            return Some(Shape::Convex(planes));
+        }
+        if let Some(prism) = prism(body, None) {
+            return Some(Shape::Prism(prism));
+        }
+        Body::of(body).map(|b| Shape::Meshed(Box::new(b)))
     }
 
-    /// How deep `p` lies in the body, positive inside. Inside it is the distance from the surface;
-    /// outside, minus the most `p` lies beyond one face's plane, which is no farther from zero than
-    /// the distance. Either way it changes no faster than `p` moves, and is zero just on the
-    /// surface.
+    /// How deep `p` lies in the body, positive inside. In closed form it is, inside, the distance
+    /// from the surface, and outside, minus the most `p` lies beyond one face's plane, which is no
+    /// farther from zero than the distance; a meshed body's is [`Body::depth`]. Each way it is no
+    /// farther from zero than the distance, changes no faster than `p` moves, and is zero just on
+    /// the surface.
     pub(crate) fn depth(&self, p: Point3) -> f64 {
         match self {
             Shape::Revolved(s) => s.depth(p),
+            Shape::Meshed(body) => body.depth(p),
             Shape::Convex(planes) => planes
                 .iter()
                 .map(|(n, d)| d - n.dot(p))

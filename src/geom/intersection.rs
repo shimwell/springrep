@@ -17,6 +17,14 @@ pub struct IntersectionCurve {
     pub surfaces: [Surface; 2],
 }
 
+/// The shares of a cubic fit's span it is held to what it fits at, its ends among them where it does not
+/// pass through its points there. Over a short span what the fit misses by is a quartic, but for terms of
+/// a higher order in its length, and a quartic is fixed by its values at five places: nowhere on the
+/// span is it more than 2.21 times the greatest at these, 1.87 where it is nothing at the ends (their
+/// Lebesgue constants; Trefethen, "Approximation Theory and Approximation Practice", 2013, chapter 15).
+/// So a fit held here to no more than `0.45·tol::LINEAR` is within the tolerance all along, to that order.
+pub(crate) const QUARTERS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
 /// The distance from `p` to the nearest point of `s`.
 pub(crate) fn distance_to(s: &Surface, p: Point3) -> f64 {
     let uv = s.project(p);
@@ -731,6 +739,45 @@ fn numerical(e: Error) -> Error {
 }
 
 impl IntersectionCurve {
+    /// The stretch of the curve over `range` from `ends[0]` to `ends[1]`, fitted again through
+    /// twice as many of its points each time until it lies within `within` of both surfaces at the
+    /// quarters of every span ([`QUARTERS`]). `None` where it does not before its points stand no further apart
+    /// than the tolerance.
+    pub(crate) fn within(
+        &self,
+        range: (f64, f64),
+        ends: [Point3; 2],
+        within: f64,
+    ) -> Option<IntersectionCurve> {
+        let mut ts = self.approx.breakpoints(range.0, range.1);
+        let [a, b] = &self.surfaces;
+        loop {
+            let mut pts = Vec::with_capacity(ts.len());
+            pts.extend(ts.iter().map(|&t| self.approx.eval(t)));
+            let last = pts.len() - 1;
+            (pts[0], pts[last]) = (ends[0], ends[1]);
+            let made = IntersectionCurve::fit(&pts, a.clone(), b.clone(), false).ok()?;
+            let (lo, hi) = made.approx.domain();
+            let spans = made.approx.breakpoints(lo, hi);
+            let holds = |t: f64| {
+                let p = made.approx.eval(t);
+                self.surfaces.iter().all(|s| distance_to(s, p) <= within)
+            };
+            if (spans.windows(2))
+                .all(|w| (QUARTERS[1..4].iter()).all(|f| holds(w[0] + (w[1] - w[0]) * f)))
+            {
+                return Some(made);
+            }
+            if pts.windows(2).all(|w| w[0].dist(w[1]) <= tol::LINEAR) {
+                return None;
+            }
+            ts = (ts.windows(2))
+                .flat_map(|w| [w[0], 0.5 * (w[0] + w[1])])
+                .chain([ts[last]])
+                .collect();
+        }
+    }
+
     /// The curve through `points`, which lie near both surfaces in order along their
     /// intersection; `closed` joins the last back to the first.
     pub fn fit(

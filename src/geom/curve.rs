@@ -409,6 +409,14 @@ impl Curve {
         Some(t)
     }
 
+    /// The parameter in [t0, t1] of a foot of `p` on the curve, that which Newton's method comes to
+    /// from `t`: whether it is the nearest is the caller's to tell. A range counts as a whole period as in
+    /// [`Curve::project`].
+    pub(crate) fn foot_from(&self, p: Point3, t: f64, (t0, t1): (f64, f64)) -> f64 {
+        let wrap = self.period().filter(|&w| t1 - t0 >= w * (1.0 - 1e-12));
+        self.refine_nearest(p, t, t0, t1, wrap)
+    }
+
     /// Newton's method on the squared distance to `p` from `t`, held to [t0, t1] or wrapped
     /// round `wrap`.
     fn refine_nearest(&self, p: Point3, mut t: f64, t0: f64, t1: f64, wrap: Option<f64>) -> f64 {

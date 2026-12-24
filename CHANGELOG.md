@@ -2,14 +2,11 @@
 
 ## Unreleased
 
-`boolean::imprint_within` imprints parts modelled separately whose faces meant
-to touch lie up to a contact tolerance apart, each a fit of its own. A face
-within the tolerance of its mate's surface is laid on it, its edges keeping
-their distance from it as local tolerances. The distance is bounded over the
-whole face, and a face not shown to lie within the tolerance is refused. Faces
-that touch through one another take one surface. A face spanning two faces of
-its mate, or staggered from its mate, is first cut along its mate's outline.
-`Glue::Off` is refused with a tolerance (#999).
+A short edge of a carved sweep that runs from a swallowtail's tip to a
+corner standing within the tolerance off its sheet is drawn on its face
+no nearer the sheet than its ends are, so the face's border no longer
+turns back across itself there, and a seam round a near miss is taken
+where it runs as one edge with no crease.
 
 A shallow cylinder cut can be fitted where both parameter lines of
 a spline patch run nearly along the cut (#1043).
@@ -18,6 +15,15 @@ Imprinting again pairs two rational spline faces of one cylinder written
 from different angles, whose parameters follow each other by a Möbius
 map, and no longer widens the guard of a projected trim past its ends
 where the trim's parameter runs unevenly across the face (#1039).
+
+`boolean::imprint_within` imprints parts modelled separately whose faces meant
+to touch lie up to a contact tolerance apart, each a fit of its own. A face
+within the tolerance of its mate's surface is laid on it, its edges keeping
+their distance from it as local tolerances. The distance is bounded over the
+whole face, and a face not shown to lie within the tolerance is refused. Faces
+that touch through one another take one surface. A face spanning two faces of
+its mate, or staggered from its mate, is first cut along its mate's outline.
+`Glue::Off` is refused with a tolerance (#999).
 
 Rounding a leaning rod's foot across a wall and a cylindrical deck
 keeps the round's contact with the deck as the radius varies (#1045).
@@ -366,6 +372,15 @@ or of its shape. The descriptive item's name is the `id` and its description the
 turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
+
+`sweep::solid` carves a sweep it cannot build from the faces the body's own
+faces and edges sweep: cells say which of them form the wall where, and the
+faces are built on their exact sheets and held against every cell. A body that
+is not convex, such as a slotted rod or a block with a hole through it, moved
+by two turns at once, gives a solid in some seconds; such a sweep was refused
+before, or ran for minutes. Such a body is carved first where parts of its
+sweep would have to be united, so the faces of a sweep that was built before
+may be split at other places. A refusal says why neither way gave a solid.
 
 `sweep::solid` measures a body once where it asks, face by face and instant by
 instant, whether the motion keeps a face in its own surface. It boxed the

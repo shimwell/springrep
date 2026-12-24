@@ -34,6 +34,24 @@ fn on<T: Send>(threads: usize, work: impl Fn() -> T + Sync) -> Vec<T> {
     })
 }
 
+/// `lead` on the calling thread, `help` on as many more as the machine offers and can be spawned
+/// beside it. `help` must end once `lead` has, however that ends. A panic in either is the caller's.
+pub(crate) fn beside<T>(help: impl Fn() + Sync, lead: impl FnOnce() -> T) -> T {
+    let offered = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        let spawned: Vec<_> = (1..offered)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, &help).ok())
+            .collect();
+        let out = lead();
+        for helper in spawned {
+            if let Err(panic) = helper.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        out
+    })
+}
+
 /// `f(0..n)` in order, spread over the machine's threads, at most `threads` of them.
 pub(crate) fn map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);

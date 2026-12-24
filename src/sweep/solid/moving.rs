@@ -7,19 +7,26 @@
 //! where the plane's points are carried.
 
 mod charmap;
+pub(super) use charmap::{ClosedForm, closed_uv, surface_jet};
 mod cusp;
 mod edges;
+mod exact;
+pub(super) use exact::all_sheets;
 mod faces;
 mod fins;
-mod fit;
+pub(in crate::sweep::solid) mod fit;
 pub(super) use fit::fit_curve;
 pub(super) mod graph;
-mod region;
+mod pole;
+pub(super) use pole::{Pole, place};
+pub(in crate::sweep::solid) mod region;
 pub(super) mod roots;
+pub(super) mod ruled;
 pub(super) mod seams;
 mod tails;
 #[cfg(test)]
 mod tests;
+mod whole;
 mod zeros;
 
 use crate::hash::HashMap;
@@ -27,7 +34,7 @@ use std::rc::Rc;
 
 use super::cut::{self, Cut};
 use super::funnel::{self, Funnel};
-use super::motion::{Motion, Twist};
+use super::motion::{Motion, STILL, Twist};
 use super::trim;
 use crate::numeric::jet::{Jet, Jet3};
 use crate::{
@@ -46,6 +53,17 @@ use crate::{
 
 /// Most halvings of the motion where its sweep runs into itself.
 const DEPTH: usize = 2;
+
+/// `body`, a whole ball whose axis its center's way goes near square to, turned about its center so
+/// that one axis serves the motion ([`seams::ball_spans`]): over a longitude about an axis the way is
+/// square to, the grazing circle runs through both poles. `None` where it serves as it is drawn, or
+/// where none does throughout.
+pub(super) fn ball_turned(body: &Brep, motion: &Motion) -> Option<Brep> {
+    match seams::ball_spans(body, motion)?.as_slice() {
+        [(_, ball)] => Some(ball.clone()),
+        _ => None,
+    }
+}
 
 /// The solid `body` passes through as `motion` carries it, its booleans run under `run`. The
 /// sweep's own context, [`Ctx`], is what it builds the faces with.
@@ -86,6 +104,42 @@ pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> R
         run.poll()?;
     }
     by_spans(run, body, motion, feature)
+}
+
+/// [`sweep`] where the faces its spans are built from bound it as they are, each span's: `None`
+/// where one of them folds or lies inside, or they run into each other, so that parts of the sweep
+/// would have to be united or trimmed.
+pub(super) fn direct(
+    run: &Run,
+    body: &Brep,
+    motion: &Motion,
+    feature: &str,
+) -> Result<Option<Brep>> {
+    if seams::ball_spans(body, motion).is_some() || !stills(body, motion).is_empty() {
+        return Ok(None);
+    }
+    let turned = seams::turned_off(body, motion);
+    let body = turned.as_ref().unwrap_or(body);
+    let mut ctx = Ctx::new(run, body, motion, whole(body, motion), None)?;
+    ctx.laterals(feature)?;
+    if ctx.sides.iter().any(|s| s.whole && (s.folds || s.inner)) {
+        return Ok(None);
+    }
+    match ctx.assemble(None) {
+        Ok(swept) => Ok(Some(swept)),
+        Err(Error::InvalidResult(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The whole motion as one span.
+fn whole(body: &Brep, motion: &Motion) -> Span {
+    let size = measure::bbox(body).diagonal();
+    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, size, f, tau));
+    Span {
+        at: (0.0, 1.0),
+        held: (held_at(0.0), held_at(1.0)),
+    }
 }
 
 /// [`trimmed`], whatever the union of the spans' sweeps would give.
@@ -777,7 +831,7 @@ fn stills(body: &Brep, motion: &Motion) -> Vec<f64> {
                 }
             }
             let t = 0.5 * (a + b);
-            if rate(t) <= 1e-10 * speed && !out.iter().any(|&o| (o - t).abs() <= 1e-9) {
+            if rate(t) <= STILL * speed && !out.iter().any(|&o| (o - t).abs() <= 1e-9) {
                 out.push(t);
             }
         }

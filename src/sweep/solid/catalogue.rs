@@ -280,6 +280,15 @@ fn placed_body(name: &str, placed: &Transform) -> (Brep, Depth) {
     (b, depth)
 }
 
+/// The case `name`, its body, motion and variant parted by slashes, as the table names them.
+pub(super) fn case(name: &str) -> Option<(Brep, Motion)> {
+    let mut parts = name.split('/').map(str::trim);
+    let (b, m, v) = (parts.next()?, parts.next()?, parts.next()?);
+    let v = Variant::all().into_iter().find(|x| x.name() == v)?;
+    let (m, placed) = motion_as(m, v)?;
+    Some((placed_body(b, &placed).0, m))
+}
+
 /// A fixed sequence of numbers in [0, 1): the same points every run.
 struct Seq(u64);
 

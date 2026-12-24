@@ -14,35 +14,33 @@ pub(crate) fn cut(
     if rows == 0 || cols == 0 {
         return Vec::new();
     }
-    let split = |line: &[Vec3], x: f64| -> (Vec<Vec3>, Vec<Vec3>) {
-        let mut level = line.to_vec();
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        while !level.is_empty() {
-            left.push(level[0]);
-            right.push(level[level.len() - 1]);
-            level = level
-                .windows(2)
-                .map(|p| p[0] * (1.0 - x) + p[1] * x)
-                .collect();
-        }
-        right.reverse();
-        (left, right)
-    };
-    let span = |line: &[Vec3], (a, b): (f64, f64)| -> Vec<Vec3> {
-        let left = split(line, b).0;
-        if b > 0.0 { split(&left, a / b).1 } else { left }
-    };
-    let rows_cut: Vec<Vec<Vec3>> = (0..rows)
-        .map(|r| span(&net[r * cols..(r + 1) * cols], t))
-        .collect();
-    let mut out = vec![Vec3::ZERO; rows * cols];
+    let mut out = net[..rows * cols].to_vec();
+    for r in 0..rows {
+        cut_line(&mut out, r * cols, 1, cols, t);
+    }
     for c in 0..cols {
-        let column: Vec<Vec3> = rows_cut.iter().map(|row| row[c]).collect();
-        for (r, p) in span(&column, s).into_iter().enumerate() {
-            out[r * cols + c] = p;
-        }
+        cut_line(&mut out, c, cols, rows, s);
     }
     out
+}
+
+/// The `n` control points of a line of `net`, from `at` on and `step` apart, of the polynomial over
+/// `[a, b]` of its parameter: cut at `b` and what is left at `a/b`, each by de Casteljau's corner cuts.
+fn cut_line(net: &mut [Vec3], at: usize, step: usize, n: usize, (a, b): (f64, f64)) {
+    let k = |i: usize| at + i * step;
+    for level in 1..n {
+        for i in (level..n).rev() {
+            net[k(i)] = net[k(i - 1)] * (1.0 - b) + net[k(i)] * b;
+        }
+    }
+    if b > 0.0 {
+        let x = a / b;
+        for level in 1..n {
+            for i in 0..n - level {
+                net[k(i)] = net[k(i)] * (1.0 - x) + net[k(i + 1)] * x;
+            }
+        }
+    }
 }
 
 /// The net of `∂ᵢ_u ∂ⱼ_v` of a polynomial patch, per unit of the surface's parameters: its steps

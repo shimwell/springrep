@@ -1,15 +1,19 @@
 //! Rigid motions over one parameter `τ ∈ [0, 1]`: where each places a body, and how fast each point
 //! of the body moves.
 
+mod riding;
+
 use crate::{
     Result,
     error::invalid,
-    geom::Curve,
+    geom::{Curve, Surface},
     math::{Point3, Transform, Vec3},
     numeric::jet::{Jet, Jet3},
     sweep::Helix,
     tol,
 };
+
+pub(crate) use riding::Stretch;
 
 /// How a body moves as `τ` runs from 0 to 1. The body is given where it is drawn, and the motion
 /// places it at every `τ`.
@@ -52,6 +56,61 @@ impl Twist {
     pub(crate) fn at(&self, x: Point3) -> Vec3 {
         self.omega.cross(x) + self.v
     }
+}
+
+/// Bounds on the derivatives of a motion's placement undone, `x ↦ A(τ)·x + a(τ)`, over the whole
+/// motion: `|A⁽ᵏ⁾| ≤ lin[k]` as an operator and `|a⁽ᵏ⁾| ≤ shift[k]`, for `k` from 0 to 4.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BackBounds {
+    pub lin: [f64; 5],
+    pub shift: [f64; 5],
+    /// The most the body twist's turning rate `|ω|` and its derivatives `|ω′|` and `|ω″|` reach.
+    pub omega: [f64; 3],
+    /// The most the body twist's velocity at the frame's origin `|V|`, `|V′|` and `|V″|` reach.
+    pub v: [f64; 3],
+}
+
+impl BackBounds {
+    /// The most the `k`th derivative along `τ` of `M(τ)⁻¹·p` reaches, for `p` no farther than
+    /// `reach` from the origin.
+    pub(crate) fn of(&self, k: usize, reach: f64) -> f64 {
+        self.lin[k] * reach + self.shift[k]
+    }
+}
+
+/// A rate along a surface's normal no more than this share of the body's speed is none: it is the sine
+/// of the angle a point's way makes with the surface, and two ways no more than [`tol::ANGULAR`] apart
+/// are one. That is far more than rounding, and moves a point by no more than [`tol::LINEAR`] off the
+/// surface over a way as long as [`tol::MODEL_SIZE`].
+pub(super) const STILL: f64 = tol::ANGULAR;
+
+/// `16·ε`: what no more than 31 roundings of half [`f64::EPSILON`] each come to, as a share of the sum of
+/// the sizes of the terms they are made in (Higham, "Accuracy and Stability of Numerical Algorithms",
+/// 2nd ed., 2002, section 3.1).
+pub(super) const ROUNDED: f64 = 16.0 * f64::EPSILON;
+
+/// `x`, a sum of products of numbers none of which is below zero, no term of it rounded more than 31
+/// times, raised to no less than what it is without the rounding.
+pub(super) fn raised(x: f64) -> f64 {
+    x * (1.0 + ROUNDED)
+}
+
+/// The most steps of Newton's method taken for an instant; from where one is taken it needs few.
+const NEWTON: usize = 20;
+
+/// Gauss's rule of five points on `[0, 1]`: exact to the ninth degree.
+pub(crate) fn gauss5() -> [(f64, f64); 5] {
+    let k = 2.0 * (10.0f64 / 7.0).sqrt();
+    let (near, far) = ((5.0 - k).sqrt() / 6.0, (5.0 + k).sqrt() / 6.0);
+    let w = 13.0 * 70f64.sqrt();
+    let (wn, wf) = ((322.0 + w) / 1800.0, (322.0 - w) / 1800.0);
+    [
+        (0.5, 64.0 / 225.0),
+        (0.5 - near, wn),
+        (0.5 + near, wn),
+        (0.5 - far, wf),
+        (0.5 + far, wf),
+    ]
 }
 
 /// A rigid move whose entries are jets: `x ↦ r·x + t`.
@@ -224,6 +283,85 @@ impl Motion {
         Ok(())
     }
 
+    /// The motion as seen where `t` carries all of space: what it moves by there is `t`, after the
+    /// motion, after `t` undone.
+    fn carried(&self, t: &Transform) -> Motion {
+        match self {
+            Motion::Slide(d) => Motion::Slide(t.vector(*d)),
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => Motion::Turn {
+                origin: t.point(*origin),
+                axis: t.vector(*axis),
+                from: *from,
+                to: *to,
+            },
+            Motion::Screw { screw, from, to } => Motion::Screw {
+                screw: Helix {
+                    origin: t.point(screw.origin),
+                    axis: t.vector(screw.axis),
+                    ..*screw
+                },
+                from: *from,
+                to: *to,
+            },
+            Motion::Along { path, range, up } => Motion::Along {
+                path: path.transformed(t),
+                range: *range,
+                up: t.vector(*up),
+            },
+            Motion::Then(a, b) => Motion::Then(Box::new(a.carried(t)), Box::new(b.carried(t))),
+        }
+    }
+
+    /// The stretch of the motion from `a` to `b`, as a motion of its own over the whole of its
+    /// parameter, and where the body is to be placed first.
+    pub(crate) fn part(&self, a: f64, b: f64) -> (Transform, Motion) {
+        let of = |(from, to): (f64, f64)| (from + (to - from) * a, from + (to - from) * b);
+        let still = Transform::translation(Vec3::ZERO);
+        match self {
+            Motion::Slide(d) => (Transform::translation(*d * a), Motion::Slide(*d * (b - a))),
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => {
+                let (from, to) = of((*from, *to));
+                let (origin, axis) = (*origin, *axis);
+                let part = Motion::Turn {
+                    origin,
+                    axis,
+                    from,
+                    to,
+                };
+                (still, part)
+            }
+            Motion::Screw { screw, from, to } => {
+                let (from, to) = of((*from, *to));
+                let screw = *screw;
+                (still, Motion::Screw { screw, from, to })
+            }
+            Motion::Along { path, range, up } => {
+                let part = Motion::Along {
+                    path: path.clone(),
+                    range: of(*range),
+                    up: *up,
+                };
+                (self.rate(a).0, part)
+            }
+            // The second's own placing is taken through the first's part.
+            Motion::Then(x, y) => {
+                let ((px, x), (py, y)) = (x.part(a, b), y.part(a, b));
+                let both = Motion::Then(Box::new(x.carried(&py)), Box::new(y));
+                (px.then(&py), both)
+            }
+        }
+    }
+
     /// Where the body is at `τ`, and the velocity of the motion there as a field over space.
     pub(crate) fn rate(&self, tau: f64) -> (Transform, Twist) {
         match self {
@@ -293,7 +431,7 @@ impl Motion {
     }
 
     /// The pose at `tau`, a jet, with its derivatives along it carried through: `None` for a frame
-    /// along a path, whose derivatives past the second its path does not give.
+    /// along a path whose derivatives past the second are not known, as a curve two surfaces meet in.
     pub(crate) fn pose_jet(&self, tau: Jet) -> Option<PoseJet> {
         Some(match self {
             Motion::Slide(d) => PoseJet::translation(Jet3::constant(*d).scale(tau)),
@@ -310,7 +448,7 @@ impl Motion {
                     Jet3::constant(k * screw.rise).scale(turn),
                 ))
             }
-            Motion::Along { .. } => return None,
+            Motion::Along { path, range, up } => return riding::pose(path, *range, *up, tau),
             Motion::Then(a, b) => a.pose_jet(tau)?.then(&b.pose_jet(tau)?),
         })
     }
@@ -324,7 +462,7 @@ impl Motion {
                 let tw = self.body_twist(tau.value());
                 Some((Jet3::constant(tw.omega), Jet3::constant(tw.v)))
             }
-            Motion::Along { .. } => None,
+            Motion::Along { path, range, up } => riding::body_twist(path, *range, *up, tau),
             Motion::Then(a, b) => {
                 let pa = a.pose_jet(tau)?;
                 let (oa, va) = a.body_twist_jet(tau)?;
@@ -346,6 +484,21 @@ impl Motion {
             }
             _ => None,
         }
+    }
+
+    /// The one slide that slides alone at once make, each a share `τ` of its way: a share `τ` of their
+    /// ways' sum. `None` for any other motion, and where the ways come to nothing.
+    pub(crate) fn slides(&self) -> Option<Motion> {
+        fn way(m: &Motion) -> Option<Vec3> {
+            match m {
+                Motion::Slide(d) => Some(*d),
+                Motion::Then(a, b) => Some(way(a)? + way(b)?),
+                _ => None,
+            }
+        }
+        way(self)
+            .filter(|d| matches!(self, Motion::Then(..)) && d.norm() > tol::LINEAR)
+            .map(Motion::Slide)
     }
 
     /// The direction of a line the motion turns about, read from the motion as it is written:
@@ -427,6 +580,374 @@ impl Motion {
                     }
             }
             Motion::Then(a, b) => a.keeps_planes_across(k) && b.keeps_planes_across(k),
+        }
+    }
+
+    /// Whether every pose of the motion keeps the surface `s` in itself, read from the surface's
+    /// frame and the motion as it is written, at no instant.
+    ///
+    /// The rigid moves that keep a surface are, of a plane, those along it and about its normals
+    /// ([`Motion::keeps_planes_across`]); of a cylinder those along its axis and about it, so any
+    /// screw on that axis; of a cone or a torus the turns about its axis; of a sphere those about
+    /// its center; and of an extrusion the slides along its rulings. One motion after another keeps
+    /// `s` where the first does and the second does, which finds it where the first has put it at
+    /// the start. It is `false` for any other motion, though two that each leave `s` may
+    /// together keep it.
+    pub(crate) fn keeps(&self, s: &Surface) -> bool {
+        if let Surface::Plane(p) = s {
+            return self.keeps_planes_across(p.frame.z);
+        }
+        if let Motion::Then(a, b) = self {
+            return a.keeps(s) && b.keeps(&s.transformed(&a.rate(0.0).0));
+        }
+        // A slide's vector, or a line turned about and the rise along it.
+        let (line, rise) = match self {
+            Motion::Slide(d) => (None, *d),
+            Motion::Turn { origin, axis, .. } => (Some((*origin, *axis)), Vec3::ZERO),
+            Motion::Screw { screw, from, to } => (
+                Some((screw.origin, screw.axis)),
+                screw.axis.unit_or_zero() * (screw.rise * (to - from)),
+            ),
+            _ => return false,
+        };
+        let off = |o: Point3, d: Vec3| {
+            (d - o)
+                .cross(line.map_or(Vec3::ZERO, |l| l.1.unit_or_zero()))
+                .norm()
+        };
+        // About the line through `o` along `z`.
+        let about = |o: Point3, z: Vec3| {
+            line.is_none_or(|(p, a)| {
+                a.unit().is_some_and(|a| a.cross(z).norm() <= tol::ANGULAR)
+                    && off(p, o) <= tol::LINEAR
+            })
+        };
+        let still = rise.norm() <= tol::LINEAR;
+        let along = |z: Vec3| rise.cross(z).norm() <= tol::LINEAR;
+        match s {
+            Surface::Cylinder(c) => about(c.frame.origin, c.frame.z) && along(c.frame.z),
+            Surface::Cone(c) => about(c.frame.origin, c.frame.z) && still,
+            Surface::Torus(t) => about(t.frame.origin, t.frame.z) && still,
+            Surface::Sphere(s) => {
+                line.is_none_or(|(p, _)| off(p, s.frame.origin) <= tol::LINEAR) && still
+            }
+            Surface::Extrusion(e) => line.is_none() && e.dir.unit().is_some_and(along),
+            _ => false,
+        }
+    }
+
+    /// What the body twist's jets `tw` do to the surface `s` of the body beyond keeping it in
+    /// itself, a vector each of whose parts is linear in the twist and which is zero just where
+    /// they keep it: lengths, those of turns by the way they move a point `reach` off. `None` for a
+    /// surface read by no line, axis or center.
+    ///
+    /// With `W = ω × o + V` the velocity at the surface's own origin and `z` its axis, a point of a
+    /// plane at `o + d` moves off it by `z·W + (z × d)·ω`-like terms, zero for all `d` where `z·W`
+    /// and `ω × z` are; a cylinder's normals are square to `z`, so there the parts of `W` and `ω`
+    /// across `z` are zero; a cone's and a torus's lean along `z` too, so all of `W` is; and a
+    /// sphere's is `n·W`.
+    fn off(s: &Surface, (omega, vel): (Jet3, Jet3), reach: f64) -> Option<Vec<Jet3>> {
+        let k = Jet3::constant;
+        let at = |o: Point3| omega.cross(k(o)) + vel;
+        let across = |v: Jet3, z: Vec3| v - k(z).scale(v.dot(k(z)));
+        let lean = |z: Vec3| across(omega, z).times(reach);
+        Some(match s {
+            Surface::Plane(p) => {
+                let (o, z) = (p.frame.origin, p.frame.z);
+                vec![k(z).scale(at(o).dot(k(z))), lean(z)]
+            }
+            Surface::Cylinder(c) => {
+                let (o, z) = (c.frame.origin, c.frame.z);
+                vec![across(at(o), z), lean(z)]
+            }
+            Surface::Cone(c) => vec![at(c.frame.origin), lean(c.frame.z)],
+            Surface::Torus(t) => vec![at(t.frame.origin), lean(t.frame.z)],
+            Surface::Sphere(s) => vec![at(s.frame.origin)],
+            _ => return None,
+        })
+    }
+
+    /// The instants the motion keeps the body's surface `s` in itself for that instant alone, one
+    /// that it does not keep throughout. `reach`, the body's size, weighs turns against slides.
+    ///
+    /// All the motions with jets are analytic in `τ`, so one that keeps `s` over a stretch keeps it
+    /// throughout, and otherwise at instants apart. They are the zeros of `C(τ)` ([`Motion::off`]),
+    /// every one of them found: a stretch of half width `h` about `m` is let go where `|C(m)|` is
+    /// more than `C` changes by over it, and holds one zero at the most where `|C′(m)|` is more than
+    /// `C′` does; that one is then solved for by Newton's method along `C′`. `None` where the surface
+    /// or the motion is not one this is read for, or where two zeros are not told apart.
+    pub(crate) fn stands(&self, s: &Surface, reach: f64) -> Option<Vec<f64>> {
+        let b = self.back_bounds()?;
+        let o = match s {
+            Surface::Plane(p) => p.frame.origin,
+            Surface::Cylinder(c) => c.frame.origin,
+            Surface::Cone(c) => c.frame.origin,
+            Surface::Torus(t) => t.frame.origin,
+            Surface::Sphere(s) => s.frame.origin,
+            _ => return None,
+        };
+        // The most of `|C|`, `|C′|` and `|C″|`: no part of a vector is longer than it is.
+        let far = (o - Point3::ZERO).norm() + reach;
+        let most: Vec<f64> = (0..3).map(|k| b.omega[k] * far + b.v[k]).collect();
+        let read = |tau: f64| -> Option<(f64, f64, f64)> {
+            let c = Motion::off(s, self.body_twist_jet(Jet::var(0, tau))?, reach)?;
+            let sum = |f: &dyn Fn(&Jet3) -> f64| c.iter().map(f).sum::<f64>();
+            let size = sum(&|x| x.value().dot(x.value())).sqrt();
+            let slope = sum(&|x| x.d1(0).dot(x.d1(0))).sqrt();
+            Some((size, slope, sum(&|x| x.value().dot(x.d1(0)))))
+        };
+        let zero = STILL * most[0];
+        let mut out: Vec<f64> = Vec::new();
+        let mut left = vec![(0.0, 1.0)];
+        while let Some((x, y)) = left.pop() {
+            let (m, h) = (0.5 * (x + y), 0.5 * (y - x));
+            let (size, slope, _) = read(m)?;
+            if size > most[1] * h {
+                continue;
+            }
+            if slope > most[2] * h {
+                let mut t = m;
+                for _ in 0..NEWTON {
+                    let (_, slope, dot) = read(t)?;
+                    let next = (t - dot / (slope * slope)).clamp(x, y);
+                    if next == t {
+                        break;
+                    }
+                    t = next;
+                }
+                if read(t)?.0 <= zero {
+                    if out.iter().all(|&o| (o - t).abs() * most[1] > 2.0 * zero) {
+                        out.push(t);
+                    }
+                    continue;
+                }
+            }
+            // No nearer to a zero than rounding tells.
+            if most[1] * h <= zero {
+                return None;
+            }
+            left.extend([(x, m), (m, y)]);
+        }
+        // The velocity since such an instant ([`Motion::body_twist_since`]) is read by how fast
+        // turns run, which says nothing of a path's own bends.
+        if !out.is_empty() && self.rides() {
+            return None;
+        }
+        out.sort_by(f64::total_cmp);
+        Some(out)
+    }
+
+    /// The body twist at `tau` less that at `from`, over the time between them, as jets: at an
+    /// instant `from` that a face is kept in its own surface the twist's rate along the face's
+    /// normals is nothing, and so at any other it is `tau − from` times this one's, which goes on
+    /// through `from` smoothly.
+    ///
+    /// It is `∫₀¹ tw′(from + a·x) dx` for `a = tau − from`, which divides by nothing. The twist's
+    /// parts turn with the angles of the motion's turns, no faster in all than their sum `Ω`, so
+    /// Gauss's rule of five points reads the integral with a share `(5!)⁴/(11·(10!)³)·(Ωa)¹⁰`,
+    /// `3.9·10⁻¹³·(Ωa)¹⁰`, in error, and dividing with one of `ε/(Ωa)`: the two are equal, a few
+    /// roundings, about where `Ωa` is a half, and each is used on its side of that. The jets hold to
+    /// the second order.
+    pub(crate) fn body_twist_since(&self, tau: Jet, from: f64) -> Option<(Jet3, Jet3)> {
+        let a = tau - Jet::constant(from);
+        if a.value().abs() * self.turns() > 0.5 {
+            let (now, then) = (self.body_twist_jet(tau)?, self.body_twist(from));
+            let over = a.recip();
+            let k = Jet3::constant;
+            return Some((
+                (now.0 - k(then.omega)).scale(over),
+                (now.1 - k(then.v)).scale(over),
+            ));
+        }
+        let mut out = (Jet3::constant(Vec3::ZERO), Jet3::constant(Vec3::ZERO));
+        for (x, w) in gauss5() {
+            // `tw′` there by its own series, in what the instant is off by as a jet.
+            let by = a.scale(x);
+            let off = by - Jet::constant(by.value());
+            let (omega, v) = self.body_twist_jet(Jet::var(2, from + by.value()))?;
+            let put = |c: Jet3| {
+                let k = |n: u8| Vec3::new(c.x.d([0, 0, n]), c.y.d([0, 0, n]), c.z.d([0, 0, n]));
+                let k = |n: u8| Jet3::constant(k(n));
+                k(1) + k(2).scale(off) + k(3).scale(off * off * 0.5)
+            };
+            out.0 = out.0 + put(omega).times(w);
+            out.1 = out.1 + put(v).times(w);
+        }
+        Some(out)
+    }
+
+    /// The angle all the motion's turns run through, one after another.
+    pub(super) fn turns(&self) -> f64 {
+        match self {
+            Motion::Slide(_) | Motion::Along { .. } => 0.0,
+            Motion::Turn { from, to, .. } | Motion::Screw { from, to, .. } => (to - from).abs(),
+            Motion::Then(a, b) => a.turns() + b.turns(),
+        }
+    }
+
+    /// Bounds over the whole motion, `τ ∈ [0, 1]`, on the derivatives up to the fourth of the
+    /// placement undone, `x ↦ M(τ)⁻¹·x = A(τ)·x + a(τ)`: `None` for a frame along a path that is
+    /// no spline of one span over the motion ([`riding::bounds`]).
+    ///
+    /// A turn by `θ(τ) = θ₀ + Δ·τ` undone is `x ↦ o + Q(−θ)(x − o)`, `Q(φ) = I + sin φ K + (1 − cos
+    /// φ) K²` for `K` the cross product with the axis. Each derivative of `Q(φ)x` along `φ` is
+    /// `±sin φ·Kx ± cos φ·K²x` or `±cos φ·Kx ± sin φ·K²x`, whose two parts stand square to each
+    /// other and are each as long as `x`'s part across the axis: so `|A⁽ᵏ⁾| ≤ |Δ|ᵏ`. A slide undone
+    /// is `x − D·τ`, a screw's a turn less its rise along the axis, which the turn keeps. Two
+    /// motions one after the other are undone in turn, `A = A₁A₂`, `a = A₁a₂ + a₁`, and Leibniz's
+    /// rule bounds the derivatives of the products by those of the factors.
+    pub(crate) fn back_bounds(&self) -> Option<BackBounds> {
+        // A turn's, a slide's and a screw's body twists are steady: `ω = Δ·k`, `V = −ω × o`, plus
+        // the rise along the axis for a screw.
+        let turn = |delta: f64, o: f64| {
+            let mut lin = [1.0; 5];
+            let mut shift = [2.0 * o; 5];
+            for k in 1..5 {
+                lin[k] = delta.abs().powi(k as i32);
+                shift[k] = lin[k] * o;
+            }
+            BackBounds {
+                lin,
+                shift,
+                omega: [delta.abs(), 0.0, 0.0],
+                v: [delta.abs() * o, 0.0, 0.0],
+            }
+        };
+        Some(match self {
+            Motion::Slide(d) => BackBounds {
+                lin: [1.0, 0.0, 0.0, 0.0, 0.0],
+                shift: [d.norm(), d.norm(), 0.0, 0.0, 0.0],
+                omega: [0.0; 3],
+                v: [d.norm(), 0.0, 0.0],
+            },
+            Motion::Turn {
+                origin, from, to, ..
+            } => turn(to - from, (*origin - Point3::ZERO).norm()),
+            Motion::Screw { screw, from, to } => {
+                let delta = to - from;
+                let mut b = turn(delta, (screw.origin - Point3::ZERO).norm());
+                let rise = screw.rise.abs() * screw.axis.unit_or_zero().norm();
+                b.shift[0] += rise * from.abs().max(to.abs());
+                b.shift[1] += rise * delta.abs();
+                b.v[0] += rise * delta.abs();
+                b
+            }
+            Motion::Along { path, range, up } => {
+                return Some(riding::bounds(self, path, *range, *up)?.whole);
+            }
+            Motion::Then(first, second) => {
+                // Undone: `second`'s placement first, then `first`'s.
+                let (outer, inner) = (first.back_bounds()?, second.back_bounds()?);
+                let choose = |k: usize, j: usize| -> f64 {
+                    (0..j).fold(1.0, |c, i| c * (k - i) as f64 / (i + 1) as f64)
+                };
+                let mut lin = [0.0; 5];
+                let mut shift = [0.0; 5];
+                for k in 0..5 {
+                    for j in 0..=k {
+                        let c = choose(k, j);
+                        lin[k] += c * outer.lin[k - j] * inner.lin[j];
+                        shift[k] += c * outer.lin[k - j] * inner.shift[j];
+                    }
+                    shift[k] += outer.shift[k];
+                }
+                // The body twist is `ω = R₁ᵀω₂ + ω₁`, `V = R₁ᵀ(V₂ − t₁ × ω₂) + V₁` for `first`'s
+                // pose `(R₁, t₁)`, whose undoing is `outer`: `|R₁ᵀ⁽ᵏ⁾| ≤ linₖ`, and
+                // `t₁ = −R₁·a₁` gives `|t₁| ≤ shift₀`, `|t₁′| ≤ lin₁·shift₀ + shift₁` and
+                // `|t₁″| ≤ lin₂·shift₀ + 2·lin₁·shift₁ + shift₂`.
+                let (l, sh) = (outer.lin, outer.shift);
+                let t0 = sh[0];
+                let t1 = l[1] * sh[0] + sh[1];
+                let t2 = l[2] * sh[0] + 2.0 * l[1] * sh[1] + sh[2];
+                let (w2, v2) = (inner.omega, inner.v);
+                let omega = [
+                    w2[0] + outer.omega[0],
+                    l[1] * w2[0] + w2[1] + outer.omega[1],
+                    l[2] * w2[0] + 2.0 * l[1] * w2[1] + w2[2] + outer.omega[2],
+                ];
+                let c0 = v2[0] + t0 * w2[0];
+                let c1 = v2[1] + t1 * w2[0] + t0 * w2[1];
+                let c2 = v2[2] + t2 * w2[0] + 2.0 * t1 * w2[1] + t0 * w2[2];
+                let v = [
+                    c0 + outer.v[0],
+                    l[1] * c0 + c1 + outer.v[1],
+                    l[2] * c0 + 2.0 * l[1] * c1 + c2 + outer.v[2],
+                ];
+                // Each bound sums at most sixteen rounded products.
+                BackBounds {
+                    lin: lin.map(raised),
+                    shift: shift.map(raised),
+                    omega: omega.map(raised),
+                    v: v.map(raised),
+                }
+            }
+        })
+    }
+
+    /// Bounds on the derivatives of `M(τ)⁻¹·p` along `τ`, the first to the third, at the instants no
+    /// farther than `h` from `m`: `None` for a frame along a path.
+    ///
+    /// The motions are undone in turn, the last first. One that turns by `Δ·τ` about a line undoes a
+    /// path `z(τ)` that stays within `r` of the line to one of derivatives `Σ C(k,j)·|Δ|^(k−j)·|z⁽ʲ⁾|`
+    /// at the most, `r` standing for `|z|`: a turn about the line leaves the way along it as it is
+    /// (see [`Motion::back_bounds`]). And `z` is no farther from the line than it is at `m` and what
+    /// it moves by in `h`. The first derivative is besides no more than it is at `m` and what the
+    /// second changes it by.
+    pub(crate) fn back_path(&self, p: Point3, m: f64, h: f64) -> Option<[f64; 3]> {
+        let (y, [d1, d2, d3]) = self.undone(m, h, p, [0.0; 3])?;
+        let at = self.body_twist(m).at(y).norm();
+        Some([d1.min(at + d2 * h), d2, d3].map(raised))
+    }
+
+    /// Where the path through `z` at `m`, its derivatives no more than `d` within `h` of it, is at `m`
+    /// with this motion undone, and the bounds on its derivatives then.
+    fn undone(&self, m: f64, h: f64, z: Point3, d: [f64; 3]) -> Option<(Point3, [f64; 3])> {
+        let turned = |o: Point3, axis: Vec3, delta: f64, rise: f64| {
+            let w = delta.abs();
+            let r = (z - o).cross(axis.unit_or_zero()).norm() + d[0] * h;
+            [
+                (w * r).hypot(rise * w) + d[0],
+                w * (w * r + 2.0 * d[0]) + d[1],
+                w * (w * (w * r + 3.0 * d[0]) + 3.0 * d[1]) + d[2],
+            ]
+        };
+        let d = match self {
+            Motion::Slide(way) => [d[0] + way.norm(), d[1], d[2]],
+            Motion::Turn {
+                origin,
+                axis,
+                from,
+                to,
+            } => turned(*origin, *axis, to - from, 0.0),
+            Motion::Screw { screw, from, to } => {
+                turned(screw.origin, screw.axis, to - from, screw.rise)
+            }
+            Motion::Along { .. } => return None,
+            Motion::Then(a, b) => {
+                let (z, d) = b.undone(m, h, z, d)?;
+                return a.undone(m, h, z, d);
+            }
+        };
+        Some((self.rate(m).0.inverse().point(z), d))
+    }
+
+    /// The motion's instants in runs, each with how fast it moves the points of space through the
+    /// body's frame, for a frame along a path that [`Motion::back_bounds`] bounds.
+    pub(crate) fn stretches(&self) -> Option<Vec<Stretch>> {
+        match self {
+            Motion::Along { path, range, up } => {
+                Some(riding::bounds(self, path, *range, *up)?.runs)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a frame along a path takes part.
+    pub(crate) fn rides(&self) -> bool {
+        match self {
+            Motion::Along { .. } => true,
+            Motion::Then(a, b) => a.rides() || b.rides(),
+            _ => false,
         }
     }
 
@@ -567,6 +1088,113 @@ mod tests {
         );
     }
 
+    // Each kind of surface under the motions its shape says keep it, and under one that does not:
+    // where the motion is said to keep it, a point of it stays on it to rounding.
+    #[test]
+    fn a_motion_keeps_the_surfaces_its_moves_do() {
+        use crate::geom::{Cone, Cylinder, Sphere, Torus};
+        use crate::math::Frame;
+        let (o, z) = (Point3::new(1.0, 2.0, 3.0), Vec3::new(0.6, 0.0, 0.8));
+        let frame = Frame::from_axis(o, z).unwrap();
+        let screw = |origin: Point3, axis: Vec3, rise: f64| Motion::Screw {
+            screw: Helix {
+                origin,
+                axis,
+                rise,
+                sign: 1.0,
+            },
+            from: 0.2,
+            to: 1.4,
+        };
+        let cylinder = Surface::Cylinder(Cylinder { frame, radius: 2.0 });
+        let cone = Surface::Cone(Cone {
+            frame,
+            radius: 2.0,
+            half_angle: 0.3,
+        });
+        let sphere = Surface::Sphere(Sphere { frame, radius: 2.0 });
+        let torus = Surface::Torus(Torus {
+            frame,
+            major: 3.0,
+            minor: 1.0,
+        });
+        let along = Motion::Slide(z * 2.0);
+        let about = turn(o + z * 5.0, -z, 1.3);
+        let rising = screw(o - z, z, 0.7);
+        let round = turn(o, Vec3::Y, 0.9);
+        let off = turn(o + Vec3::Y * 1e-3, z, 1.0);
+        let then = Motion::Then(Box::new(rising.clone()), Box::new(about.clone()));
+        let motions = [along, about, rising, round, off, then];
+        for (s, keeps) in [
+            (&cylinder, [true, true, true, false, false, true]),
+            (&cone, [false, true, false, false, false, false]),
+            (&sphere, [false, true, false, true, false, false]),
+            (&torus, [false, true, false, false, false, false]),
+        ] {
+            for (m, want) in motions.iter().zip(keeps) {
+                assert_eq!(m.keeps(s), want, "{m:?} {s:?}");
+                let p = s.eval(0.7, 0.4);
+                let start = s.transformed(&m.rate(0.0).0);
+                let off = (1..=8).map(|k| {
+                    let at = m.rate(k as f64 / 8.0).0.point(p);
+                    let uv = start.project(at);
+                    start.eval(uv.x, uv.y).dist(at)
+                });
+                let off = off.fold(0.0, f64::max);
+                assert_eq!(off < 1e-12, want, "{off:e} {m:?} {s:?}");
+            }
+        }
+        // After a move that takes the surface elsewhere, a motion keeps it where it finds it.
+        let there = Motion::Then(Box::new(turn(o, z, 0.4)), Box::new(Motion::Slide(Vec3::Y)));
+        assert!(!there.keeps(&cylinder));
+    }
+
+    // Two turns about lines through one point turn the body at each instant about one line through
+    // it, which crosses planes set square to it: there, and only then, the motion keeps those.
+    #[test]
+    fn a_motion_stands_still_for_a_plane_at_the_instant_its_axis_crosses_it_square() {
+        use crate::geom::Plane;
+        let motion = Motion::Then(
+            Box::new(Motion::Turn {
+                origin: Point3::ZERO,
+                axis: Vec3::X,
+                from: -1.0,
+                to: 1.2,
+            }),
+            Box::new(turn(Point3::ZERO, Vec3::Z, 0.8)),
+        );
+        for at in [0.1, 0.37, 0.9] {
+            let axis = motion.body_twist(at).omega.unit().unwrap();
+            let frame = |o: Point3, z: Vec3| crate::math::Frame::from_axis(o, z).unwrap();
+            let plane = Surface::Plane(Plane {
+                frame: frame(Point3::ZERO + axis * 3.0, axis),
+            });
+            let found = motion.stands(&plane, 2.0).unwrap();
+            assert!(
+                matches!(found[..], [t] if (t - at).abs() < 1e-12),
+                "{found:?} against {at}"
+            );
+            // The twist since then, by the integral and by dividing, is what the twist has changed
+            // by over the time.
+            for tau in [0.0, at - 0.02, at + 1e-3, 1.0] {
+                let since = motion.body_twist_since(Jet::constant(tau), at).unwrap();
+                let (a, b) = (motion.body_twist(tau), motion.body_twist(at));
+                let off = since.0.value() * (tau - at) - (a.omega - b.omega);
+                assert!(off.norm() < 1e-14, "{off:?} at {tau}");
+            }
+            let tipped = Surface::Plane(Plane {
+                frame: frame(Point3::ZERO + axis * 3.0, axis + Vec3::Y * 1e-3),
+            });
+            assert!(
+                motion
+                    .stands(&tipped, 2.0)
+                    .unwrap()
+                    .iter()
+                    .all(|t| (t - at).abs() > 1e-6)
+            );
+        }
+    }
+
     /// A tumble: a turn about z, then a turn about a skew axis, then a screw.
     fn tumble() -> Motion {
         Motion::Then(
@@ -642,5 +1270,99 @@ mod tests {
         assert!(dw(2, &|t| t.v, &v) < 1e-4);
         assert!(dw(3, &|t| t.omega, &omega) < 1e-4);
         assert!(dw(3, &|t| t.v, &v) < 1e-4);
+    }
+
+    // A frame riding a spline that bends out of its plane, and one round a circle: their jets are
+    // the pose and twist `rate` and `body_twist` give, each with the slopes the ones before change
+    // at; and the spline's bounds hold the speed of every point through the body's frame, and the
+    // derivatives of its placement undone.
+    #[test]
+    fn a_frame_along_a_path_has_the_jets_and_bounds_of_its_motion() {
+        let path = crate::geom::BSpline::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0],
+            vec![
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(9.0, 1.0, 1.0),
+                Vec3::new(20.0, 15.0, 2.0),
+                Vec3::new(31.0, 13.0, 3.0),
+            ],
+        );
+        let spline = Motion::Along {
+            path: Curve::BSpline(path.unwrap()),
+            range: (0.2, 1.9),
+            up: Vec3::new(0.1, 0.0, 1.0),
+        };
+        let p = Point3::new(0.3, -0.8, 1.7);
+        let part =
+            |j: &Jet3, k: u8| Vec3::new(j.x.d([k, 0, 0]), j.y.d([k, 0, 0]), j.z.d([k, 0, 0]));
+        for m in [&spline, &round_a_circle(Vec3::Z, Vec3::new(0.2, 0.3, 1.0))] {
+            for tau in [0.0, 0.31, 0.77] {
+                let of = |t: f64| {
+                    let j = m.pose_jet(Jet::var(0, t)).unwrap();
+                    let (o, v) = m.body_twist_jet(Jet::var(0, t)).unwrap();
+                    [j.point(Jet3::constant(p)), o, v]
+                };
+                let [moved, omega, v] = of(tau);
+                assert!(moved.value().dist(m.rate(tau).0.point(p)) < 1e-12);
+                let tw = m.body_twist(tau);
+                assert!((omega.value() - tw.omega).norm() < 1e-12);
+                assert!((v.value() - tw.v).norm() < 1e-11);
+                // Each order's slope against the order before, by central differences.
+                let h = 1e-5;
+                let (before, at, after) = (of(tau - h), of(tau), of(tau + h));
+                for k in 1..=3 {
+                    for i in 0..3 {
+                        let d = part(&at[i], k);
+                        let slope = (part(&after[i], k - 1) - part(&before[i], k - 1)) / (2.0 * h);
+                        let off = (slope - d).norm() / (1.0 + d.norm());
+                        assert!(off < 1e-6, "{off:e} order {k} part {i}");
+                    }
+                }
+            }
+        }
+        let b = spline.back_bounds().unwrap();
+        let runs = spline.stretches().unwrap();
+        for at in [
+            Point3::ZERO,
+            Point3::new(12.0, 5.0, 1.0),
+            Point3::new(-30.0, 8.0, 9.0),
+        ] {
+            let bound = runs.iter().map(|r| r.speed(at)).fold(0.0, f64::max);
+            let mut top = 0.0f64;
+            for k in 0..=200 {
+                let tau = k as f64 / 200.0;
+                let pose = spline.pose_jet(Jet::var(0, tau)).unwrap();
+                let y = pose.back_vector(Jet3::constant(at) - pose.t);
+                for k in 1..=3u8 {
+                    let d = part(&y, k).norm();
+                    assert!(d <= b.of(k.into(), at.norm()), "order {k} at {tau}");
+                }
+                top = top.max(y.d1(0).norm());
+            }
+            let n = runs.len();
+            for (i, run) in runs.iter().enumerate() {
+                for tau in [i as f64 / n as f64, (i as f64 + 0.5) / n as f64] {
+                    let pose = spline.pose_jet(Jet::var(0, tau)).unwrap();
+                    let y = pose.back_vector(Jet3::constant(at) - pose.t);
+                    assert!(
+                        y.d1(0).norm() <= run.speed(at) && part(&y, 2).norm() <= run.second(at)
+                    );
+                }
+            }
+            assert!(top <= bound && bound <= 2.0 * top, "{top} {bound}");
+        }
+        // A knot inside the range: no bounds.
+        let knotted = crate::geom::BSpline::interpolate(&[
+            Vec3::ZERO,
+            Vec3::new(5.0, 1.0, 0.0),
+            Vec3::new(9.0, 7.0, 0.0),
+            Vec3::new(15.0, 9.0, 0.0),
+            Vec3::new(20.0, 3.0, 0.0),
+        ]);
+        let path = Curve::BSpline(knotted.unwrap());
+        let range = path.domain();
+        let up = Vec3::Z;
+        assert!(Motion::Along { path, range, up }.back_bounds().is_none());
     }
 }

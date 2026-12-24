@@ -3785,6 +3785,17 @@ impl NurbsSurface {
         }
     }
 
+    /// The foot of `p` Newton's method settles on from `hint` alone, however far from `p`; none
+    /// where it settles on none, or the hint is a pole.
+    pub(crate) fn foot_from(&self, p: Point3, hint: Vec2) -> Option<Vec2> {
+        let at = self.d2(hint.x, hint.y);
+        if self.pole_at(hint, &at).is_some() {
+            return None;
+        }
+        let (foot, _, settled) = self.search(p, hint, Some(at));
+        settled.then_some(foot)
+    }
+
     /// [`NurbsSurface::project_near`] for a point carried on from `hint`, as an iterate of a
     /// refinement is, whose caller accepts only what it can check: the foot found from the hint,
     /// or where that is not near the surface the nearer of it and the seeds' nearest point,

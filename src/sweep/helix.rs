@@ -71,7 +71,10 @@ impl Helix {
     /// The path of `p` through turns 0 to `angle`, its parameter the turn, while its distance from
     /// the axis changes by `growth` per radian: a helix when `growth` is 0, a conical spiral
     /// otherwise. Degree-7 Hermite pieces through the path's points and first three derivatives,
-    /// spaced as a screw sweep's columns are, so they stay within `SCREW_FIT` of it.
+    /// spaced as a screw sweep's columns are or closer, so they stay within `SCREW_FIT` of it. Their
+    /// number is a power of two, so that of two spirals through one angle one has all the other's
+    /// nodes. A loft between two has the nodes of both: were they not nested, some would all but
+    /// coincide, and over so short a piece the rounding of its points turns the surface's normal.
     pub fn spiral(&self, p: Point3, angle: f64, growth: f64) -> Result<Curve> {
         let Some(axis) = self.axis.unit() else {
             return invalid("a spiral needs an axis");
@@ -104,7 +107,10 @@ impl Helix {
         };
         // An eighth derivative of f·R is at most r·(f + 8|k|): the nodes for that radius.
         let reach = r0.max(r1) + 8.0 * growth.abs();
-        let nodes = nodes(angle, reach);
+        let pieces = (nodes(angle, reach).len() - 1).next_power_of_two();
+        let nodes: Vec<f64> = (0..=pieces)
+            .map(|k| angle * (k as f64 / pieces as f64))
+            .collect();
         let mut pts = vec![d3(nodes[0])[0]];
         for w in nodes.windows(2) {
             pts.extend(hermite(d3(w[0]), d3(w[1]), w[1] - w[0]));

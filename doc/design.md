@@ -307,7 +307,9 @@ guided loop refuses rational curves. A loft to an apex ends every guide there.
 `Helix::spiral` gives a guide that is the path of a point screwed about an axis while its distance
 from the axis changes linearly with the turn (a helix when it does not change), in degree-7 Hermite
 pieces through its points and first three derivatives, spaced as a screw sweep's columns are with
-the radius raised to `r + 8|growth|` to bound the eighth derivative.
+the radius raised to `r + 8|growth|` to bound the eighth derivative, and then as near as makes their
+number a power of two: the nodes of two spirals through one angle are then nested, and a loft between
+them has no pieces shorter than theirs.
 
 ## Tolerance policy
 
@@ -2802,6 +2804,30 @@ where both coefficients vanish it grazes along a whole meridian and its curves' 
 round about the place, which is refused, as a sphere is. Two faces meeting smoothly along an edge
 graze along one curve there, which is one piece of both their planes. A region still far thinner
 in its plane than it is long is refused rather than fitted across.
+
+### Carving
+
+Where the constructions above refuse a sweep, and before what each face sweeps is united where the
+body is found not to be convex and its velocity changes, the sweep is carved
+([`carve.rs`](../src/sweep/solid/carve.rs)). An octree parts the box the body passes through into
+cells that lie wholly inside the sweep, wholly outside, or on its wall, by how deep the body comes
+to hold each cell's center (Ilieş and Shapiro 1999; Sullivan, Erdim, Perry and Frisken 2012), and
+each wall cell is labeled by the face or edge of the body that forms the wall there. The labels say
+which sheets meet; the curves where they do are followed on the exact sheets by Newton's method,
+from corner to corner, the faces are fitted to the sheets within them, and the solid sewn from
+those is held against every cell: its boundary keeps out of the cells inside and outside, and
+each wall cell's center is as deep in it as in the sweep.
+
+The cells are sized by the body ([`sized.rs`](../src/sweep/solid/carve/sized.rs)): at first no
+larger than the narrowest thing its edges span over `√3`, parted further only where labels
+differ, and a solid is taken when cells of half that size lead to the same corners, curves and
+faces. No ball of radius a quarter of that narrowest thing then lies in the solid and outside the
+sweep, or the other way round. A pocket or a slit narrower than that, away from every cell's center
+and wall point, may go unseen.
+
+Refused are a body with a face that slides in its own curved surface throughout the motion, or in
+its own surface of any kind for an instant of it; one with a face, other than a ball's, that comes
+to a point; and a sweep one of whose faces would run round a pole or a whole period of its sheet.
 
 ## Sewing
 

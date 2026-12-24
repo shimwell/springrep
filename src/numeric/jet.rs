@@ -6,6 +6,10 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+/// How many of Newton's steps on jets bring a value found to rounding, or nearly, to rounding, and
+/// every term of a jet with it: one for the value and one for each of the jet's three orders.
+pub(crate) const ORDERS: usize = 4;
+
 /// The number of monomials of total degree at most 3 in three variables.
 const N: usize = 20;
 
@@ -276,6 +280,15 @@ impl Jet3 {
 
     pub(crate) const fn constant(v: crate::math::Vec3) -> Jet3 {
         Jet3::new(Jet::constant(v.x), Jet::constant(v.y), Jet::constant(v.z))
+    }
+
+    /// Adds `v` as many times as `s` says.
+    pub(crate) fn add_along(&mut self, v: crate::math::Vec3, s: &Jet) {
+        for (own, v) in [(&mut self.x, v.x), (&mut self.y, v.y), (&mut self.z, v.z)] {
+            for (own, s) in own.c.iter_mut().zip(&s.c) {
+                *own += v * s;
+            }
+        }
     }
 
     pub(crate) fn dot(self, o: Jet3) -> Jet {

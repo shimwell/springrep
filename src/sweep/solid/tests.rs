@@ -743,15 +743,20 @@ fn a_spline_sided_drum_carried_along_a_path_is_refused() {
     ));
 }
 
-// Slid along x in its own plane, a torus about z grazes along its whole meridians at u = ±90°,
-// where the rate `cos u cos v` vanishes for every v. Under a motion whose velocity may change that
-// is refused, not built wrong.
+// Slid and turned in its own plane at once, a torus grazes along two whole meridians at every
+// instant, whichever way its center goes then: its rate `|W| cos u cos v` from that way vanishes there
+// for every v. That is refused, not built wrong.
 #[test]
 fn a_torus_grazing_along_a_whole_meridian_is_refused() {
     let ring = crate::primitive::torus(&Frame::WORLD, 2.0, 0.5, "ring").unwrap();
     let motion = Motion::Then(
         Box::new(Motion::Slide(Vec3::new(1.0, 0.0, 0.0))),
-        Box::new(Motion::Slide(Vec3::new(2.0, 0.0, 0.0))),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, 9.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 0.5,
+        }),
     );
     assert!(matches!(
         solid(&ring, &motion, "sw"),
@@ -759,11 +764,32 @@ fn a_torus_grazing_along_a_whole_meridian_is_refused() {
     ));
 }
 
-// A ring turned about two skew lines at once grazes along a whole meridian at one instant, which
-// the search proves is the one such place; at that instant the grazing curve has no closed form,
-// so the sweep is refused rather than built.
+// Two slides at once are one, along their sum: the ring slid flat by (3, 4) past its hole, whose
+// volume is the closed form of the test of one slide.
 #[test]
-fn a_ring_grazing_along_a_whole_meridian_for_an_instant_is_proved_and_refused() {
+fn two_slides_at_once_are_the_slide_of_their_sum() {
+    let (big, small, l) = (2.0, 0.5, 5.0);
+    let ring = crate::primitive::torus(&Frame::WORLD, big, small, "ring").unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Slide(Vec3::new(3.0, 0.0, 0.0))),
+        Box::new(Motion::Slide(Vec3::new(0.0, 4.0, 0.0))),
+    );
+    let b = solid(&ring, &motion, "sw").unwrap();
+    assert!(check::check(&b).is_empty());
+    let want = 2.0 * PI * small * big * big
+        + PI * PI * big * small * small
+        + 4.0 / 3.0 * PI * small.powi(3)
+        + 2.0 * l * (2.0 * small * big + PI * small * small / 2.0);
+    let got = measure::volume(&b);
+    assert!(rel(got, want) < 1e-9, "{got} {want}");
+}
+
+// A ring turned about two skew lines at once grazes along a whole meridian at one instant, which
+// the search proves is the one such place; at that instant the grazing curve has no closed form, so the
+// routes that follow it from instant to instant refuse the sweep. Carved, it is built: see the hard
+// cases there.
+#[test]
+fn a_ring_grazing_along_a_whole_meridian_for_an_instant_is_proved_and_not_followed_by_instants() {
     let frame = Frame::new(Point3::new(3.0, 0.0, 2.0), Vec3::Z, Vec3::X).unwrap();
     let ring = crate::primitive::torus(&frame, 1.0, 0.22, "ring").unwrap();
     let (h, a, b) = (
@@ -799,7 +825,7 @@ fn a_ring_grazing_along_a_whole_meridian_for_an_instant_is_proved_and_refused() 
     .unwrap();
     assert_eq!(found.len(), 1);
     assert!(matches!(
-        solid(&ring, &motion, "sw"),
+        super::sweep(&crate::ctx::Ctx::NONE, &ring, &motion, "sw", 0),
         Err(crate::Error::Unsupported(_))
     ));
 }
@@ -1088,14 +1114,16 @@ fn a_ball_whose_tube_folds_inside_its_bend_is_bounded_where_it_never_holds_a_poi
 
 // The same ball with its second turn at half the speed over the whole motion: past about two
 // thirds of it the center's path bends more tightly than the radius, and the tube the ball sweeps
-// folds on the inside of the bend. Its fold plan is refused, and so is the sweep, at once, with
-// that plan's reason.
+// folds on the inside of the bend, where it crosses itself. Its fold plan is refused, and it is carved:
+// a point is in it where, at some instant, it lies within the radius of the center.
 #[test]
-fn a_ball_whose_center_turns_tighter_than_its_radius_is_refused_with_its_fold() {
+#[ignore = "about 25 s: a ball round a bend tighter than itself, carved"]
+fn a_ball_whose_center_turns_tighter_than_its_radius_is_bounded_where_it_never_holds_a_point() {
     let d = 100f64.to_radians();
-    let (ball, motion, _, _) = ball_crossed((-0.7 * d, 0.7 * d), (-0.5 * d, 0.5 * d));
-    let e = solid(&ball, &motion, "sw").unwrap_err().to_string();
-    assert!(e.contains("turns tighter than its radius"), "{e}");
+    let (ball, motion, center, r) = ball_crossed((-0.7 * d, 0.7 * d), (-0.5 * d, 0.5 * d));
+    let b = solid(&ball, &motion, "sw").unwrap();
+    assert_eq!(check::check(&b), []);
+    bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
 }
 
 /// A ball of radius 0.6 about (`d`, 0, 1.5), spun a little about the line along x through its
@@ -1138,6 +1166,7 @@ fn a_ball_turned_round_a_circle_narrower_than_itself_is_refused_with_its_fold() 
     let (ball, motion, _, _) = ball_round(0.5);
     let e = solid(&ball, &motion, "sw").unwrap_err().to_string();
     assert!(e.contains("turns tighter than its radius"), "{e}");
+    assert!(e.contains("a sweep by carving"), "{e}");
 }
 
 // The tumbled cylinder below drawn with its seam along x, where the motion starts tangent to its

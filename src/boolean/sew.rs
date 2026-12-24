@@ -4,6 +4,7 @@
 //! around it. The result passes the checker or is an error.
 
 use crate::hash::HashMap;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -610,11 +611,23 @@ pub(super) fn merge_same_domain(
                 | Surface::Torus(_)
         )
     };
+    // Told once of each two, which the uses, the pairs of them and the groups all ask of.
+    let told: RefCell<HashMap<(usize, usize), bool>> = RefCell::default();
     let same = |f: usize, g: usize| {
+        if let Some(&same) = told.borrow().get(&(f, g)) {
+            return same;
+        }
         let (sf, sg) = (&faces[f].surface, &faces[g].surface);
         let planes = matches!((sf, sg), (Surface::Plane(_), Surface::Plane(_)));
-        same_domain(sf, sg)
-            || (!(closed(sf) && closed(sg) && !planes) && same_domain_faces(domain(f), domain(g)))
+        // `same_domain_faces` asks `same_domain` itself, which takes long of two that are not closed
+        // forms.
+        let same = if closed(sf) && closed(sg) {
+            same_domain(sf, sg) || planes && same_domain_faces(domain(f), domain(g))
+        } else {
+            sf == sg || same_domain_faces(domain(f), domain(g))
+        };
+        told.borrow_mut().insert((f, g), same);
+        same
     };
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     // Two faces merge across a piece they are partners on: its only two uses, or a pair of its

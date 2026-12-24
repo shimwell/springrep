@@ -796,3 +796,40 @@ fn assemble_skips_remaining_spline_columns_after_cancellation() {
         "expected remaining spline columns to be skipped after cancel on call 3 (total nv={nv})"
     );
 }
+
+// The corners of a thread on a cone run on spirals of their own radii, and a loft between two of them has
+// the nodes of both: the one's are the other's to the bit, so no piece of it is shorter than theirs.
+#[test]
+fn spirals_through_one_angle_have_their_nodes_in_common() {
+    let screw = about_z(TAU, 1.0);
+    for (angle, growth) in [(56.0, 0.1), (56.0, 0.0), (1.0, -0.5)] {
+        let nodes = |r: f64| {
+            let c = screw.spiral(Vec3::X * r, angle, growth).unwrap();
+            let Curve::Nurbs(c) = c else {
+                panic!("not a spline");
+            };
+            // No piece strays from the path farther than a screw sweep's columns do.
+            for k in 0..=1000 {
+                let t = angle * f64::from(k) / 1000.0;
+                let (s, c0) = t.sin_cos();
+                let want = Vec3::new(c0, s, 0.0) * (r + growth * t) + Vec3::Z * t;
+                assert!(c.eval(t).dist(want) <= 2.0 * SCREW_FIT, "{r} at {t}");
+            }
+            let mut own = c.knots().to_vec();
+            own.dedup();
+            own
+        };
+        let mut counts = Vec::new();
+        let mut last: Option<Vec<f64>> = None;
+        for r in [1.0, 4.0, 9.0, 30.0] {
+            let own = nodes(r);
+            if let Some(last) = last {
+                let shared = last.iter().all(|t| own.contains(t));
+                assert!(shared, "{angle} {growth} at {r}");
+            }
+            counts.push(own.len());
+            last = Some(own);
+        }
+        assert!(counts[0] < counts[3], "{counts:?}");
+    }
+}

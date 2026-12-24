@@ -22,7 +22,7 @@
 use crate::{
     geom::{
         NurbsSurface,
-        nets::{at, cut, elevate, partial},
+        nets::{cut, elevate, partial},
     },
     math::{Point3, Vec2, Vec3},
     tol,
@@ -107,7 +107,7 @@ pub(super) fn reach(n: &NurbsSurface, guess: Vec2, vertex: Point3, edge: &Edge) 
     }
     let w = solve(n, guess)?;
     let (_, su, sv) = n.d1(w.x, w.y);
-    let [suu, suv, svv] = second(n, w)?;
+    let [_, _, _, suu, suv, svv] = n.d2(w.x, w.y);
     // `A = [k̂/√|S''[k̂, k̂]|, m̂/σ₁]` for `k̂` the kernel, `m̂` the direction across it and `σ₁`
     // how fast the sheet moves along that: the columns equilibrated, so the sheet moves at unit
     // speed across the kernel and bends at unit rate along it.
@@ -360,7 +360,7 @@ pub(in crate::sweep::solid) fn solve(n: &NurbsSurface, mut w: Vec2) -> Option<Ve
     let ((u0, u1), (v0, v1)) = n.domain();
     for _ in 0..40 {
         let (_, su, sv) = n.d1(w.x, w.y);
-        let [suu, suv, svv] = second(n, w)?;
+        let [_, _, _, suu, suv, svv] = n.d2(w.x, w.y);
         let c = su.cross(sv);
         let cu = suu.cross(sv) + su.cross(suv);
         let cv = suv.cross(sv) + su.cross(svv);
@@ -390,20 +390,6 @@ fn kernel(su: Vec3, sv: Vec3) -> Option<Vec2> {
     };
     let len = k.norm();
     (len > 0.0).then(|| k * (1.0 / len))
-}
-
-/// The second partials `S_uu, S_uv, S_vv` of `n` at `w`, from the patch holding it.
-fn second(n: &NurbsSurface, w: Vec2) -> Option<[Vec3; 3]> {
-    let b = n
-        .beziers()
-        .iter()
-        .find(|b| b.lo.x <= w.x && w.x <= b.hi.x && b.lo.y <= w.y && w.y <= b.hi.y)?;
-    let s = (w.x - b.lo.x) / (b.hi.x - b.lo.x);
-    let t = (w.y - b.lo.y) / (b.hi.y - b.lo.y);
-    Some([(2, 0), (1, 1), (0, 2)].map(|(i, j)| {
-        let (rows, cols, net) = partial(b, i, j);
-        at(rows, cols, &net, s, t)
-    }))
 }
 
 /// A bound on `|D³T[x, x, x]|` over unit `x`, for `T(z) = S(w + A·z)`, over the square of

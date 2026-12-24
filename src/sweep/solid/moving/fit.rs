@@ -1,16 +1,15 @@
 //! Surfaces through the points of a map of two parameters: a plane or an extrusion where the points
 //! lie on one, else the B-spline that interpolates them on a grid in those parameters (C. de Boor,
 //! "A Practical Guide to Splines", 1978, chapter XVII), its grid refined where it strays until it
-//! lies within [`SHEET_FIT`] of the map halfway between the grid's points.
-
-use std::cell::RefCell;
+//! lies within [`SHEET_FIT`] of the map halfway between the grid's points, but along a map that jumps
+//! along itself, by as much ([`surface_by`]).
 
 use super::super::grazing::FIT;
 use crate::{
     Error, Result,
-    geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface},
-    hash::HashMap,
-    math::{Frame, Point3, Transform, Vec2},
+    geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface, spline_piece},
+    hash::{HashMap, HashSet},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     tol,
 };
 
@@ -21,37 +20,109 @@ const SHEET_FIT: f64 = FIT / 10.0;
 /// The spans a sheet's fit starts with along the motion.
 const SPANS: usize = 16;
 
-/// The rounds of refinement a sheet's fit is given before it is refused: a stop for a map no
-/// grid fits, each round at least halving the spans that stray.
-const ROUNDS: usize = 16;
-
-/// The most lines a sheet's fit is let grow to along the motion before it is refused.
+/// The most lines a sheet's fit is let grow to along the motion before it is refused: a stop for a map
+/// no grid fits, as each round of refinement puts in one at least.
 const MOST: usize = 4097;
 
+/// The points of a map at places read before, by their bits: a grid keeps its lines as it is refined.
+struct Known<'a> {
+    /// The points at each of some places, in their order.
+    map: &'a dyn Fn(&[Vec2]) -> Vec<Point3>,
+    at: HashMap<(u64, u64), Point3>,
+}
+
+impl Known<'_> {
+    fn key(q: Vec2) -> (u64, u64) {
+        (q.x.to_bits(), q.y.to_bits())
+    }
+
+    /// Reads those of `places` not read before.
+    fn read(&mut self, places: impl Iterator<Item = Vec2>) {
+        let mut asked: HashSet<(u64, u64)> = HashSet::default();
+        let new: Vec<Vec2> = places
+            .filter(|&q| !self.at.contains_key(&Self::key(q)) && asked.insert(Self::key(q)))
+            .collect();
+        for (q, p) in new.iter().zip((self.map)(&new)) {
+            self.at.insert(Self::key(*q), p);
+        }
+    }
+
+    fn get(&self, q: Vec2) -> Point3 {
+        self.at[&Self::key(q)]
+    }
+}
+
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
-/// held to the map where `care` says it matters, and a spline one through it exactly at each of
+/// held to the map where `care` says it matters, asked of the box half as wide as its second argument
+/// either way about its first, and a spline one through it exactly at each of
 /// `sites`, its own drop in rank within its fit of each of `drops`, where the map's drops.
-pub(super) fn surface(
+pub(in crate::sweep::solid) fn surface(
     map: &dyn Fn(Vec2) -> Point3,
     lo: Vec2,
     hi: Vec2,
     size: f64,
-    care: &dyn Fn(Vec2) -> bool,
+    care: &dyn Fn(Vec2, Vec2) -> bool,
     sites: &[Vec2],
     drops: &[Vec2],
 ) -> Result<Surface> {
-    // Each point of the map is read once: a round's grid keeps the lines of the round before,
-    // and the middles a round strays at are the lines the next one adds.
-    let read: RefCell<HashMap<(u64, u64), Point3>> = RefCell::default();
-    let map = &|q: Vec2| -> Point3 {
-        let key = (q.x.to_bits(), q.y.to_bits());
-        if let Some(&p) = read.borrow().get(&key) {
-            return p;
+    let many = |qs: &[Vec2]| qs.iter().map(|&q| map(q)).collect();
+    let still = |_| None;
+    surface_by(map, &many, lo, hi, size, care, sites, drops, &[], &still)
+}
+
+/// How far in space the fold of `s` stands from its point at `q`, a place its map folds at, along the
+/// direction `s` moves the most in there, and the step to it: where its normal, to the first order,
+/// comes to nothing. Along the direction the map drops, a fold that is out moves the sheet's points by
+/// the square of what it is out by alone. `None` where the normal does not change along the step.
+fn fold(s: &crate::geom::NurbsSurface, q: Vec2) -> Option<(Vec2, f64)> {
+    let [_, x, y, xx, xy, yy] = s.d2(q.x, q.y);
+    // The direction of the most speed, of the two the first derivatives' products are square along.
+    let turn = 0.5 * (2.0 * x.dot(y)).atan2(x.dot(x) - y.dot(y));
+    let way = Vec2::new(turn.cos(), turn.sin());
+    let along = |a: Vec3, b: Vec3| a * way.x + b * way.y;
+    let normal = x.cross(y);
+    let rate = along(xx, xy).cross(y) + x.cross(along(xy, yy));
+    let step = -normal.dot(rate) / rate.dot(rate);
+    step.is_finite()
+        .then(|| (way * step, step.abs() * along(x, y).norm()))
+}
+
+/// How far a surface strays from its map where it is off the map's point by `d`, but for what the map
+/// itself `slides` by there ([`surface_by`]).
+fn stray(d: Vec3, slides: &dyn Fn() -> Option<(Vec3, f64)>) -> f64 {
+    let far = d.norm();
+    if far <= SHEET_FIT || far > SHEET_FIT + tol::LINEAR {
+        return far;
+    }
+    match slides() {
+        Some((n, by)) if by > SHEET_FIT && by <= tol::LINEAR => {
+            let off = d.dot(n);
+            off.hypot(((d - n * off).norm() - by).max(0.0))
         }
-        let p = map(q);
-        read.borrow_mut().insert(key, p);
-        p
-    };
+        _ => far,
+    }
+}
+
+/// [`surface`] with `many`, which gives `map` at each of many places at once, and with the sheet's own
+/// fold within its fit of each of `folds`, where the map folds along a line.
+///
+/// `slides` gives, at a place, the map's normal and how far the map may jump there along itself, square
+/// to that: where it may by more than [`SHEET_FIT`], which no surface follows, and by no more than the
+/// kernel's tolerance, the surface may stray by as much more that way. The points it has are as near
+/// the map's as ever; what moves is which of them are at which parameters.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::sweep::solid) fn surface_by(
+    map: &dyn Fn(Vec2) -> Point3,
+    many: &dyn Fn(&[Vec2]) -> Vec<Point3>,
+    lo: Vec2,
+    hi: Vec2,
+    size: f64,
+    care: &dyn Fn(Vec2, Vec2) -> bool,
+    sites: &[Vec2],
+    drops: &[Vec2],
+    folds: &[Vec2],
+    slides: &dyn Fn(Vec2) -> Option<(Vec3, f64)>,
+) -> Result<Surface> {
     let at = |i: usize, j: usize, n: usize| {
         map(Vec2::new(
             lo.x + (hi.x - lo.x) * i as f64 / n as f64,
@@ -63,16 +134,17 @@ pub(super) fn surface(
         .flat_map(|i| (0..=k).map(move |j| (i, j)))
         .map(|(i, j)| at(i, j, k))
         .collect();
+    let at = |i: usize, j: usize| pts[i * (k + 1) + j];
     let exact = 1e-11 * size.max(1.0);
     if let Some(plane) = flat(&pts, exact) {
         return Ok(plane);
     }
     // Ruled along y with one direction everywhere: the extrusion of its edge at `lo.y`.
-    let w = at(0, k, k) - at(0, 0, k);
+    let w = at(0, k) - at(0, 0);
     let straight = (0..=k).all(|i| {
-        let (a, b) = (at(i, 0, k), at(i, k, k));
+        let (a, b) = (at(i, 0), at(i, k));
         (b - a - w).norm() <= exact
-            && (1..k).all(|j| (at(i, j, k) - a.lerp(b, j as f64 / k as f64)).norm() <= exact)
+            && (1..k).all(|j| (at(i, j) - a.lerp(b, j as f64 / k as f64)).norm() <= exact)
     });
     // Points are found on an extrusion through its curve seen along it, so the curve must not
     // come round over itself so seen: a path winding about the extrusion's direction is fitted.
@@ -84,8 +156,8 @@ pub(super) fn surface(
         return Ok(Surface::Extrusion(Box::new(Extrusion { curve, dir })));
     }
     let ruled = (0..=k).all(|i| {
-        let (a, b) = (at(i, 0, k), at(i, k, k));
-        (1..k).all(|j| (at(i, j, k) - a.lerp(b, j as f64 / k as f64)).norm() <= exact)
+        let (a, b) = (at(i, 0), at(i, k));
+        (1..k).all(|j| (at(i, j) - a.lerp(b, j as f64 / k as f64)).norm() <= exact)
     });
     let even = |a: f64, b: f64, n: usize| -> Vec<f64> {
         (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect()
@@ -100,24 +172,66 @@ pub(super) fn surface(
     if !ruled {
         ys = through(ys, sites.iter().map(|q| q.y));
     }
-    for _ in 0..ROUNDS {
-        let s = grid(map, &xs, &ys)?;
-        let err = |u: f64, v: f64| {
+    let mut known = Known {
+        map: many,
+        at: HashMap::default(),
+    };
+    known.read(drops.iter().copied());
+    loop {
+        known.read(
+            ys.iter()
+                .flat_map(|&y| xs.iter().map(move |&x| Vec2::new(x, y))),
+        );
+        let s = grid(&|q| known.get(q), &xs, &ys)?;
+        // The most a line's spans reach either way: what the map does there is what is read on it.
+        let wide = |a: &[f64], i: usize| {
+            let span = |k: usize| a.get(k + 1).map_or(0.0, |b| b - a[k]);
+            span(i).max(i.checked_sub(1).map_or(0.0, span))
+        };
+        let mid = |a: &[f64], i: usize| (0.5 * (a[i] + a[i + 1]), 0.5 * (a[i + 1] - a[i]));
+        let line = |a: &[f64], i: usize| (a[i], wide(a, i));
+        // Where the surface is held to the map: at the middle of each span on each line across it,
+        // and of each cell.
+        let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+        let on_x = (0..nx).flat_map(|i| (0..=ny).map(move |j| (i, j)));
+        let on_y = (0..=nx).flat_map(|i| (0..ny).map(move |j| (i, j)));
+        let cells = (0..nx).flat_map(|i| (0..ny).map(move |j| (i, j)));
+        let places: Vec<((f64, f64), (f64, f64))> = (on_x
+            .map(|(i, j)| (mid(&xs, i), line(&ys, j))))
+        .chain(on_y.map(|(i, j)| (line(&xs, i), mid(&ys, j))))
+        .chain(cells.map(|(i, j)| (mid(&xs, i), mid(&ys, j))))
+        .collect();
+        let held: HashSet<(u64, u64)> = (places.iter())
+            .filter(|(u, v)| care(Vec2::new(u.0, v.0), Vec2::new(u.1, v.1)))
+            .map(|(u, v)| (u.0.to_bits(), v.0.to_bits()))
+            .collect();
+        let bits = |k: &(u64, u64)| Vec2::new(f64::from_bits(k.0), f64::from_bits(k.1));
+        let mut asked: Vec<(u64, u64)> = held.iter().copied().collect();
+        asked.sort_unstable();
+        known.read(asked.iter().map(bits));
+        let err = |(u, _): (f64, f64), (v, _): (f64, f64)| {
             let q = Vec2::new(u, v);
-            if care(q) {
-                s.eval(u, v).dist(map(q))
+            if held.contains(&Known::key(q)) {
+                stray(s.eval(u, v) - known.get(q), &|| slides(q))
             } else {
                 0.0
             }
         };
-        let mid = |a: &[f64], i: usize| 0.5 * (a[i] + a[i + 1]);
         // The worst stray at the middle of each interval each way, along the other way's lines;
         // a cell's middle counts toward the way whose lines stray more there.
         let mut bad_x: Vec<f64> = (0..xs.len() - 1)
-            .map(|i| ys.iter().map(|&v| err(mid(&xs, i), v)).fold(0.0, f64::max))
+            .map(|i| {
+                (0..ys.len())
+                    .map(|j| err(mid(&xs, i), line(&ys, j)))
+                    .fold(0.0, f64::max)
+            })
             .collect();
         let mut bad_y: Vec<f64> = (0..ys.len() - 1)
-            .map(|j| xs.iter().map(|&u| err(u, mid(&ys, j))).fold(0.0, f64::max))
+            .map(|j| {
+                (0..xs.len())
+                    .map(|i| err(line(&xs, i), mid(&ys, j)))
+                    .fold(0.0, f64::max)
+            })
             .collect();
         for (i, bx) in bad_x.iter_mut().enumerate() {
             for (j, by) in bad_y.iter_mut().enumerate() {
@@ -131,12 +245,28 @@ pub(super) fn surface(
         }
         // At a site the map drops rank; the sheet's own drop, where its derivative's error there
         // over the cusp's least singular value moves it, must map within the fit of the site's
-        // point, or a proof about the cusp there starts off the vertex. The spans beside the site
-        // are halved until it does.
-        for q in drops {
-            let Some(w) = super::super::trim::rank_drop(&s, *q) else {
-                continue;
-            };
+        // point, or a proof about the cusp there starts off the vertex. So must the sheet's own fold,
+        // where a region ends on the map's: past the site the sheet folds over within the region. The
+        // spans beside the site are halved until it does.
+        let own = drops.iter().filter_map(|&q| {
+            let w = super::super::trim::rank_drop(&s, q)?;
+            Some((q, w, s.eval(w.x, w.y).dist(known.get(q))))
+        });
+        // A site on the box's side has spans to one side alone, and a fold out past it turns the sheet
+        // over in the box as much elsewhere: how far it is out is measured into the box.
+        let inward = |x: f64, d: f64, (a, b): (f64, f64)| {
+            if (a..=b).contains(&(x + d)) {
+                x + d
+            } else {
+                x - d
+            }
+        };
+        let folded = folds.iter().filter_map(|&q| {
+            let (step, off) = fold(&s, q)?;
+            let x = inward(q.x, step.x, (lo.x, hi.x));
+            Some((q, Vec2::new(x, inward(q.y, step.y, (lo.y, hi.y))), off))
+        });
+        for (q, w, off) in own.chain(folded) {
             // The spans beside the site each way: a drop the solve reaches outside them is
             // another's, the site no drop of the map's.
             let spans = |lines: &[f64], x: f64| {
@@ -146,11 +276,7 @@ pub(super) fn surface(
                 (a, b)
             };
             let ((xa, xb), (ya, yb)) = (spans(&xs, q.x), spans(&ys, q.y));
-            if w.x < xa || w.x > xb || w.y < ya || w.y > yb {
-                continue;
-            }
-            let off = s.eval(w.x, w.y).dist(map(*q));
-            if off <= SHEET_FIT {
+            if off <= SHEET_FIT || w.x < xa || w.x > xb || w.y < ya || w.y > yb {
                 continue;
             }
             let beside = |lines: &[f64], x: f64, bad: &mut [f64]| {
@@ -191,7 +317,7 @@ pub(super) fn surface(
 /// surface then lies as near. A grid's interpolant along `y` instead strays at each of the curve's
 /// knots, where the curve's higher derivatives jump and the interpolant's do not. `None` for a
 /// periodic spline, or a stretch that is not inside the curve's parameters.
-pub(super) fn carried(
+pub(in crate::sweep::solid) fn carried(
     curve: &BSpline,
     pose: &dyn Fn(f64) -> Transform,
     lo: Vec2,
@@ -219,9 +345,9 @@ pub(super) fn carried(
 /// [`carried`] for a rational spline: the same sum with each control point's weight, which a pose
 /// leaves as it is, so the surface carries the curve's weights along `y` and is the map exactly
 /// there too; the weighted shares are still positive and sum to one. The surface runs over the
-/// whole of the curve's parameters. `None` for a curve that closes on itself, a stretch that is
+/// whole spans of the curve that hold the stretch. `None` for a curve that closes on itself, a stretch that is
 /// not inside the curve's parameters, or a weight that is not positive.
-pub(super) fn carried_rational(
+pub(in crate::sweep::solid) fn carried_rational(
     curve: &NurbsCurve,
     pose: &dyn Fn(f64) -> Transform,
     lo: Vec2,
@@ -235,14 +361,32 @@ pub(super) fn carried_rational(
     if closed || !positive || !inside((lo.y, hi.y), (a, b), &|y| curve.d2(y).1.norm()) {
         return Ok(None);
     }
+    let on = |t: &&f64| (a..=b).contains(*t);
+    let from = (curve.knots().iter().filter(on)).rfind(|&&t| t <= lo.y.max(a));
+    let to = (curve.knots().iter().filter(on)).find(|&&t| t >= hi.y.min(b));
+    let (a, b) = (from.map_or(a, |&t| t), to.map_or(b, |&t| t));
+    let piece = piece_of(curve, (a, b))?;
     let net = Net {
-        degree: curve.degree(),
-        knots: curve.knots(),
-        pts: curve.control_points(),
-        weights: curve.weights(),
+        degree: piece.degree(),
+        knots: piece.knots(),
+        pts: piece.control_points(),
+        weights: piece.weights(),
     };
     let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
     carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// The piece of `curve` between two of its parameters.
+fn piece_of(curve: &NurbsCurve, ends: (f64, f64)) -> Result<NurbsCurve> {
+    let (knots, pts) = spline_piece(curve.degree(), curve.knots(), &curve.homogeneous(), ends);
+    NurbsCurve::new(
+        curve.degree(),
+        knots,
+        (pts.iter())
+            .map(|p| Point3::new(p[0], p[1], p[2]) * (1.0 / p[3]))
+            .collect(),
+        curve.weights().map(|_| pts.iter().map(|p| p[3]).collect()),
+    )
 }
 
 /// Whether the stretch `(lo, hi)` of a curve's parameters lies in its domain `(a, b)`: past an
@@ -275,7 +419,7 @@ fn carried_net(
             .collect(),
         sites.iter().map(|q| q.x),
     );
-    for _ in 0..ROUNDS {
+    loop {
         let poses: Vec<Transform> = xs.iter().map(|&x| pose(x)).collect();
         let mut paths: Vec<Spline> = Vec::with_capacity(pts.len());
         for &q in pts {
@@ -741,7 +885,7 @@ mod tests {
     fn a_sheet_with_a_steep_band_is_refined_in_the_band() {
         let map = |q: Vec2| Point3::new(q.x, q.y, ((q.y - 0.5) / 0.01).tanh() + q.x * q.x);
         let (lo, hi) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
-        let Surface::Nurbs(s) = surface(&map, lo, hi, 2.0, &|_| true, &[], &[]).unwrap() else {
+        let Surface::Nurbs(s) = surface(&map, lo, hi, 2.0, &|_, _| true, &[], &[]).unwrap() else {
             panic!("not a spline");
         };
         let n = 97;
@@ -781,5 +925,39 @@ mod tests {
             let uv = s.project_near(map(foot), hint);
             assert!(uv.dist(foot) <= 2e-8, "{uv:?} from {hint:?}");
         }
+    }
+
+    // `(3u⁴ + u²v, 4u³ + 2uv, v)` folds along `v = −6u²` and runs through itself along `v = −2u²`,
+    // where a region on it ends: the two touch at the swallowtail, so that a fold out there by any
+    // way comes into the region. The sheet comes within its fit of the map well before its fold does.
+    #[test]
+    fn a_fit_folds_where_its_map_does_at_a_swallowtail() {
+        let map = |q: Vec2| {
+            let (u, v) = (q.x.exp() - 1.0, q.y * q.x.exp());
+            let uu = u * u;
+            Point3::new(uu * (3.0 * uu + v), u * (4.0 * uu + 2.0 * v), v)
+        };
+        let (lo, hi, tip) = (Vec2::new(-0.8, -0.6), Vec2::new(0.9, 0.7), Vec2::ZERO);
+        let many = |qs: &[Vec2]| qs.iter().map(|&q| map(q)).collect();
+        let off = |folds: &[Vec2]| {
+            let s = surface_by(
+                &map,
+                &many,
+                lo,
+                hi,
+                1.0,
+                &|_, _| true,
+                &[tip],
+                &[],
+                folds,
+                &|_| None,
+            );
+            let Surface::Nurbs(s) = s.unwrap() else {
+                panic!("not a spline");
+            };
+            fold(&s, tip).unwrap().1
+        };
+        let (free, held) = (off(&[]), off(&[tip]));
+        assert!(free > SHEET_FIT && held <= SHEET_FIT, "{free:e} {held:e}");
     }
 }

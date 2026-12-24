@@ -14,7 +14,7 @@ use crate::{
 
 /// The moving body, ready to say how deep it reaches each point.
 pub(crate) struct Reach<'a> {
-    section: Shape,
+    section: Shape<'a>,
     motion: &'a Motion,
     span: (f64, f64),
     taus: Vec<f64>,
@@ -34,9 +34,9 @@ pub(crate) struct Reach<'a> {
 }
 
 impl<'a> Reach<'a> {
-    /// The reach of `body` as `motion` carries it over `span`, where the body's depth has a closed
-    /// form; else `None`.
-    pub(crate) fn new(body: &Brep, motion: &'a Motion, span: (f64, f64)) -> Option<Reach<'a>> {
+    /// The reach of `body` as `motion` carries it over `span`, where the body's depth can be
+    /// read; else `None`.
+    pub(crate) fn new(body: &'a Brep, motion: &'a Motion, span: (f64, f64)) -> Option<Reach<'a>> {
         let section = Shape::of(body)?;
         let size = measure::bbox(body).diagonal();
         // Samples close enough that the depth along a path changes little between them: a step
@@ -104,7 +104,7 @@ impl<'a> Reach<'a> {
         })
     }
 
-    fn depth_at(&self, p: Point3, tau: f64) -> f64 {
+    pub(super) fn depth_at(&self, p: Point3, tau: f64) -> f64 {
         self.section
             .depth(self.motion.rate(tau).0.inverse().point(p))
     }

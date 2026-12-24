@@ -14,9 +14,12 @@ use crate::{
         domain::{Trim, UvMap},
         sew::OutFace,
     },
-    geom::{Curve, Surface},
+    geom::{BSpline, Curve, Surface},
     math::{Point3, Transform, Vec2, Vec3},
-    topo::{FaceName, pcurve::fit_spline},
+    topo::{
+        FaceName,
+        pcurve::{Extent, extent, fit_spline, fit_spline_within},
+    },
 };
 
 /// What a link stands for: a piece of the result, run along its parameter from the link's first
@@ -184,7 +187,7 @@ pub(super) fn sheet_holding<'a>(
 ) -> Result<Sheet<'a>> {
     let (sites, drops) = (sites(plane), drops(ctx, plane));
     Ok(Sheet {
-        surface: fit::surface(map, lo, hi, ctx.size, care, &sites, &drops)?,
+        surface: fit::surface(map, lo, hi, ctx.size, &|q, _| care(q), &sites, &drops)?,
         map,
     })
 }
@@ -216,14 +219,14 @@ pub(super) fn outgrown(face: &OutFace) -> Option<(Vec2, Vec2)> {
         return None;
     };
     let ((u0, u1), (v0, v1)) = n.domain();
-    let (mut lo, mut hi) = (Vec2::new(u0, v0), Vec2::new(u1, v1));
+    let own = (Vec2::new(u0, v0), Vec2::new(u1, v1));
+    let mut wide = own;
     for t in face.loops.iter().flatten() {
-        let UvMap::Spline(s) = &t.map else { continue };
-        for p in s.control_points() {
-            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+        if let UvMap::Spline(s) = &t.map {
+            widen(&mut wide, s);
         }
     }
+    let (mut lo, mut hi) = wide;
     let periodic = (
         face.surface.u_period().is_some(),
         face.surface.v_period().is_some(),
@@ -236,12 +239,23 @@ pub(super) fn outgrown(face: &OutFace) -> Option<(Vec2, Vec2)> {
     }
     let (eu, ev) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
     let grown = lo.x < u0 - eu || hi.x > u1 + eu || lo.y < v0 - ev || hi.y > v1 + ev;
-    let past = |side: f64, at: f64| side + (side - at);
-    let padded = (
-        Vec2::new(past(lo.x, u0).min(lo.x), past(lo.y, v0).min(lo.y)),
-        Vec2::new(past(hi.x, u1).max(hi.x), past(hi.y, v1).max(hi.y)),
-    );
-    grown.then_some(padded)
+    grown.then(|| past(own, (lo, hi)))
+}
+
+/// How many times a surface may be fitted again over a box widened to hold its curves.
+pub(in crate::sweep::solid) const AGAIN: usize = 3;
+
+/// Widens a box of parameters to hold the parameter curve `s`, which lies in its control points' hull.
+pub(in crate::sweep::solid) fn widen((lo, hi): &mut Extent, s: &BSpline) {
+    for p in s.control_points() {
+        let q = Vec2::new(p.x, p.y);
+        (*lo, *hi) = (lo.min(q), hi.max(q));
+    }
+}
+
+/// The box `wide`, which holds the box `own`, moved past each side of that by twice as far as it is.
+pub(in crate::sweep::solid) fn past(own: Extent, wide: Extent) -> Extent {
+    (wide.0 + (wide.0 - own.0), wide.1 + (wide.1 - own.1))
 }
 
 /// The plane's nodes that are vertices of the result: the surface passes through each exactly.
@@ -429,7 +443,10 @@ fn exact_map(
     if !along {
         pts.reverse();
     }
-    match fit_spline(surface, curve, pg.range, &pts) {
+    // Within the surface's own parameters, or past them for [`outgrown`] to tell how far.
+    let within =
+        extent(surface).and_then(|x| fit_spline_within(surface, curve, pg.range, &pts, 0.0, x));
+    match within.or_else(|| fit_spline(surface, curve, pg.range, &pts)) {
         Some(s) => UvMap::Spline(Rc::new(s)),
         None => UvMap::Projected,
     }

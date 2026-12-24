@@ -790,6 +790,45 @@ fn trim_angle_clear<R: Run>(
     sum
 }
 
+/// A domain's trims in a tree by their order along the loops, each node with a box of all that its
+/// trims' chords stand in for, so that a winding is read from the few trims near a point: a run of
+/// chords in a box the point is out of turns about it as the straight line between the run's ends
+/// does (Jacobson, Kavan & Sorkine-Hornung, *Robust Inside-Outside Segmentation using Generalized
+/// Winding Numbers*, 2013, §4).
+#[derive(Debug)]
+pub(crate) struct Chains {
+    /// The root last; none where the domain has no trims.
+    nodes: Vec<Chain>,
+}
+
+#[derive(Debug)]
+struct Chain {
+    /// The box of the chords, grown each way by four times the most an arc stands off its chord
+    /// at its middle: out of it, [`trim_angle_clear`] takes every chord for its arc.
+    lo: Vec2,
+    hi: Vec2,
+    ends: [Vec2; 2],
+    /// How far in all the trims' ends lie from the next one's start.
+    jumps: f64,
+    part: Below,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Below {
+    /// Loop and place in it.
+    Trim(usize, usize),
+    /// Two nodes.
+    Two(usize, usize),
+}
+
+impl Chain {
+    /// How far `q` lies out of the box.
+    fn off(&self, q: Vec2) -> f64 {
+        let out = (self.lo - q).max(q - self.hi).max(Vec2::ZERO);
+        out.x.hypot(out.y)
+    }
+}
+
 /// What part of a face's boundary a point lies on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OnBoundary {
@@ -1137,6 +1176,91 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             .map(|((tr, pl), mids)| trim_angle_clear(&self.surface, tr, pl, mids, uv, &mut clear))
             .sum();
         ((total / TAU).round() as i64, (0.5 * clear).max(0.0))
+    }
+
+    /// The trims in a tree, for [`DomainOf::winding_by`].
+    pub(crate) fn chains(&self) -> Chains {
+        fn over(nodes: &mut Vec<Chain>, leaves: &mut [Option<Chain>]) -> usize {
+            let chain = if let [leaf] = leaves {
+                leaf.take().expect("each leaf is placed once")
+            } else {
+                let (left, right) = leaves.split_at_mut(leaves.len() / 2);
+                let (i, j) = (over(nodes, left), over(nodes, right));
+                let (a, b) = (&nodes[i], &nodes[j]);
+                Chain {
+                    lo: a.lo.min(b.lo),
+                    hi: a.hi.max(b.hi),
+                    ends: [a.ends[0], b.ends[1]],
+                    jumps: a.jumps + b.jumps + a.ends[1].dist(b.ends[0]),
+                    part: Below::Two(i, j),
+                }
+            };
+            nodes.push(chain);
+            nodes.len() - 1
+        }
+        let mut leaves = Vec::new();
+        for (l, run) in self.loops.iter().enumerate() {
+            for (k, tr) in run.iter().enumerate() {
+                let mut ends = [Vec2::ZERO; 2];
+                let pts = chords(tr, &self.samples[l][k], &mut ends);
+                let off = (pts.windows(2).zip(&self.mids()[l][k]))
+                    .map(|(w, m)| m.dist((w[0] + w[1]) * 0.5))
+                    .fold(0.0, f64::max);
+                let (mut lo, mut hi) = (pts[0], pts[0]);
+                pts.iter().for_each(|&q| (lo, hi) = (lo.min(q), hi.max(q)));
+                let grown = Vec2::new(4.0 * off, 4.0 * off);
+                leaves.push(Some(Chain {
+                    lo: lo - grown,
+                    hi: hi + grown,
+                    ends: [pts[0], pts[pts.len() - 1]],
+                    jumps: 0.0,
+                    part: Below::Trim(l, k),
+                }));
+            }
+        }
+        let mut nodes = Vec::new();
+        if !leaves.is_empty() {
+            over(&mut nodes, &mut leaves);
+        }
+        Chains { nodes }
+    }
+
+    /// [`DomainOf::winding_clear`]'s winding, by the domain's own `chains`, and a radius no trim
+    /// passes within, which may be less than the one it gives: half the way to the nearest trim, as there.
+    /// A smaller one is as true, and only has more places asked about anew.
+    ///
+    /// A node whose box `uv` is out of counts as the line between its ends. Its chords and the
+    /// jumps between its trims all lie in the box, so they turn about `uv` just as that line does,
+    /// and the jumps, which the whole sum leaves out, by no more than their length over the
+    /// box's distance. Where that could bring the sum to another whole number of turns, every trim
+    /// is asked.
+    pub(crate) fn winding_by(&self, chains: &Chains, uv: Vec2) -> (i64, f64) {
+        let (mut total, mut loose, mut clear) = (0.0, 0.0, f64::INFINITY);
+        let mut stack: Vec<usize> = chains.nodes.len().checked_sub(1).into_iter().collect();
+        while let Some(i) = stack.pop() {
+            let chain = &chains.nodes[i];
+            let off = chain.off(uv);
+            if off > 0.0 {
+                total += angle(chain.ends[0] - uv, chain.ends[1] - uv);
+                loose += chain.jumps / off;
+                clear = clear.min(off);
+                continue;
+            }
+            match chain.part {
+                Below::Two(a, b) => stack.extend([b, a]),
+                Below::Trim(l, k) => {
+                    let (tr, pl) = (&self.loops[l][k], &self.samples[l][k]);
+                    let mids = &self.mids()[l][k];
+                    total += trim_angle_clear(&self.surface, tr, pl, mids, uv, &mut clear);
+                }
+            }
+        }
+        let turns = (total / TAU).round();
+        if (total - turns * TAU).abs() + loose < 0.5 * TAU {
+            (turns as i64, (0.5 * clear).max(0.0))
+        } else {
+            self.winding_clear(uv)
+        }
     }
 
     /// [`Domain::locate`]'s answer for `p`, a point of the surface, as whether it lies in the

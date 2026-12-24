@@ -15,8 +15,8 @@ mod surface;
 
 pub use bspline::BSpline;
 pub use curve::{Circle, Curve, Ellipse, Line};
-pub(crate) use intersection::SHORT_BRANCH;
 pub use intersection::{IntersectionCurve, UvPair};
+pub(crate) use intersection::{QUARTERS, SHORT_BRANCH};
 pub(crate) use intersection::{
     creases, distance_to, refine_across, refine_across_near, refine_on_contour, refine_onto_both,
     refine_onto_both_near, roots_across, roots_across_near,
@@ -40,4 +40,4 @@ pub(crate) use pipe::Pipe;
 pub(crate) use pipe::{BallSection, ball_strip};
 pub(crate) use steady::{Steady, Swept};
 pub use surface::{Cone, Cylinder, Extrusion, Plane, Revolution, Ruled, Sphere, Surface, Torus};
-pub(crate) use surface::{Meridian, extrusion_near};
+pub(crate) use surface::{FirstForm, Meridian, extrusion_near};

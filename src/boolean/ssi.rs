@@ -185,6 +185,10 @@ fn within(a: &Surface, b: &Surface) -> bool {
             let u = lo.x + (hi.x - lo.x) * i as f64 / n as f64;
             let v = lo.y + (hi.y - lo.y) * j as f64 / n as f64;
             let p = a.eval(u, v);
+            // Whether any point of it is that near takes less to tell than the nearest.
+            if b.point_within(p, tol::LINEAR).is_none() {
+                return false;
+            }
             let q = b.project(p);
             b.eval(q.x, q.y).dist(p) <= tol::LINEAR
                 && a.normal(u, v).cross(b.normal(q.x, q.y)).norm() <= tol::TANGENT

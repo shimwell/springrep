@@ -9,6 +9,7 @@ mod frenet;
 mod helix;
 mod miter;
 mod solid;
+pub(crate) use solid::Bend;
 mod until;
 
 pub use curve::{FrameMode, SweepOptions, along_curve, along_curve_with};

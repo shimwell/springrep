@@ -7,7 +7,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::{Ctx, roots};
+use super::{Ctx, roots, ruled, whole};
 use crate::sweep::solid::funnel;
 use crate::sweep::solid::funnel::iv::{D, Iv};
 use crate::sweep::solid::motion::Twist;
@@ -20,7 +20,7 @@ use crate::{
 
 /// The point of a plane, cylinder, cone, sphere or torus at the jets `u` and `v`, and its normal as
 /// [`Surface::normal`] gives it there; `None` for any other surface.
-pub(super) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
+pub(in crate::sweep::solid) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
     let c = Jet3::constant;
     let radial = |f: &crate::math::Frame| c(f.x).scale(u.cos()) + c(f.y).scale(u.sin());
     let (p, n) = match s {
@@ -65,6 +65,113 @@ pub(super) fn surface_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
     } else {
         (p, n)
     })
+}
+
+/// A grazing curve's closed form ([`CharMap`]'s kinds that have one), with what it reads of the
+/// face: a plane's line by its point nearest `center`, an affine rate's zero along `v` between the
+/// face's two bounds `v`, a harmonic rate's branch, or a cylinder's or cone's branch across its
+/// rulings; of a torus that grazes along whole meridians throughout, one of them
+/// ([`super::whole`]); or, where a carve asks for it, the boxes a curve with no closed form is solved in.
+#[derive(Clone, Debug)]
+pub(in crate::sweep::solid) enum ClosedForm {
+    Line {
+        center: Vec2,
+    },
+    Linear {
+        v: (f64, f64),
+    },
+    Harmonic {
+        half: bool,
+    },
+    Across {
+        minus: bool,
+    },
+    /// Where the rate is a product at every instant ([`super::ruled`]), the circle that grazes and
+    /// each of the two rulings that do.
+    Circle,
+    Ruling {
+        minus: bool,
+    },
+    Meridian {
+        half: bool,
+    },
+    /// Of a torus that grazes along two whole meridians at every instant ([`super::whole`]), each of the
+    /// two whole parallels that do too.
+    Parallel {
+        half: bool,
+    },
+    /// About a place and an instant at which a whole circle grazes, by the chart that solves both
+    /// ([`super::pole`]).
+    Round(super::Pole),
+    Solved(std::sync::Arc<crate::sweep::solid::trim::sheets::spline::Boxes>),
+}
+
+/// The curve's point in the face's parameters as jets, at the place `x` (a jet) along it, under
+/// the body twist `(ω, V)` (jets), on `surface` whose outward side `out` says: the closed forms
+/// [`CharMap::uv`] reads, each derivative carried. `None` where the surface has no jet.
+pub(in crate::sweep::solid) fn closed_uv(
+    form: &ClosedForm,
+    surface: &Surface,
+    out: f64,
+    (omega, vel): (Jet3, Jet3),
+    xj: Jet,
+) -> Option<(Jet, Jet)> {
+    let rate =
+        |u: Jet, v: Jet| surface_jet(surface, u, v).map(|(p, n)| n.dot(omega.cross(p) + vel) * out);
+    let k = Jet::constant;
+    match *form {
+        ClosedForm::Line { center } => {
+            let c = rate(k(0.0), k(0.0))?;
+            let a = rate(k(1.0), k(0.0))? - c;
+            let b = rate(k(0.0), k(1.0))? - c;
+            let l = (a * a + b * b).sqrt();
+            let g = a * center.x + b * center.y + c;
+            let (mx, my) = (a / l, b / l);
+            let (fx, fy) = (k(center.x) - mx * (g / l), k(center.y) - my * (g / l));
+            // `dir = m.perp() = (−m.y, m.x)`.
+            Some((fx - my * xj, fy + mx * xj))
+        }
+        ClosedForm::Linear { v: (v0, v1) } => {
+            let g0 = rate(xj, k(v0))?;
+            let g1 = rate(xj, k(v1))?;
+            Some((xj, k(v0) - g0 * (v1 - v0) / (g1 - g0)))
+        }
+        ClosedForm::Harmonic { half } => {
+            let a = rate(xj, k(0.0))?;
+            let b = rate(xj, k(FRAC_PI_2))?;
+            Some((xj, Jet::atan2(-a, b) + if half { PI } else { 0.0 }))
+        }
+        ClosedForm::Across { minus } => {
+            let g0 = rate(k(0.0), xj)?;
+            let g1 = rate(k(FRAC_PI_2), xj)?;
+            let g2 = rate(k(PI), xj)?;
+            let c = (g0 + g2) * 0.5;
+            let (a, b) = ((g0 - g2) * 0.5, g1 - c);
+            let r = (a * a + b * b).sqrt();
+            let (mid, off) = (Jet::atan2(b, a), (-c / r).acos());
+            Some((if minus { mid - off } else { mid + off }, xj))
+        }
+        ClosedForm::Circle => Some((xj, ruled::circle(surface, (omega, vel))?)),
+        ClosedForm::Ruling { minus } => Some((ruled::ruling(surface, (omega, vel), minus)?, xj)),
+        ClosedForm::Meridian { half } => {
+            let Surface::Torus(t) = surface else {
+                return None;
+            };
+            let c = Jet3::constant;
+            let w = omega.cross(c(t.frame.origin)) + vel;
+            let turn = if half { PI } else { 0.0 };
+            let way = Jet::atan2(w.dot(c(t.frame.y)), w.dot(c(t.frame.x)));
+            Some((way + FRAC_PI_2 + turn, xj))
+        }
+        ClosedForm::Parallel { half } => {
+            let Surface::Torus(t) = surface else {
+                return None;
+            };
+            let (along, bend) = whole::parallels(t, (omega, vel));
+            Some((xj, Jet::atan2(along, bend) + if half { PI } else { 0.0 }))
+        }
+        ClosedForm::Round(_) | ClosedForm::Solved(_) => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -141,8 +248,13 @@ pub(super) struct CharMap<'c, 'a> {
 impl<'c, 'a> CharMap<'c, 'a> {
     /// The grazing curves of face `f`. A torus whose rate's two coefficients vanish together at
     /// some `u` and `τ`, where it grazes along a whole meridian and its curves' `v` turns once
-    /// round about that place, is refused.
-    pub(super) fn of(ctx: &'c Ctx<'a>, f: usize) -> Result<Vec<CharMap<'c, 'a>>> {
+    /// round about that place, is refused. `still` is the instant inside the span the motion holds
+    /// the face in its own surface at, if there is one: past it all the face's rates change sign.
+    pub(super) fn of(
+        ctx: &'c Ctx<'a>,
+        f: usize,
+        still: Option<f64>,
+    ) -> Result<Vec<CharMap<'c, 'a>>> {
         let face = &ctx.faces[f];
         let (span, len) = (ctx.span, ctx.span.1 - ctx.span.0);
         let end = |held: bool, tau: f64, len: f64| {
@@ -198,7 +310,8 @@ impl<'c, 'a> CharMap<'c, 'a> {
             (Surface::Sphere(_), Some(m)) => {
                 let n = 32;
                 let signs: Vec<bool> = (0..=n)
-                    .map(|k| m.coefficients(span.0 + len * k as f64 / n as f64, 0.0).y)
+                    .map(|k| span.0 + len * k as f64 / n as f64)
+                    .map(|t| m.coefficients(t, 0.0).y * still.map_or(1.0, |at| t - at))
                     .filter(|b| *b != 0.0)
                     .map(|b| b > 0.0)
                     .collect();
@@ -623,6 +736,11 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// `None` where those do not hold, at an end where the face moves within its own surface,
     /// or where the motion's velocity has no jet.
     pub(super) fn uv_jet(&self, tau: f64, x: f64) -> Option<(Jet, Jet)> {
+        // The searches for folds that read these are held to motions of turns and slides: one that
+        // keeps its curve at one place of the face, as a drum carried upright, has them all along.
+        if self.ctx.motion.rides() {
+            return None;
+        }
         let (span, len) = (self.ctx.span, self.ctx.span.1 - self.ctx.span.0);
         let hair = 1e-9 * len;
         if (self.ends[0].is_some() && tau <= span.0 + hair)
@@ -632,52 +750,37 @@ impl<'c, 'a> CharMap<'c, 'a> {
         }
         let (t, xj) = (Jet::var(0, tau), Jet::var(1, x));
         let (omega, vel) = self.ctx.motion.body_twist_jet(t)?;
-        let out = self.ctx.faces[self.face].out;
-        let surface = self.surface();
-        let rate = |u: Jet, v: Jet| -> Option<Jet> {
-            let (p, n) = surface_jet(surface, u, v)?;
-            Some(n.dot(omega.cross(p) + vel) * out)
-        };
-        let k = Jet::constant;
-        match self.kind {
-            Kind::Line => {
-                let c = rate(k(0.0), k(0.0))?;
-                let a = rate(k(1.0), k(0.0))? - c;
-                let b = rate(k(0.0), k(1.0))? - c;
-                let l = (a * a + b * b).sqrt();
-                let g = a * self.centre.x + b * self.centre.y + c;
-                let (mx, my) = (a / l, b / l);
-                let (fx, fy) = (
-                    k(self.centre.x) - mx * (g / l),
-                    k(self.centre.y) - my * (g / l),
-                );
-                // `dir = m.perp() = (−m.y, m.x)`.
-                Some((fx - my * xj, fy + mx * xj))
-            }
-            Kind::Linear => {
-                let dom = &self.ctx.faces[self.face].dom;
-                let (v0, v1) = (dom.lo.y, dom.hi.y);
-                let g0 = rate(xj, k(v0))?;
-                let g1 = rate(xj, k(v1))?;
-                Some((xj, k(v0) - g0 * (v1 - v0) / (g1 - g0)))
-            }
-            Kind::Harmonic { half } => {
-                let a = rate(xj, k(0.0))?;
-                let b = rate(xj, k(FRAC_PI_2))?;
-                Some((xj, Jet::atan2(-a, b) + if half { PI } else { 0.0 }))
-            }
-            Kind::Across { minus } => {
-                let g0 = rate(k(0.0), xj)?;
-                let g1 = rate(k(FRAC_PI_2), xj)?;
-                let g2 = rate(k(PI), xj)?;
-                let c = (g0 + g2) * 0.5;
-                let (a, b) = ((g0 - g2) * 0.5, g1 - c);
-                let r = (a * a + b * b).sqrt();
-                let (mid, off) = (Jet::atan2(b, a), (-c / r).acos());
-                Some((if minus { mid - off } else { mid + off }, xj))
-            }
-            Kind::Solved { .. } => None,
-        }
+        let form = self.closed_form()?;
+        closed_uv(
+            &form,
+            self.surface(),
+            self.ctx.faces[self.face].out,
+            (omega, vel),
+            xj,
+        )
+    }
+
+    /// The closed form this curve is read by, with what it needs of the face: `None` for a curve
+    /// solved inside the face's graph.
+    pub(super) fn closed_form(&self) -> Option<ClosedForm> {
+        let dom = &self.ctx.faces[self.face].dom;
+        Some(match self.kind {
+            Kind::Line => ClosedForm::Line {
+                center: self.centre,
+            },
+            Kind::Linear => ClosedForm::Linear {
+                v: (dom.lo.y, dom.hi.y),
+            },
+            Kind::Harmonic { half } => ClosedForm::Harmonic { half },
+            Kind::Across { minus } => ClosedForm::Across { minus },
+            Kind::Solved { .. } => return None,
+        })
+    }
+
+    /// Whether the motion holds the face in its own surface at an end of the span, where the
+    /// curve is read from the velocity's rate of change rather than the velocity.
+    pub(super) fn held_ends(&self) -> bool {
+        self.ends.iter().any(Option::is_some)
     }
 
     /// The face's point and outward normal at the jets `uv`, in the body's frame.

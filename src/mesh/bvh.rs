@@ -183,6 +183,46 @@ impl Bvh {
         }
     }
 
+    /// The least of `dist(i)` over the boxes that lie within `most` of `p`, or `most` where none is
+    /// less: `dist` is what the `i`th box holds is from `p`, no less than the box itself. As
+    /// [`Bvh::least`] of a tree of the point alone, but with no queue of nodes: the nearer half of
+    /// each is gone into first.
+    pub(crate) fn nearest_to(
+        &self,
+        p: Point3,
+        most: f64,
+        mut dist: impl FnMut(usize) -> f64,
+    ) -> f64 {
+        let mut best = most;
+        if self.nodes.is_empty() {
+            return best;
+        }
+        let gap = |n: usize| (point_gap(&self.nodes[n].0, p), n);
+        let mut stack = Vec::with_capacity(usize::BITS as usize);
+        stack.push(gap(0));
+        while let Some((g, n)) = stack.pop() {
+            if g > best {
+                continue;
+            }
+            match self.nodes[n].1 {
+                Node::Inner(l, r) => {
+                    let (l, r) = (gap(l), gap(r));
+                    let (near, far) = if l.0 <= r.0 { (l, r) } else { (r, l) };
+                    stack.push(far);
+                    stack.push(near);
+                }
+                Node::Leaf(lo, hi) => {
+                    for &i in &self.order[lo..hi] {
+                        if point_gap(&self.boxes[i], p) <= best {
+                            best = best.min(dist(i));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Every box within straight-line distance `d` of `q`.
     pub(crate) fn within(&self, q: &Aabb, d: f64, out: &mut Vec<usize>) {
         out.clear();
@@ -457,6 +497,17 @@ fn line_meets(b: &Aabb, q: &Aabb, d: Vec3) -> bool {
     t0 <= t1
 }
 
+/// The distance of `p` from the box.
+fn point_gap(b: &Aabb, p: Point3) -> f64 {
+    let gap = |lo: f64, hi: f64, x: f64| (lo - x).max(x - hi).max(0.0);
+    let (x, y, z) = (
+        gap(b.min.x, b.max.x, p.x),
+        gap(b.min.y, b.max.y, p.y),
+        gap(b.min.z, b.max.z, p.z),
+    );
+    (x * x + y * y + z * z).sqrt()
+}
+
 pub(crate) fn box_gap(a: &Aabb, b: &Aabb) -> f64 {
     let gap = |lo1: f64, hi1: f64, lo2: f64, hi2: f64| (lo2 - hi1).max(lo1 - hi2).max(0.0);
     let (x, y, z) = (
@@ -688,17 +739,21 @@ mod tests {
         bvh
     }
 
+    /// The steps of Knuth's 64-bit linear congruential generator from `x` on.
+    fn steps(mut x: u64) -> impl FnMut() -> u64 {
+        move || {
+            x = x.wrapping_mul(6364136223846793005);
+            x = x.wrapping_add(1442695040888963407);
+            x
+        }
+    }
+
     #[test]
     fn selecting_each_half_builds_the_tree_a_stable_sort_builds() {
         // Boxes on a coarse grid, so many centres tie along every axis and the order the ties
         // are left in decides the halves below.
-        let mut x: u64 = 987654321;
-        let mut next = |n: u64| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((x >> 33) % n) as f64
-        };
+        let mut steps = steps(987654321);
+        let mut next = |n: u64| ((steps() >> 33) % n) as f64;
         for (count, cells) in [(0, 1), (1, 1), (4, 2), (5, 2), (37, 3), (500, 4), (3000, 7)] {
             for stretch in [[1.0, 1.0, 1.0], [1.0, 5.0, 0.25], [0.0, 1.0, 1.0]] {
                 let boxes: Vec<Aabb> = (0..count)
@@ -717,6 +772,34 @@ mod tests {
                 let (want, got) = (sorted(boxes.clone()), Bvh::of_boxes(boxes));
                 assert_eq!(got.order, want.order, "{count} boxes on {cells} cells");
                 assert_eq!(got.nodes, want.nodes, "{count} boxes on {cells} cells");
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_to_a_point_is_the_least_of_all() {
+        let mut steps = steps(24680);
+        let mut next = || (steps() >> 11) as f64 / (1u64 << 53) as f64 * 10.0;
+        let mut point = || Vec3::new(next(), next(), next());
+        for count in [0, 1, 5, 300] {
+            let boxes: Vec<Aabb> = (0..count)
+                .map(|_| {
+                    let mut bb = Aabb::EMPTY;
+                    let p = point();
+                    bb.add(p);
+                    bb.add(p + point() * 0.1);
+                    bb
+                })
+                .collect();
+            // What each holds is its far corner.
+            let of = |i: usize, p: Point3| boxes[i].max.dist(p);
+            let tree = Bvh::of_boxes(boxes.clone());
+            for most in [0.5, 2.0, f64::INFINITY] {
+                for _ in 0..50 {
+                    let p = point() * 1.5;
+                    let want = (0..count).map(|i| of(i, p)).fold(most, f64::min);
+                    assert_eq!(tree.nearest_to(p, most, |i| of(i, p)), want);
+                }
             }
         }
     }

@@ -1380,12 +1380,150 @@ pub(crate) fn meridians(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Vec<[f64; 2]>> {
+    let round = turns_once(us);
+    let rate = |u: Iv, tau: Iv| coefficients(torus, motion, u, tau);
+    zeros(
+        run,
+        &rate,
+        (us, round),
+        motion,
+        span,
+        "a torus that",
+        "meridian",
+    )
+}
+
+/// Whether the angles of `us` are a whole turn's, to the rounding of the ends they are read as.
+fn turns_once(us: (f64, f64)) -> bool {
+    (us.1 - us.0 - std::f64::consts::TAU).abs() <= 1e-12
+}
+
+/// The places `(v, τ)` where a cylinder over `v` in `vs` grazes along its whole circle at `v` while
+/// `motion` runs over `span`, found and proved as [`meridians`]: its rate is `a cos u + b sin u` on
+/// that circle ([`cylinder_coefficients`]).
+pub(crate) fn circles(
+    run: &Run,
+    cylinder: &crate::geom::Cylinder,
+    vs: (f64, f64),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Vec<[f64; 2]>> {
+    let rate = |v: Iv, tau: Iv| cylinder_coefficients(cylinder, motion, v, tau);
+    zeros(
+        run,
+        &rate,
+        (vs, false),
+        motion,
+        span,
+        "a cylinder that",
+        "circle",
+    )
+}
+
+/// The places `(x, τ)` where a circle of `surface` at the place `x` along it, as [`meridians`] or
+/// [`circles`] has them, comes nearest to grazing whole or farthest from it: where both slopes of
+/// `|P|²` are nothing, `P` the rate's two coefficients. Where that is so along a curve, it is refused.
+/// None on any other surface.
+pub(crate) fn turns(
+    run: &Run,
+    surface: &Surface,
+    xs: (f64, f64),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Vec<[f64; 2]>> {
+    let whole = matches!(surface, Surface::Torus(_)) && turns_once(xs);
+    // Each coefficient, its slopes by the place and the instant, and the second ones: `xx`, `xτ`, `ττ`.
+    let read = |x: Iv, tau: Iv| -> Option<[[Iv; 6]; 2]> {
+        let (om, v) = twist2(motion, D2::var(tau.lo, tau.hi))?;
+        let along = |e: Iv3, w: &[D2; 3], k: usize| e.dot(Iv3(w.map(|w| [w.v, w.d, w.dd][k])));
+        match surface {
+            Surface::Torus(t) => {
+                let fr = &t.frame;
+                let w = add3(v, cross3(om, constant3(fr.origin - Point3::ZERO)));
+                let (c, s) = (x.cos(), x.sin());
+                let e = Iv3::along(fr.x, c).add(Iv3::along(fr.y, s));
+                let t0 = Iv3::along(fr.x, s.neg()).add(Iv3::along(fr.y, c));
+                let (z, r) = (Iv3::point(fr.z), t.major);
+                let b = |k: usize| along(z, &w, k).sub(along(t0, &om, k).scale(r));
+                let of = |k: usize| along(e, &om, k).scale(r);
+                Some([
+                    [
+                        along(e, &w, 0),
+                        along(t0, &w, 0),
+                        along(e, &w, 1),
+                        along(e, &w, 0).neg(),
+                        along(t0, &w, 1),
+                        along(e, &w, 2),
+                    ],
+                    [b(0), of(0), b(1), along(t0, &om, 0).scale(r), of(1), b(2)],
+                ])
+            }
+            Surface::Cylinder(c) => {
+                let fr = &c.frame;
+                let w = add3(v, cross3(om, constant3(fr.origin - Point3::ZERO)));
+                let m = cross3(om, constant3(fr.z));
+                Some([fr.x, fr.y].map(|e| {
+                    let e = Iv3::point(e);
+                    let at = |k: usize| along(e, &w, k).add(along(e, &m, k).mul(x));
+                    [
+                        at(0),
+                        along(e, &m, 0),
+                        at(1),
+                        Iv::ZERO,
+                        along(e, &m, 1),
+                        at(2),
+                    ]
+                }))
+            }
+            _ => None,
+        }
+    };
+    if read(Iv::new(xs.0, xs.1), Iv::new(span.0, span.1)).is_none() {
+        return Ok(Vec::new());
+    }
+    let rate = |x: Iv, tau: Iv| {
+        let p = read(x, tau).expect("checked before");
+        let sum = |of: &dyn Fn(&[Iv; 6]) -> Iv| of(&p[0]).add(of(&p[1]));
+        let second = |i: usize, j: usize, k: usize| {
+            sum(&|a| {
+                let own = if i == j { a[i].sqr() } else { a[i].mul(a[j]) };
+                own.add(a[0].mul(a[k]))
+            })
+        };
+        let slopes = [1, 2].map(|i| sum(&|a| a[0].mul(a[i])));
+        let cross = second(1, 2, 4);
+        (slopes, [[second(1, 1, 3), cross], [cross, second(2, 2, 5)]])
+    };
+    zeros(
+        run,
+        &rate,
+        (xs, whole),
+        motion,
+        span,
+        "a face that",
+        "circle",
+    )
+}
+
+/// Bounds of a rate's two coefficients and of their Jacobian over a box.
+pub(crate) type Coefficients<'a> = dyn Fn(Iv, Iv) -> ([Iv; 2], [[Iv; 2]; 2]) + 'a;
+
+/// The zeros of the two coefficients `rate` over the box `us` by `span`, `whole` where `us` is a
+/// period's; `what` grazes along a whole `line` there. See [`meridians`].
+fn zeros(
+    run: &Run,
+    rate: &Coefficients,
+    (us, whole): ((f64, f64), bool),
+    motion: &Motion,
+    span: (f64, f64),
+    what: &str,
+    line: &str,
+) -> Result<Vec<[f64; 2]>> {
     if twist(motion, D::var(span.0, span.1)).is_none() {
         return Err(Error::Unsupported(
             "a funnel of a motion along a path, whose velocity has no bound here".into(),
         ));
     }
-    let whole = (us.1 - us.0 - std::f64::consts::TAU).abs() <= 1e-12;
     // A zero on the box's side is in no box's inside: the box reaches a little past the face and
     // the span, and what lies past them is dropped after.
     let (du, dt) = if whole {
@@ -1405,11 +1543,10 @@ pub(crate) fn meridians(
     let split = |x: [Iv; 2], stack: &mut Vec<[Iv; 2]>| -> Result<()> {
         let w = [x[0].hi - x[0].lo, x[1].hi - x[1].lo];
         if w[0] <= 1e-12 * full[0] && w[1] <= 1e-12 * full[1] {
-            return Err(Error::Unsupported(
-                "a sweep along a motion whose velocity changes on the body, of a torus that \
-                 may graze along a whole meridian over a stretch of the motion"
-                    .into(),
-            ));
+            return Err(Error::Unsupported(format!(
+                "a sweep along a motion whose velocity changes on the body, of {what} may graze \
+                 along a whole {line} over a stretch of the motion"
+            )));
         }
         let k = usize::from(w[1] / full[1] > w[0] / full[0]);
         let mid = x[k].mid();
@@ -1422,7 +1559,7 @@ pub(crate) fn meridians(
     };
     while let Some(x) = stack.pop() {
         run.poll()?;
-        let verdict = match krawczyk(torus, motion, x) {
+        let verdict = match krawczyk(rate, x) {
             Krawczyk::Unknown(meet) => {
                 // A zero on the box's side is in no box's inside, however far it is halved: the
                 // box widened by a tenth each way may hold it inside.
@@ -1430,7 +1567,7 @@ pub(crate) fn meridians(
                     let r = 0.55 * (x[i].hi - x[i].lo);
                     Iv::new(x[i].mid() - r, x[i].mid() + r)
                 });
-                match krawczyk(torus, motion, wide) {
+                match krawczyk(rate, wide) {
                     Krawczyk::One(k) => Some((k, wide)),
                     _ => {
                         let shrunk =
@@ -1453,7 +1590,7 @@ pub(crate) fn meridians(
         // The one zero, in `K`: Newton's steps from its middle stay in it.
         let mut p = [k[0].mid(), k[1].mid()];
         for _ in 0..8 {
-            let (fp, jp) = coefficients(torus, motion, Iv::point(p[0]), Iv::point(p[1]));
+            let (fp, jp) = rate(Iv::point(p[0]), Iv::point(p[1]));
             let (fp, jp) = (fp.map(Iv::mid), jp.map(|r| r.map(Iv::mid)));
             let d = jp[0][0] * jp[1][1] - jp[0][1] * jp[1][0];
             let s = [
@@ -1484,7 +1621,7 @@ pub(crate) fn meridians(
         // square of the box each time, and stops of itself in a few: eight is no tuned count.)
         let mut tight = k;
         for _ in 0..8 {
-            let Krawczyk::One(next) = krawczyk(torus, motion, tight) else {
+            let Krawczyk::One(next) = krawczyk(rate, tight) else {
                 break;
             };
             let narrower = (0..2).any(|i| next[i].hi - next[i].lo < tight[i].hi - tight[i].lo);
@@ -1505,9 +1642,8 @@ pub(crate) fn meridians(
                 b[i] = Iv::new(lo.max(tight[i].lo), hi.min(tight[i].hi));
                 b
             };
-            let empty = |b: [Iv; 2]| {
-                b[i].lo > b[i].hi || matches!(krawczyk(torus, motion, b), Krawczyk::None)
-            };
+            let empty =
+                |b: [Iv; 2]| b[i].lo > b[i].hi || matches!(krawczyk(rate, b), Krawczyk::None);
             let none_past =
                 empty(part(f64::NEG_INFINITY, range.0)) && empty(part(range.1, f64::INFINITY));
             if none_past {
@@ -1516,12 +1652,10 @@ pub(crate) fn meridians(
             if empty(part(range.0, range.1)) {
                 return Ok(false);
             }
-            Err(Error::Unsupported(
-                "a sweep along a motion whose velocity changes on the body, of a torus that \
-                 grazes along a whole meridian too near an end of its face or of the motion to \
-                 tell which side of it"
-                    .into(),
-            ))
+            Err(Error::Unsupported(format!(
+                "a sweep along a motion whose velocity changes on the body, of {what} grazes along \
+                 a whole {line} too near an end of its face or of the motion to tell which side of it"
+            )))
         };
         let inside = (whole || within(0, us)?) && within(1, span)?;
         let (u, tau) = (
@@ -1562,7 +1696,7 @@ fn placed(x: Iv, (lo, hi): (f64, f64), narrow: f64) -> Option<bool> {
     }
 }
 
-/// What Krawczyk's test tells of a box `X` of `(u, τ)` for a torus's two rate coefficients.
+/// What Krawczyk's test tells of a box `X` of `(u, τ)` for a rate's two coefficients.
 enum Krawczyk {
     /// No zero in it.
     None,
@@ -1574,13 +1708,13 @@ enum Krawczyk {
 
 /// Krawczyk's test on the box `x`: `K(X) = m − Y F(m) + (I − Y J(X)) (X − m)`, `Y` the inverse of
 /// the Jacobian at the middle `m`.
-fn krawczyk(torus: &crate::geom::Torus, motion: &Motion, x: [Iv; 2]) -> Krawczyk {
-    let (f, jac) = coefficients(torus, motion, x[0], x[1]);
+fn krawczyk(rate: &Coefficients, x: [Iv; 2]) -> Krawczyk {
+    let (f, jac) = rate(x[0], x[1]);
     if !f[0].holds_zero() || !f[1].holds_zero() {
         return Krawczyk::None;
     }
     let m = [x[0].mid(), x[1].mid()];
-    let (fm, jm) = coefficients(torus, motion, Iv::point(m[0]), Iv::point(m[1]));
+    let (fm, jm) = rate(Iv::point(m[0]), Iv::point(m[1]));
     let jm = jm.map(|row| row.map(Iv::mid));
     let det = jm[0][0] * jm[1][1] - jm[0][1] * jm[1][0];
     if det == 0.0 || !det.is_finite() {
@@ -1609,6 +1743,30 @@ fn krawczyk(torus: &crate::geom::Torus, motion: &Motion, x: [Iv; 2]) -> Krawczyk
     } else {
         Krawczyk::Unknown([m0, m1])
     }
+}
+
+/// As [`coefficients`], of a cylinder at `v` along its axis: at `u` round it from its frame's `x` its
+/// rate is `a cos u + b sin u`, `a` and `b` the velocity of the axis's point at `v` along the frame's `x`
+/// and `y`.
+fn cylinder_coefficients(
+    cylinder: &crate::geom::Cylinder,
+    motion: &Motion,
+    v: Iv,
+    tau: Iv,
+) -> ([Iv; 2], [[Iv; 2]; 2]) {
+    let fr = &cylinder.frame;
+    let (om, vel) = twist(motion, D::var(tau.lo, tau.hi)).expect("checked before");
+    let w = vel.add(om.cross(D3::constant(fr.origin)));
+    let m = om.cross(D3::constant(fr.z));
+    let [a, b] = [fr.x, fr.y].map(|e| {
+        let e = Iv3::point(e);
+        let (slope, slope_t) = (e.dot(m.value()), e.dot(m.rate()));
+        (
+            e.dot(w.value()).add(slope.mul(v)),
+            [slope, e.dot(w.rate()).add(slope_t.mul(v))],
+        )
+    });
+    ([a.0, b.0], [a.1, b.1])
 }
 
 /// Bounds over `u` in `u` and `τ` in `tau` of a torus's two rate coefficients `(a, b)` and of

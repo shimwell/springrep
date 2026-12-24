@@ -33,6 +33,36 @@ fn circular_shadow(e: &Extrusion, p: Point3) -> Option<Vec2> {
     Some(Vec2::new(u, (p - e.curve.eval(u)).dot(e.dir)))
 }
 
+/// A surface's first fundamental form at a point: the inner products of its slopes there along its
+/// two parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct FirstForm {
+    pub uu: f64,
+    pub uv: f64,
+    pub vv: f64,
+}
+
+impl FirstForm {
+    pub(crate) fn of(along_u: Vec3, along_v: Vec3) -> FirstForm {
+        FirstForm {
+            uu: along_u.dot(along_u),
+            uv: along_u.dot(along_v),
+            vv: along_v.dot(along_v),
+        }
+    }
+
+    /// The square of the area the two slopes span: nothing where they run one way.
+    pub(crate) fn det(self) -> f64 {
+        self.uu * self.vv - self.uv * self.uv
+    }
+
+    /// [`FirstForm::det`] times the change of the parameters that moves the point by the part along
+    /// the surface of a way, `du` and `dv` that way's inner products with the slopes.
+    pub(crate) fn raised(self, du: f64, dv: f64) -> Vec2 {
+        Vec2::new(self.vv * du - self.uv * dv, self.uu * dv - self.uv * du)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plane {
     pub frame: Frame,

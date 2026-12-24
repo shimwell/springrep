@@ -65,7 +65,13 @@ pub(crate) struct FaceMemo {
     /// point it is the foot of: the foot, the outward normal there and its parameters
     /// (`blend::rolling::Roll::foot_on_at`). Given only for that point, to the bit.
     pub feet: Mutex<Vec<KeptFoot>>,
+    /// How much the face's surface bends, a sweep by carving's bounds on it, with the bytes of the
+    /// surface and the parameters they were worked out from: given only for those, to the bit.
+    pub bend: Mutex<Option<KeptBend>>,
 }
+
+/// [`FaceMemo::bend`]'s bounds, `None` for a surface that has none, and what they are of.
+pub(crate) type KeptBend = (Vec<u8>, Option<Arc<crate::sweep::Bend>>);
 
 impl Drop for FaceMemo {
     fn drop(&mut self) {
@@ -101,6 +107,7 @@ impl Default for FaceMemo {
             meetings: Mutex::default(),
             within: Mutex::default(),
             feet: Mutex::default(),
+            bend: Mutex::default(),
         }
     }
 }

@@ -191,6 +191,21 @@ impl Vec2 {
         (self - o).norm()
     }
 
+    /// The less of each coordinate of the two.
+    pub(crate) fn min(self, o: Vec2) -> Vec2 {
+        self.each(o, f64::min)
+    }
+
+    /// The greater of each coordinate of the two.
+    pub(crate) fn max(self, o: Vec2) -> Vec2 {
+        self.each(o, f64::max)
+    }
+
+    /// What `of` makes of each coordinate of the two.
+    fn each(self, o: Vec2, of: fn(f64, f64) -> f64) -> Vec2 {
+        Vec2::new(of(self.x, o.x), of(self.y, o.y))
+    }
+
     pub fn lerp(self, o: Vec2, t: f64) -> Vec2 {
         self + (o - self) * t
     }

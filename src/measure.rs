@@ -2210,9 +2210,8 @@ pub(crate) fn enclosed_volume_sign(b: &Brep, faces: &[FaceId]) -> f64 {
 pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> Result<f64> {
     let (c, scale) = reference(b);
     let mut rough = 0.0;
-    for &f in faces {
-        ctx.poll()?;
-        let fv = rough_volume_in(ctx, b, f)?;
+    for fv in each_face(b, faces, |f| rough_volume_in(ctx, b, f)) {
+        let fv = fv?;
         rough += fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0;
     }
     if rough.abs() > 1e4 * ROUGH * scale * scale * scale {

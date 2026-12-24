@@ -5,6 +5,7 @@
 //! 2006): the curves where that begins are found on a grid as a contour, each one where two faces
 //! cross, shared by the two, and the faces are sewn once along them.
 
+mod body;
 pub(super) mod brent;
 mod contour;
 mod crossed;
@@ -13,9 +14,10 @@ pub(super) use pinch::solve as rank_drop;
 mod reach;
 mod restrict;
 mod section;
+pub(super) mod sheets;
 mod still;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use crate::hash::HashMap;
 use std::collections::BTreeSet;
@@ -24,6 +26,10 @@ use std::rc::Rc;
 pub(super) use crossed::{ImageCurve, Images, crossed};
 pub(crate) use reach::Reach;
 pub(super) use section::prism;
+pub(super) use {
+    body::{Body, Foot, Meshed, Part},
+    section::Shape,
+};
 
 /// Why a sweep's faces are trimmed.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -24,7 +24,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
         if ctx.faces[f].still {
             continue;
         }
-        let n = CharMap::of(ctx, f)?.len();
+        let n = CharMap::of(ctx, f, None)?.len();
         // The crossings with the body's faces at the span's ends that run across the span, from
         // every plane: the cuts that join them run across the faces the planes share.
         let mut pasts = Vec::new();
@@ -32,7 +32,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
             // Where the sheet folds past a cusp edge, the cuts that trim its fins off; where they
             // cannot be found, the sheet is split directly along its solved cusp curves below.
             let plan = {
-                let maps = CharMap::of(ctx, f)?;
+                let maps = CharMap::of(ctx, f, None)?;
                 fins::plan(ctx, &maps[k], f)
             };
             // A plan refused leaves it unknown whether the sheet folds: its faces are marked as
@@ -53,14 +53,14 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 Err(e) => return Err(e),
             };
             let built = {
-                let maps = CharMap::of(ctx, f)?;
+                let maps = CharMap::of(ctx, f, None)?;
                 build_plane(ctx, &maps[k], f, applied.as_ref())?
             };
             let Some(mut built) = built else {
                 continue;
             };
             let cusp_plan = {
-                let maps = CharMap::of(ctx, f)?;
+                let maps = CharMap::of(ctx, f, None)?;
                 cusp::plan(ctx, &maps[k], &built.plane, &built.regions, &built.removed)?
             };
             let mut cusp_split = false;
@@ -86,7 +86,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                     cusp_split = true;
                 }
             }
-            let maps = CharMap::of(ctx, f)?;
+            let maps = CharMap::of(ctx, f, None)?;
             let (sides, dropped) = make_sides(
                 ctx,
                 &maps[k],
@@ -587,7 +587,7 @@ fn make_sides(
         // Fitted again where a parameter curve runs past the surface's domain. Each fit moves the
         // curves by no more than the last moved the surface, and the box is widened past the
         // curves by as much again, so the first refit holds them.
-        for _ in 0..3 {
+        for _ in 0..region::AGAIN {
             let Some(wider) = region::outgrown(&face) else {
                 break;
             };

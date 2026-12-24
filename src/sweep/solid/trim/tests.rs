@@ -1,11 +1,15 @@
+use std::cmp::Ordering;
+
 use super::section::{Section, Shape};
 use super::{PLAIN_SEARCH, Reach};
 use crate::{
     check,
-    math::{Frame, Point3, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
+    mesh::bvh::on_segment,
     primitive::{block, torus},
     sweep::{Motion, solid},
+    tol,
 };
 
 // A torus's depth has a closed form: the tube's radius less the distance from its middle circle.
@@ -539,7 +543,7 @@ fn a_line_through_a_swept_block_is_open_only_where_it_comes_out() {
     assert!(b.1 == len && b.0 <= 8.0 && b.0 >= 7.95, "{open:?}");
 }
 
-fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
+pub(in crate::sweep::solid) fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
     use crate::{
         loft::{Section, loft},
         profile::Profile,
@@ -586,7 +590,7 @@ fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
     (tooth, motion)
 }
 
-fn hypoid_pinion_tooth() -> (crate::topo::Brep, Motion) {
+pub(in crate::sweep::solid) fn hypoid_pinion_tooth() -> (crate::topo::Brep, Motion) {
     let (mut tooth, _) = bevel_pinion_tooth();
     let r5 = 5f64.sqrt();
     let phi = (24.0 / (75.0 - 5.0 * r5)).asin();
@@ -700,4 +704,540 @@ fn a_prism_that_is_not_convex_has_a_closed_form_depth() {
         assert!(shape.depth(at(a.lerp(b, 0.5) + left)) > 0.0);
         assert!(shape.depth(at(a.lerp(b, 0.5) - left)) < 0.0);
     }
+}
+
+/// The outline through `pts`, straight from each to the next, but for the stretch from the last
+/// back to the first, which is `closing` where one is given.
+fn outline(
+    pts: &[(f64, f64)],
+    closing: Option<crate::geom::NurbsCurve>,
+) -> crate::profile::Profile {
+    use crate::math::Vec2;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let at = |k: usize| Vec2::new(pts[k % pts.len()].0, pts[k % pts.len()].1);
+    let mut sides: Vec<NamedSegment> = (0..pts.len() - 1)
+        .map(|k| {
+            NamedSegment::new(
+                Segment::Line {
+                    a: at(k),
+                    b: at(k + 1),
+                },
+                format!("side{k}"),
+            )
+        })
+        .collect();
+    sides.push(NamedSegment::new(
+        match closing {
+            Some(curve) => Segment::Nurbs {
+                curve,
+                reversed: false,
+            },
+            None => Segment::Line {
+                a: at(pts.len() - 1),
+                b: at(0),
+            },
+        },
+        "closing",
+    ));
+    Profile::outline(sides)
+}
+
+/// Points scattered through the box from `lo` to `hi`, the same every run.
+fn scattered(lo: Point3, hi: Point3, n: usize) -> Vec<Point3> {
+    let frac = |x: f64| x - x.floor();
+    (1..=n)
+        .map(|k| {
+            let k = k as f64;
+            Point3::new(
+                lo.x + (hi.x - lo.x) * frac(k * 0.754877666),
+                lo.y + (hi.y - lo.y) * frac(k * 0.569840291),
+                lo.z + (hi.z - lo.z) * frac(k * 0.430159709),
+            )
+        })
+        .collect()
+}
+
+// An L-shaped prism is two boxes joined: a point outside it is as far from it as from the nearer
+// box, and a point inside as far from its surface as from the nearest of its six sides' lines
+// and its two ends. The meshed depth is that distance wherever it is under twice the mesh's
+// deflection, never farther from zero than it, of its sign, and no faster to change than the
+// point moves.
+#[test]
+fn a_meshed_body_reads_an_l_shaped_prisms_depth() {
+    let corners = [
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (3.0, 1.0),
+        (1.0, 1.0),
+        (1.0, 2.0),
+        (0.0, 2.0),
+    ];
+    let height = 1.5;
+    let body = crate::sweep::extrude(&outline(&corners, None), &Frame::WORLD, height, "l").unwrap();
+    assert!(check::check(&body).is_empty());
+    let shape = super::body::Body::of(&body).unwrap();
+    let outside = |p: Point3, lo: (f64, f64), hi: (f64, f64)| {
+        let d = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
+        (d(p.x, lo.0, hi.0).powi(2) + d(p.y, lo.1, hi.1).powi(2) + d(p.z, 0.0, height).powi(2))
+            .sqrt()
+    };
+    let inside = |p: Point3| {
+        let mut least = p.z.min(height - p.z);
+        let flat = |&(x, y): &(f64, f64)| Point3::new(x, y, p.z);
+        for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            least = least.min(p.dist(on_segment(p, flat(a), flat(b))));
+        }
+        least
+    };
+    let held = |p: Point3| {
+        p.z > 0.0
+            && p.z < height
+            && ((p.x > 0.0 && p.x < 3.0 && p.y > 0.0 && p.y < 1.0)
+                || (p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 2.0))
+    };
+    let want = |p: Point3| {
+        if held(p) {
+            inside(p)
+        } else {
+            -outside(p, (0.0, 0.0), (3.0, 1.0)).min(outside(p, (0.0, 0.0), (1.0, 2.0)))
+        }
+    };
+    let pts = scattered(
+        Point3::new(-0.5, -0.5, -0.5),
+        Point3::new(3.5, 2.5, 2.0),
+        4000,
+    );
+    let depths: Vec<f64> = pts.iter().map(|&p| shape.depth(p)).collect();
+    let mut exact = 0;
+    let mut least = f64::INFINITY;
+    for (&p, &got) in pts.iter().zip(&depths) {
+        let d = want(p);
+        least = least.min(d.abs());
+        assert!(got.abs() <= d.abs() + 1e-12, "{got} past {d} at {p:?}");
+        assert!(got * d >= 0.0, "{got} against {d} at {p:?}");
+        if (got - d).abs() <= 1e-12 {
+            exact += 1;
+        }
+    }
+    // Near the surface the depth is the distance itself: the points nearest it are among them.
+    for (&p, &got) in pts.iter().zip(&depths) {
+        let d = want(p);
+        if d.abs() <= 2.0 * least.max(1e-4) {
+            assert!((got - d).abs() <= 1e-12, "{got} {d} at {p:?}");
+        }
+    }
+    assert!(exact > 0);
+    for (i, &p) in pts.iter().enumerate().step_by(7) {
+        let j = (i * 31 + 17) % pts.len();
+        let gap = (depths[i] - depths[j]).abs();
+        assert!(
+            gap <= p.dist(pts[j]) + 1e-12,
+            "{gap} over {}",
+            p.dist(pts[j])
+        );
+    }
+}
+
+// A point a little way off a spline face along its normal, clear of the face's edges, has the
+// place it was stepped from as its foot: its depth is the step, to the sign.
+#[test]
+fn a_meshed_body_reads_the_depth_off_a_spline_face_exactly() {
+    use crate::geom::Surface;
+    let body = wavy_bar(&Frame::WORLD, 1.0);
+    assert!(check::check(&body).is_empty());
+    let shape = Shape::of(&body).unwrap();
+    assert!(matches!(shape, Shape::Meshed(_)));
+    let f = body
+        .face_ids()
+        .find(|&f| !matches!(body.face(f).surface, Surface::Plane(_)))
+        .unwrap();
+    let face = body.face(f);
+    let dom = crate::boolean::face_domain(&body, f);
+    let size = measure::bbox(&body).diagonal();
+    let mut read = 0;
+    for uv in dom.interior_points() {
+        let q = face.surface.eval(uv.x, uv.y);
+        let own = face.surface.normal(uv.x, uv.y);
+        let out = if face.reversed { -own } else { own };
+        // Clear of the ends and the flat bottom by more than the steps.
+        if q.z < 0.2 || q.z > 1.8 || q.y < 0.3 {
+            continue;
+        }
+        for step in [1e-9, 1e-6, 1e-5].map(|h| h * size) {
+            for way in [1.0, -1.0] {
+                let got = shape.depth(q + out * (way * step));
+                assert!(
+                    (got + way * step).abs() <= 1e-12,
+                    "{got} for {step} at {q:?}"
+                );
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 0);
+}
+
+/// The knots of a cubic spline over `[0, 1]` that ends at its first and last control points, with
+/// `inner` between.
+pub(in crate::sweep::solid) fn cubic_knots(inner: &[f64]) -> Vec<f64> {
+    [&[0.0; 4], inner, &[1.0; 4]].concat()
+}
+
+/// A bar under one cubic spline from (3, 0) round to (0, 0), 2 thick, all `scale` times as
+/// large, drawn in `frame`.
+fn wavy_bar(frame: &Frame, scale: f64) -> crate::topo::Brep {
+    use crate::geom::NurbsCurve;
+    let ctrl = [(3.0, 0.0), (3.0, 1.5), (1.5, 0.6), (0.0, 1.6), (0.0, 0.0)]
+        .iter()
+        .map(|&(x, y)| Point3::new(scale * x, scale * y, 0.0))
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let top = NurbsCurve::new(3, knots, ctrl, None).unwrap();
+    let profile = outline(&[(0.0, 0.0), (3.0 * scale, 0.0)], Some(top));
+    crate::sweep::extrude(&profile, frame, 2.0 * scale, "wavy").unwrap()
+}
+
+// A solid's mesh closes, and holds a point clear of the faces just where rays find the solid
+// does.
+#[test]
+fn a_closed_mesh_holds_the_points_its_solid_does() {
+    let body = wavy_bar(&Frame::WORLD, 1.0);
+    let meshed = super::body::Body::of(&body).unwrap();
+    assert!(meshed.closed());
+    let rays = crate::rays::Rays::new(&body).unwrap();
+    let pts = scattered(
+        Point3::new(-0.5, -0.5, -0.5),
+        Point3::new(3.5, 2.0, 2.5),
+        2000,
+    );
+    let (mut inside, mut outside) = (0, 0);
+    for p in pts {
+        // Clear of the faces by far more than the mesh's deflection.
+        if meshed.depth(p).abs() < 0.05 {
+            continue;
+        }
+        let want = rays.holds(p).unwrap();
+        assert_eq!(meshed.meshed(p), Some(want), "{p:?}");
+        if want {
+            inside += 1;
+        } else {
+            outside += 1;
+        }
+    }
+    assert!(inside > 100 && outside > 100, "{inside} {outside}");
+}
+
+// Past an edge of less than a right angle at a spline face's end, the face's nearest point is held
+// at the end of its parameters, where its normal says inside for points outside: there the edge is
+// nearest, and the side is found another way.
+#[test]
+fn a_point_past_a_spline_faces_sharp_edge_is_outside() {
+    use crate::{
+        geom::NurbsCurve,
+        math::Vec2,
+        profile::{NamedSegment, Profile, Segment},
+    };
+    // An arch that leaves its base at 45 degrees at either end, extruded.
+    let ctrl =
+        [(3.0, 0.0), (2.0, 1.0), (1.0, 1.0), (0.0, 0.0)].map(|(x, y)| Point3::new(x, y, 0.0));
+    let arch = NurbsCurve::new(3, cubic_knots(&[]), ctrl.to_vec(), None).unwrap();
+    let base = Segment::Line {
+        a: Vec2::ZERO,
+        b: Vec2::new(3.0, 0.0),
+    };
+    let arch = Segment::Nurbs {
+        curve: arch,
+        reversed: false,
+    };
+    let sides = vec![
+        NamedSegment::new(base, "base"),
+        NamedSegment::new(arch, "arch"),
+    ];
+    let body = crate::sweep::extrude(&Profile::outline(sides), &Frame::WORLD, 2.0, "arch").unwrap();
+    let solid = super::body::Body::of(&body).unwrap();
+    // Round each edge, clear of both faces.
+    for deg in (0..360).step_by(5) {
+        let (sin, cos) = f64::from(deg).to_radians().sin_cos();
+        if [0, 45].contains(&deg) {
+            continue;
+        }
+        for (x, way) in [(0.0, 1.0), (3.0, -1.0)] {
+            let p = Point3::new(x + way * 0.01 * cos, 0.01 * sin, 1.0);
+            assert_eq!(solid.depth(p) > 0.0, deg < 45, "{deg} degrees at {x}");
+        }
+    }
+    // A thread's crest and flank, both spline surfaces: its distance from the axis is 12.0217, and the crest's is 12.
+    let thread = crate::sweep::solid::carve::tests::cored_thread();
+    let p = Point3::new(0.4161052590775445, -12.01448817384489, 4.681865536408636);
+    let depth = super::body::Body::of(&thread).unwrap().depth(p);
+    assert!((depth + (p.x.hypot(p.y) - 12.0)).abs() < 0.01, "{depth}");
+}
+
+/// A gear of `n` teeth about z, 1 out to its tips, a tenth thick, its flanks curved: each tooth
+/// two spline flanks with a flat tip and a flat root between.
+fn gear(n: usize) -> crate::topo::Brep {
+    use crate::{
+        geom::NurbsCurve,
+        math::Vec2,
+        profile::{NamedSegment, Profile, Segment},
+    };
+    let step = std::f64::consts::TAU / n as f64;
+    let (root, tip) = (1.0 - 0.6 * step, 1.0);
+    let at = |r: f64, a: f64| Vec2::new(r * (a * step).cos(), r * (a * step).sin());
+    let line = |a: Vec2, b: Vec2| Segment::Line { a, b };
+    // A flank between two of its ends' places round the gear, bowed out of the tooth.
+    let flank = |a: Vec2, b: Vec2, bow: f64| {
+        let side = (b - a) * bow;
+        let side = Vec2::new(side.y, -side.x);
+        let ctrl = [a, a.lerp(b, 0.3) + side, a.lerp(b, 0.7) + side, b]
+            .map(|p| Point3::new(p.x, p.y, 0.0));
+        let knots = cubic_knots(&[]);
+        Segment::Nurbs {
+            curve: NurbsCurve::new(3, knots, ctrl.to_vec(), None).unwrap(),
+            reversed: false,
+        }
+    };
+    let sides = (0..n).flat_map(|k| {
+        let k = k as f64;
+        [
+            line(at(root, k), at(root, k + 0.3)),
+            flank(at(root, k + 0.3), at(tip, k + 0.5), 0.1),
+            line(at(tip, k + 0.5), at(tip, k + 0.8)),
+            flank(at(tip, k + 0.8), at(root, k + 1.0), 0.1),
+        ]
+    });
+    let sides = sides
+        .enumerate()
+        .map(|(i, s)| NamedSegment::new(s, format!("s{i}")));
+    crate::sweep::extrude(
+        &Profile::outline(sides.collect()),
+        &Frame::WORLD,
+        0.1,
+        "gear",
+    )
+    .unwrap()
+}
+
+// Reads a depth from a foot near the mesh's nearest pieces, with the few trims near it, and from
+// every piece, edge and trim: the same.
+#[test]
+fn a_near_depth_is_the_least_over_every_face_and_edge() {
+    let thread = crate::sweep::solid::carve::tests::cored_thread();
+    let wavy = wavy_bar(&Frame::WORLD, 1.0);
+    let hole = Frame::WORLD.translated(Vec3::new(1.0, 1.0, -0.1));
+    let bored = crate::boolean::difference(
+        &block(&Frame::WORLD, Vec3::new(2.0, 2.0, 1.0), "block").unwrap(),
+        &crate::primitive::cylinder(&hole, 0.4, 1.2, "hole").unwrap(),
+    )
+    .unwrap();
+    for (name, body) in [
+        ("gear", gear(24)),
+        ("thread", thread),
+        ("wavy", wavy),
+        ("bored", bored),
+    ] {
+        let solid = super::body::Body::of(&body).unwrap();
+        let seed = crate::mesh::seed_mesh(&body).unwrap();
+        let (m, delta) = (&seed.mesh, seed.options.linear);
+        let size = measure::bbox(&body).diagonal();
+        let every = (m.triangles.len() / 60).max(1);
+        for (k, t) in m.triangles.iter().enumerate().step_by(every) {
+            let corner = |k: usize| m.positions[t[k] as usize];
+            let (a, b, c) = (corner(0), corner(1), corner(2));
+            let n = (b - a).cross(c - a).unit_or_zero();
+            let w = 0.1 + 0.8 * (k as f64 * 0.618).fract();
+            for off in [-20.0, -3.0, -0.5, 0.5, 3.0, 20.0] {
+                let p = a + (b - a) * (w * 0.95) + (c - a) * ((1.0 - w) * 0.95) + n * (off * delta);
+                let (d, whole) = (solid.nearest_within(p, size).0, solid.nearest_of_all(p));
+                assert!(
+                    (d - whole).abs() <= tol::LINEAR,
+                    "{name} {p:?}: {d} {whole}"
+                );
+            }
+        }
+    }
+}
+
+// The winding read from a tree of the trims is the winding of them all, and no trim passes within
+// the radius it tells.
+#[test]
+fn a_winding_by_the_tree_is_the_winding_of_every_trim() {
+    let bodies = [gear(24), crate::sweep::solid::carve::tests::cored_thread()];
+    for body in &bodies {
+        let rays = crate::rays::Rays::new(body).unwrap();
+        for f in body.face_ids() {
+            let dom = rays.domain(f);
+            let chains = dom.chains();
+            let span = dom.hi - dom.lo;
+            for i in 0..17 {
+                for j in 0..17 {
+                    let at = |k: i32| -0.1 + 1.2 * f64::from(k) / 16.0;
+                    let uv = dom.lo + Vec2::new(span.x * at(i), span.y * at(j));
+                    let (whole, clear) = dom.winding_clear(uv);
+                    let (turns, near) = dom.winding_by(&chains, uv);
+                    assert_eq!(turns, whole);
+                    assert!(near <= clear * (1.0 + 1e-12), "{near} {clear}");
+                }
+            }
+        }
+    }
+}
+
+/// What [`deepest_outside`] finds: the deepest depth read and its instant, a true bound on
+/// the depth over the instants searched, and how many depths it read.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::sweep::solid) struct Outside {
+    pub best: f64,
+    pub at: f64,
+    pub upper: f64,
+    pub reads: usize,
+}
+
+/// A gap of the search over instants: its upper bound, its ends and their depths, ordered by
+/// the bound.
+struct Gap(f64, f64, f64, f64, f64);
+
+impl Ord for Gap {
+    fn cmp(&self, o: &Gap) -> Ordering {
+        self.0.total_cmp(&o.0)
+    }
+}
+
+impl PartialOrd for Gap {
+    fn partial_cmp(&self, o: &Gap) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Eq for Gap {}
+
+impl PartialEq for Gap {
+    fn eq(&self, o: &Gap) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+
+/// The deepest `reach`'s body reaches `p` at the instants of its span outside `windows`, searched by
+/// the method of Piyavskii and Shubert (B. O. Shubert, "A sequential method seeking the global
+/// maximum of a function", SIAM J. Numer. Anal. 9(3), 1972) with `speed` a true bound on how
+/// fast the point moves through the body's frame, so on how fast its depth changes: between
+/// two instants read the depth rises no higher than where lines of that slope from the two
+/// meet. The highest such bound is read next, until the deepest found exceeds `stop.1`, the
+/// bound falls to `stop.0` or below, or neither can happen: the deepest found exceeds
+/// `stop.0` and the bound is no more than `stop.1`. With `settle`, it goes on until the bound
+/// is within `settle` of the deepest found. At most `reads` depths are read, a fail-safe:
+/// the answer then holds its bound as it stands.
+pub(in crate::sweep::solid) fn deepest_outside(
+    reach: &Reach,
+    p: Point3,
+    windows: &[(f64, f64)],
+    speed: f64,
+    stop: (f64, f64),
+    settle: Option<f64>,
+    reads: usize,
+) -> Outside {
+    let mut pieces: Vec<(f64, f64)> = vec![reach.span()];
+    for &(w0, w1) in windows {
+        pieces = pieces
+            .into_iter()
+            .flat_map(|(x, y)| [(x, y.min(w0)), (x.max(w1), y)])
+            .filter(|(x, y)| x <= y)
+            .collect();
+    }
+    let mut out = Outside {
+        best: f64::NEG_INFINITY,
+        at: f64::NAN,
+        upper: f64::NEG_INFINITY,
+        reads: 0,
+    };
+    // Each gap between two instants read: its upper bound, its ends and their depths, the
+    // highest bound first.
+    let mut gaps: std::collections::BinaryHeap<Gap> = std::collections::BinaryHeap::new();
+    let read = |t: f64, out: &mut Outside| {
+        let d = reach.depth_at(p, t);
+        out.reads += 1;
+        if d > out.best {
+            out.best = d;
+            out.at = t;
+        }
+        d
+    };
+    let roof = |x: f64, fx: f64, y: f64, fy: f64| 0.5 * (fx + fy + speed * (y - x));
+    for &(x, y) in &pieces {
+        let fx = read(x, &mut out);
+        if y > x {
+            let fy = read(y, &mut out);
+            gaps.push(Gap(roof(x, fx, y, fy), x, fx, y, fy));
+        }
+    }
+    loop {
+        let top = gaps.peek().map(|g| g.0);
+        out.upper = top.map_or(out.best, |u| u.max(out.best));
+        let done = out.best > stop.1
+            || out.upper <= stop.0
+            || match settle {
+                Some(s) => out.upper - out.best <= s,
+                None => out.best > stop.0 && out.upper <= stop.1,
+            };
+        if top.is_none() || done || out.reads >= reads {
+            break;
+        }
+        let Some(Gap(_, x, fx, y, fy)) = gaps.pop() else {
+            break;
+        };
+        // Where the two lines meet, kept inside the gap.
+        let m = (0.5 * (x + y) + (fy - fx) / (2.0 * speed)).clamp(x, y);
+        if !(m > x && m < y) {
+            // The gap is too short to part: its bound is its higher end.
+            continue;
+        }
+        let fm = read(m, &mut out);
+        gaps.push(Gap(roof(x, fx, m, fm), x, fx, m, fm));
+        gaps.push(Gap(roof(m, fm, y, fy), m, fm, y, fy));
+    }
+    out
+}
+
+// A block two wide slid four along x holds the point (3, 1, 1) a unit deep at τ = 1/2 and as deep
+// as its nearer end face elsewhere, `min(1, 3 − 4τ, 4τ − 1)`: outside the window from 0.4 to 0.6
+// the deepest is 0.6, at the window's two edges, which the search settles on and bounds.
+#[test]
+fn the_deepest_depth_outside_a_window_is_found_and_bounded() {
+    let b = block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "box").unwrap();
+    let motion = Motion::Slide(Vec3::new(4.0, 0.0, 0.0));
+    let reach = Reach::new(&b, &motion, (0.0, 1.0)).unwrap();
+    let p = Point3::new(3.0, 1.0, 1.0);
+    let whole = deepest_outside(
+        &reach,
+        p,
+        &[],
+        4.0,
+        (f64::NEG_INFINITY, 2.0),
+        Some(1e-9),
+        1 << 16,
+    );
+    assert!(
+        (whole.best - 1.0).abs() <= 1e-9 && whole.upper - whole.best <= 1e-9,
+        "{whole:?}"
+    );
+    let o = deepest_outside(
+        &reach,
+        p,
+        &[(0.4, 0.6)],
+        4.0,
+        (f64::NEG_INFINITY, 2.0),
+        Some(1e-9),
+        1 << 16,
+    );
+    assert!((o.best - 0.6).abs() <= 1e-12, "{o:?}");
+    assert!(o.upper >= o.best && o.upper - o.best <= 1e-9, "{o:?}");
+    assert!(
+        (o.at - 0.4).abs() <= 1e-12 || (o.at - 0.6).abs() <= 1e-12,
+        "{o:?}"
+    );
+    // Stopped once past a depth, or once proved short of one.
+    let past = deepest_outside(&reach, p, &[], 4.0, (-1.0, 0.5), None, 1 << 16);
+    assert!(past.best > 0.5);
+    let short = deepest_outside(&reach, p, &[(0.2, 0.8)], 4.0, (0.25, 0.9), None, 1 << 16);
+    assert!(short.upper <= 0.25, "{short:?}");
 }
