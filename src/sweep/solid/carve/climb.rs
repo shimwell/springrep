@@ -12,7 +12,7 @@
 //! from it by a turn about some axis of a vector along `u`, which is square to `u`. So the point
 //! carried out to the world by the top's instant lies on the sheet its face or edge sweeps.
 
-use super::Carve;
+use super::{Carve, Run};
 use crate::{
     math::{Point3, Vec3},
     sweep::solid::trim::{Foot, Part},
@@ -69,6 +69,14 @@ fn hump(w: f64, (f, k): (f64, f64), (g, l): (f64, f64)) -> Option<(f64, f64)> {
     let root = c * c - 3.0 * d * k;
     let x = k / (root.max(0.0).sqrt() - c);
     (root >= 0.0 && x > 0.0 && x < w).then_some((x, f + x * (k + x * (c + x * d))))
+}
+
+/// Whether the depth has a top between two reads `(f, k)` and `(g, l)` of it, each with its slope
+/// where that is told: it has where it rises from the first and either falls to the second or is no
+/// higher there, and the other way about, whatever it does between.
+pub(super) fn turns((f, k): (f64, Option<f64>), (g, l): (f64, Option<f64>)) -> bool {
+    let (rises, falls) = (k.is_some_and(|k| k > 0.0), l.is_some_and(|l| l < 0.0));
+    rises && (falls || g <= f) || falls && f <= g
 }
 
 impl Carve<'_> {
@@ -309,12 +317,17 @@ impl Carve<'_> {
     /// of the bracket the top was found in, and the cubic between the two tells whether it rises
     /// over the tolerance on the way; where it does it is climbed. The other tops are climbed
     /// where they could have risen so far.
+    ///
+    /// The tops are the center's, and `p` may have one where the center has none. So the depth of `p`
+    /// is read too at the instants of `runs` the center's was, but between two where the center's
+    /// reads and the speed leave no room for `p` to come so high, and climbed from a read over the
+    /// tolerance and wherever two of them prove a top between ([`turns`]).
     pub(super) fn stands(
         &self,
         (p, moved): (Point3, f64),
         t: f64,
         (at, part, hollow): (Point3, Part, bool),
-        live: &[Live],
+        (live, runs): (&[Live], &[Run]),
         radius: f64,
     ) -> Option<At> {
         let s = self.speed(p);
@@ -382,6 +395,29 @@ impl Carve<'_> {
                         }
                     }
                     break;
+                }
+            }
+        }
+        for run in runs {
+            let mut last: Option<At> = None;
+            for w in run.reads.windows(2) {
+                let ((x, f), (y, g)) = (w[0], w[1]);
+                if 0.5 * (f + g + s * (y - x)) + moved <= eps {
+                    last = None;
+                    continue;
+                }
+                let e = last.unwrap_or_else(|| self.at(p, x, radius));
+                let h = self.at(p, y, radius);
+                last = Some(h);
+                let over = [e, h].into_iter().find(|m| m.f > eps);
+                // Beside `t` the depth is nothing there and was looked at above.
+                let holds = x <= t && t <= y;
+                if over.is_some() || !holds && turns((e.f, e.slope), (h.f, h.slope)) {
+                    let from = over.unwrap_or(if e.f >= h.f { e } else { h });
+                    let found = self.climb(p, s, from.t, (x, y), (run.a, run.b), radius);
+                    if found.f > eps {
+                        return Some(found);
+                    }
                 }
             }
         }

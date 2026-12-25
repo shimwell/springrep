@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 use super::{
-    Carve, Cells, Fine, Label, Outcome, SHARE,
+    Carve, Cells, Fine, Label, Outcome, Room, SHARE,
     walk::{Followed, Job, Net, Sys},
 };
 use crate::{Error, Result, ctx::Ctx as Run, math::Point3, sweep::Motion, threads, topo::Brep};
@@ -302,22 +302,24 @@ pub(super) fn crewed<T>(
 
 /// Carves `body` moved by `motion` down to cells no larger than `resolution`, the stated resolution:
 /// nothing smaller than it is promised to be told apart. The finest wall cells are in the order of
-/// their places, with `label` of each; `carve` is that carve, for the calling thread's own part.
+/// their places, with `label` of each; `carve` is that carve, for the calling thread's own part. `None`
+/// where a level comes to `most` wall cells or more.
 pub(super) fn carve_labeled(
     run: &Run,
     (body, motion): (&Brep, &Motion),
     carve: &Carve,
-    resolution: f64,
+    (resolution, most): (f64, usize),
     label: &(dyn Fn(&Carve, &Fine, f64) -> Label + Sync),
-) -> Result<(Outcome, Vec<Label>)> {
+) -> Result<Option<(Outcome, Vec<Label>)>> {
     let depth = carve.depth_for(resolution);
+    let room = Room::new(depth, most);
     let mut out = carve.empty(depth);
     let mut cells: Cells = vec![([0, 0, 0], vec![carve.span])];
     let mut level = 0;
-    let most = std::thread::available_parallelism().map_or(1, |n| n.get());
-    while level <= depth && !cells.is_empty() && cells.len() < SHARE * most {
+    let hands = std::thread::available_parallelism().map_or(1, |n| n.get());
+    while level <= depth && !cells.is_empty() && cells.len() < SHARE * hands {
         run.poll()?;
-        cells = carve.descend(cells, level, level + 1, depth, &mut out);
+        cells = carve.descend(cells, level, level + 1, (depth, &room), &mut out);
         level += 1;
     }
     // Each thread takes the next cell none has taken, and carves and labels all within it.
@@ -328,7 +330,16 @@ pub(super) fn carve_labeled(
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(cell) = cells.get(i) else { break };
             let mut part = carve.empty(depth);
-            carve.descend(vec![cell.clone()], level, depth + 1, depth, &mut part);
+            carve.descend(
+                vec![cell.clone()],
+                level,
+                depth + 1,
+                (depth, &room),
+                &mut part,
+            );
+            if room.is_full() {
+                return;
+            }
             let mut labels = Vec::new();
             for f in &part.fine {
                 if run.is_canceled() {
@@ -348,6 +359,9 @@ pub(super) fn carve_labeled(
     // What no thread took, where none could make a carve of its own.
     work(carve);
     run.poll()?;
+    if room.is_full() {
+        return Ok(None);
+    }
     let mut walls: Vec<(Fine, Label)> = (std::mem::take(&mut out.fine).into_iter())
         .map(|f| {
             let own = label(carve, &f, out.radius);
@@ -375,5 +389,5 @@ pub(super) fn carve_labeled(
     out.wall_volume = walls.len() as f64 * volume(depth);
     let labels;
     (out.fine, labels) = walls.into_iter().unzip();
-    Ok((out, labels))
+    Ok(Some((out, labels)))
 }

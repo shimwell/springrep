@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::super::brent;
 use crate::sweep::solid::motion::Motion;
 use crate::{
-    geom::{Curve, FirstForm, Surface},
+    geom::{Curve, FirstForm, NurbsSurface, Surface, spline_piece},
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::bvh::Bvh,
     numeric::jet::{Jet, Jet3, ORDERS},
@@ -46,16 +46,20 @@ fn de_boor(p: usize, u: &[f64], i: usize, t: Jet, mut d: Vec<Weighted>) -> Weigh
     d[p]
 }
 
-/// A spline curve's point at the jet `t`; `None` for a curve that is no spline, or runs round.
+/// A spline curve's point at the jet `t`; `None` for a curve that is no spline.
 pub(super) fn curve_jet(c: &Curve, t: Jet) -> Option<Jet3> {
+    // A closed curve's parameter runs on past its knots.
+    let t = match (c.period(), c.domain()) {
+        (Some(whole), (lo, hi)) if t.value() < lo || t.value() > hi => {
+            t + -whole * ((t.value() - lo) / whole).floor()
+        }
+        _ => t,
+    };
     let run = |p: usize, u: &[f64], n: usize, at: &dyn Fn(usize) -> Weighted| {
         let i = span(p, u, n, t.value());
         de_boor(p, u, i, t, (i - p..=i).map(at).collect())
     };
     let (x, w) = if let Some(c) = c.spline() {
-        if c.is_periodic() {
-            return None;
-        }
         let ctrl = c.control_points();
         run(c.degree(), c.knots(), ctrl.len(), &|k| {
             weighted(ctrl[k], 1.0)
@@ -341,6 +345,115 @@ impl Local {
     }
 }
 
+/// The knots of a spline surface along `u` and along `v` strictly inside `lo` to `hi` at which a part of
+/// its grazing set that is read as a graph of the coordinate `along` over the others ends.
+///
+/// The graph's own derivatives jump wherever it crosses one along that coordinate, askew of the other two,
+/// each where the surface's of one order more does. A fit of cubics comes nearer such a line with the
+/// square of its spans where the graph's second derivatives jump there, and no faster than its spans
+/// where it has a crease, not with their fourth power: so it ends at every such knot where the surface's
+/// third derivatives jump, if `own` says so. Where it is only the `steep` part, it also ends at a knot
+/// of the other parameter where the surface's second do, across which the coordinate the rate is
+/// steepest along may change.
+pub(crate) fn breaks(
+    surface: &NurbsSurface,
+    along: usize,
+    (own, steep): (bool, bool),
+    (lo, hi): (Vec2, Vec2),
+) -> [Vec<f64>; 2] {
+    let of = |k: usize, knots: &[f64], (a, b): (f64, f64)| {
+        let mut inner: Vec<f64> = (knots.iter().copied())
+            .filter(|&t| t > a && t < b)
+            .collect();
+        inner.dedup();
+        inner.retain(|&t| match k == along {
+            true => own && parts(surface, k == 1, t, 3),
+            false => steep && parts(surface, k == 1, t, 2),
+        });
+        inner
+    };
+    let (ku, kv) = surface.knots();
+    [of(0, ku, (lo.x, hi.x)), of(1, kv, (lo.y, hi.y))]
+}
+
+/// Whether a spline surface's derivatives across its knot `t`, along `v` where so told or `u`, jump there
+/// by enough to show, up to those of the order `order`: where the polynomial piece on one side, run on
+/// over the next, departs from that by more than `tol::LINEAR` before its end by what they jump. A knot may
+/// be repeated as often as the degree and the pieces be one surface all the same, as a long thread's are.
+///
+/// The jumps along the lines of the control net bound those on the surface, which are means of them.
+fn parts(surface: &NurbsSurface, along_v: bool, t: f64, order: usize) -> bool {
+    let ((p, q), (ku, kv), (n, m)) = (surface.degrees(), surface.knots(), surface.counts());
+    let (degree, knots) = if along_v { (q, kv) } else { (p, ku) };
+    let many = knots.iter().filter(|&&x| x == t).count();
+    if many + order <= degree {
+        return false;
+    }
+    // The control points that tell the two pieces beside the knot, and their knots.
+    let Some((from, a)) = knots.iter().copied().enumerate().rfind(|k| k.1 < t) else {
+        return false;
+    };
+    let Some(&b) = knots.get(from + many + 1) else {
+        return false;
+    };
+    let (first, last) = (from - degree, from + many);
+    let knots = &knots[first..=last + degree + 1];
+    let wide = (t - a).max(b - t);
+    let own = weighed(surface.control_points(), surface.weights());
+    let lines = if along_v { n } else { m };
+    let off = (0..lines).map(|line| {
+        let net: Vec<[f64; 4]> = (first..=last)
+            .map(|k| {
+                let (p, w) = own(if along_v { line * m + k } else { k * m + line });
+                [p.x * w, p.y * w, p.z * w, w]
+            })
+            .collect();
+        let (_, mut low) = spline_piece(degree, knots, &net, (a, t));
+        let (_, high) = spline_piece(degree, knots, &net, (t, b));
+        low.reverse();
+        // Told from the point at the knot, so that weights that jump by themselves count for nothing.
+        let at = high[0];
+        let from = |h: &[f64; 4]| {
+            let p = |k: usize| (h[k] - at[k] / at[3] * h[3]) / at[3];
+            Vec3::new(p(0), p(1), p(2))
+        };
+        // The terms of a Bezier curve's series about its first end, over the way `x` of its own length:
+        // the control points' differences there, each times the choices of so many of the degree.
+        let terms = |pts: &[[f64; 4]], x: f64| -> Vec<Vec3> {
+            let mut left: Vec<Vec3> = pts.iter().map(from).collect();
+            let mut by = 1.0;
+            (1..=order.min(degree))
+                .map(|k| {
+                    left = left.windows(2).map(|w| w[1] - w[0]).collect();
+                    by *= x * (degree + 1 - k) as f64 / k as f64;
+                    left[0] * by
+                })
+                .collect()
+        };
+        let (l, h) = (terms(&low, -wide / (t - a)), terms(&high, wide / (b - t)));
+        l.iter().zip(&h).map(|(l, h)| (*l - *h).norm()).sum::<f64>()
+    });
+    let off = off.fold(0.0, f64::max);
+    off > tol::LINEAR
+}
+
+/// The knots along `u` and along `v` between which a spline surface is one polynomial piece; none of any
+/// other surface.
+pub(crate) fn knots(surface: &Surface) -> [&[f64]; 2] {
+    match surface {
+        Surface::Extrusion(e) => match (e.curve.spline(), &e.curve) {
+            (Some(c), _) => [c.knots(), &[]],
+            (None, Curve::Nurbs(c)) => [c.knots(), &[]],
+            _ => [&[], &[]],
+        },
+        Surface::Nurbs(s) => {
+            let (ku, kv) = s.knots();
+            [ku, kv]
+        }
+        _ => [&[], &[]],
+    }
+}
+
 /// The height of the body point `b` over a spline face whose outward side `out` tells, and the
 /// outward normal at its foot, the surface's point nearest: exact to the third order for a point
 /// on the surface. The height does not change to the first order with the foot, so the foot's
@@ -420,7 +533,22 @@ pub(crate) fn bent_at_from(
 /// [`height`], the parameters of the foot known.
 pub(crate) fn height_from(surface: &Surface, out: f64, b: Jet3, foot: Vec2) -> Option<(Jet, Jet3)> {
     let s = Local::of(surface, foot)?;
-    let ([uu, uv, vv], det) = foot_slopes(&s, b.value(), s.d1_at(foot.x, foot.y))?;
+    let (u, v) = foot_from(&s, b, foot)?;
+    let (p, n) = s.jet(u, v);
+    let n = n.times(out);
+    Some(((b - p).dot(n), n))
+}
+
+/// The parameters of the point of a spline face nearest the body point `b`, `foot` those of its value,
+/// or near them.
+pub(crate) fn foot_jet(surface: &Surface, b: Jet3, foot: Vec2) -> Option<(Jet, Jet)> {
+    let s = Local::of(surface, foot)?;
+    foot_from(&s, b, foot)
+}
+
+/// [`foot_jet`] on the series `s` about `foot`.
+fn foot_from(s: &Local, b: Jet3, foot: Vec2) -> Option<(Jet, Jet)> {
+    let ([uu, uv, vv], det) = foot_slopes(s, b.value(), s.d1_at(foot.x, foot.y))?;
     let (mut u, mut v) = (Jet::constant(foot.x), Jet::constant(foot.y));
     for _ in 0..ORDERS {
         let (p, a, c) = s.d1(u, v);
@@ -428,23 +556,31 @@ pub(crate) fn height_from(surface: &Surface, out: f64, b: Jet3, foot: Vec2) -> O
         u = u - (f * vv - g * uv) * (1.0 / det);
         v = v - (g * uu - f * uv) * (1.0 / det);
     }
-    let (p, n) = s.jet(u, v);
-    let n = n.times(out);
-    Some(((b - p).dot(n), n))
+    Some((u, v))
 }
 
-/// A part of a spline face's grazing curves over the motion, read as one of the face's parameters,
-/// `along` (0 for `u`, 1 for `v`), over the other and the instant: boxes of `(u, v, τ)`, touching,
-/// in each of which the face's rate is proved monotone along `along`, rising in all or falling in
-/// all, and outside of which, on the face, there are only other parts.
+/// A part of a spline face's grazing curves over the motion, read as one of the three coordinates
+/// `(u, v, τ)`, `along` (0, 1 or 2), over the other two: boxes of the three, touching, in each of which
+/// the face's rate is proved monotone along `along`, rising in all or falling in all, and outside of
+/// which, on the face, there are only other parts.
 #[derive(Debug)]
 pub(crate) struct Boxes {
     pub along: usize,
     pub rising: bool,
+    /// Those the part is made of, then those beside them.
     pub boxes: Vec<([f64; 3], [f64; 3])>,
+    /// How many of them it is made of.
+    own: usize,
     /// The face's parameters and the motion's instants, which the boxes were sought over.
     pub lo: [f64; 3],
     pub hi: [f64; 3],
+    /// Whether the part is only where the rate is steepest along `along` alone ([`Boxes::leaning`]).
+    pub steep: bool,
+    /// What each of the rate's slopes is taken times for that: the sides of the face's prism.
+    share: [f64; 3],
+    /// Along `u` and along `v`, the knots of the face at which the part ends below and above, where another
+    /// goes on: its surface is the face's between them, and runs on past them as that does.
+    knots: [[Option<f64>; 2]; 2],
     /// Over the boxes, in their order.
     tree: Bvh,
 }
@@ -460,15 +596,25 @@ fn tree_of(boxes: &Spans) -> Bvh {
     Bvh::of_boxes(boxes.collect())
 }
 
+/// How steeply a face's rate rises along each of `(u, v, τ)` at a grazing point, for one part of its
+/// grazing set: its slopes there, each times its share, as a vector of length one, turned so that it
+/// rises along the part's own; and the slopes of the three.
+type Leaning = [(f64, [f64; 3]); 3];
+
 impl Boxes {
-    /// `boxes`, sought over `lo` to `hi`, parted into those that touch.
+    /// `boxes`, sought over `lo` to `hi`, parted into those that touch; and with each part, of the boxes
+    /// `beside`, where the rate is as monotone but which belong to no part, those that touch it, so that
+    /// it goes on a little past its own.
     pub(crate) fn parted(
         along: usize,
         rising: bool,
-        boxes: Spans,
+        (boxes, beside): (Spans, Spans),
         (lo, hi): ([f64; 3], [f64; 3]),
+        (steep, share): (bool, [f64; 3]),
+        knots: [[Option<f64>; 2]; 2],
     ) -> Vec<Arc<Boxes>> {
         let tree = tree_of(&boxes);
+        let around = tree_of(&beside);
         let mut left = vec![true; boxes.len()];
         let mut out = Vec::new();
         for first in (0..boxes.len()).rev() {
@@ -476,58 +622,107 @@ impl Boxes {
                 continue;
             }
             let mut own = vec![first];
+            let mut past = Vec::new();
             let mut k = 0;
             while k < own.len() {
                 let mut near = Vec::new();
                 tree.query(&tree.boxes()[own[k]], &mut near);
                 near.sort_unstable();
                 own.extend(near.into_iter().filter(|&b| std::mem::take(&mut left[b])));
+                around.query(&tree.boxes()[own[k]], &mut past);
                 k += 1;
             }
-            let boxes: Spans = own.into_iter().map(|b| boxes[b]).collect();
+            past.sort_unstable();
+            past.dedup();
+            let count = own.len();
+            let mut boxes: Spans = own.into_iter().map(|b| boxes[b]).collect();
+            boxes.extend(past.into_iter().map(|b| beside[b]));
             out.push(Arc::new(Boxes {
                 along,
                 rising,
                 tree: tree_of(&boxes),
                 boxes,
+                own: count,
                 lo,
                 hi,
+                steep,
+                share,
+                knots,
             }));
         }
         out
     }
 
-    fn uv<T>(&self, y: T, x: T) -> (T, T) {
-        if self.along == 0 { (y, x) } else { (x, y) }
+    /// Which coordinates a sheet's two parameters are: the instant first, where it is one of them.
+    pub(crate) fn others(&self) -> [usize; 2] {
+        [[2, 1], [2, 0], [0, 1]][self.along]
     }
 
-    /// Whether `uv`'s parameter solved for is one of the face's.
-    pub(crate) fn reaches(&self, uv: Vec2) -> bool {
-        let y = if self.along == 0 { uv.x } else { uv.y };
-        (self.lo[self.along]..=self.hi[self.along]).contains(&y)
+    /// The coordinates `(u, v, τ)` with `y` the one solved for and `q` the other two.
+    pub(crate) fn at<T: Copy>(&self, y: T, q: [T; 2]) -> [T; 3] {
+        let [a, b] = q;
+        match self.along {
+            0 => [y, b, a],
+            1 => [b, y, a],
+            _ => [a, b, y],
+        }
     }
 
-    /// `uv` with `x` for the parameter not solved for.
-    pub(crate) fn beside(&self, uv: Vec2, x: f64) -> Vec2 {
-        let y = if self.along == 0 { uv.x } else { uv.y };
-        let (u, v) = self.uv(y, x);
-        Vec2::new(u, v)
+    /// A sheet's parameters at the face's `uv` at the instant `tau`.
+    pub(crate) fn place(&self, uv: Vec2, tau: f64) -> Vec2 {
+        let [a, b] = self.others().map(|k| [uv.x, uv.y, tau][k]);
+        Vec2::new(a, b)
     }
 
-    /// The parameter solved for at the instant `q.x` and the other parameter `q.y`: the zero of
-    /// the rate in a box that holds them. Past the face's own border, or the motion's ends, the
-    /// curve goes on as the surface's polynomial does: Newton's method follows it from the nearest
-    /// point of the border the boxes give, its rate's slope keeping its sense. `None` where no box
-    /// holds a zero there, where two hold different ones, or where the curve is not followed.
+    /// Whether the coordinate solved for, of the coordinates `at`, is one of the face's or the motion's.
+    pub(crate) fn reaches(&self, at: [f64; 3]) -> bool {
+        (self.lo[self.along]..=self.hi[self.along]).contains(&at[self.along])
+    }
+
+    /// The rate and its slope along `along` at the coordinates `at`; past the face's own parameters as
+    /// its surface's polynomials go on.
+    fn slope(&self, surface: &Surface, motion: &Motion, at: [f64; 3]) -> Option<(f64, f64)> {
+        let [u, v, tau] = at;
+        let on = |k: usize| {
+            if k == self.along {
+                Jet::var(0, at[k])
+            } else {
+                Jet::constant(at[k])
+            }
+        };
+        let (p, n) = Local::of(surface, Vec2::new(u, v))?.jet(on(0), on(1));
+        let (omega, vel) = if self.along == 2 {
+            motion.body_twist_jet(on(2))?
+        } else {
+            let tw = motion.body_twist(tau);
+            (Jet3::constant(tw.omega), Jet3::constant(tw.v))
+        };
+        let f = n.dot(omega.cross(p) + vel);
+        Some((f.value(), f.grad()[0]))
+    }
+
+    /// The coordinate solved for at the other two, `q`: the zero of the rate in a box that holds them.
+    /// Past the face's own border, or the motion's ends, the curve goes on as the surface's polynomial
+    /// does: Newton's method follows it from the nearest point of the border the boxes give, its rate's
+    /// slope keeping its sense. `None` where no box holds a zero there, where two hold different ones,
+    /// or where the curve is not followed.
     fn solve(&self, surface: &Surface, motion: &Motion, q: Vec2) -> Option<f64> {
-        let other = 1 - self.along;
+        let [a, b] = self.others();
         let at = Vec2::new(
-            q.x.clamp(self.lo[2], self.hi[2]),
-            q.y.clamp(self.lo[other], self.hi[other]),
+            q.x.clamp(self.lo[a], self.hi[a]),
+            q.y.clamp(self.lo[b], self.hi[b]),
         );
-        let tw = motion.body_twist(at.x);
+        // At the instant of `q`, where it is not the instant that is solved for.
+        let tw = motion.body_twist(if self.along == 2 { self.lo[2] } else { at.x });
         let rate = |y: f64| {
-            let (u, v) = self.uv(y, at.y);
+            let [u, v, tau] = self.at(y, [at.x, at.y]);
+            let own;
+            let tw = if self.along == 2 {
+                own = motion.body_twist(tau);
+                &own
+            } else {
+                &tw
+            };
             surface.normal(u, v).dot(tw.at(surface.eval(u, v)))
         };
         let sense = if self.rising { 1.0 } else { -1.0 };
@@ -535,10 +730,7 @@ impl Boxes {
         // Where no box holds a zero the curve may have left the face across `along`'s own border.
         let mut past: Option<(f64, f64)> = None;
         // Those over `at`, in their order.
-        let line = |end: f64| {
-            let (u, v) = self.uv(end, at.y);
-            Point3::new(u, v, at.x)
-        };
+        let line = |end: f64| Point3::from_array(self.at(end, [at.x, at.y]));
         let mut over = Vec::new();
         self.tree.query(
             &Aabb {
@@ -548,7 +740,12 @@ impl Boxes {
             &mut over,
         );
         over.sort_unstable();
-        for (lo, hi) in over.into_iter().map(|k| &self.boxes[k]) {
+        for k in over {
+            // What lies beside the part may be another's too.
+            if k >= self.own && found.is_some() {
+                break;
+            }
+            let (lo, hi) = &self.boxes[k];
             let (a, b) = (lo[self.along], hi[self.along]);
             let (fa, fb) = (rate(a) * sense, rate(b) * sense);
             if fa <= 0.0 && fb >= 0.0 {
@@ -582,16 +779,10 @@ impl Boxes {
         }
         let inside = found.is_some();
         let mut y = found.or(past.map(|p| p.0))?;
-        let tw = motion.body_twist(q.x);
         let mut last = f64::INFINITY;
         loop {
-            let (u, v) = self.uv(y, q.y);
-            let (ju, jv) = self.uv(Jet::var(0, y), Jet::constant(q.y));
-            let (p, n) = Local::of(surface, Vec2::new(u, v))?.jet(ju, jv);
-            let k = Jet3::constant;
-            let f = n.dot(k(tw.omega).cross(p) + k(tw.v));
-            let slope = f.grad()[0];
-            let step = f.value() / slope;
+            let (f, slope) = self.slope(surface, motion, self.at(y, [q.x, q.y]))?;
+            let step = f / slope;
             if !(slope * sense > 0.0 && step.is_finite()) {
                 return None;
             }
@@ -603,38 +794,157 @@ impl Boxes {
             y -= step;
         }
         // On the face the boxes hold every zero: one found there outside them is another's. Both
-        // the last step and the border are read as places on the surface.
-        let (u, v) = self.uv(y, q.y);
-        let (_, du, dv) = surface.d1(u, v);
-        let round = tol::param(self.uv(du, dv).0.norm());
+        // the last step and the border are read as places on the surface, or on its way.
+        let [u, v, tau] = self.at(y, [q.x, q.y]);
+        let (p, du, dv) = surface.d1(u, v);
+        let long = match self.along {
+            0 => du.norm(),
+            1 => dv.norm(),
+            _ => motion.body_twist(tau).at(p).norm(),
+        };
+        let round = tol::param(long);
         let held = y > self.lo[self.along] + round && y < self.hi[self.along] - round;
         (last <= round && (inside || at != q || !held)).then_some(y)
     }
 
-    /// The face's parameters at `q`, as jets in its two coordinates, under the body twist jets
-    /// `tw` there.
-    pub(super) fn uv_jet(
-        &self,
-        surface: &Surface,
-        motion: &Motion,
-        tw: (Jet3, Jet3),
-        q: Vec2,
-    ) -> Option<(Jet, Jet)> {
+    /// The coordinates `(u, v, τ)` at `q`, as jets in its two.
+    pub(super) fn jet(&self, surface: &Surface, motion: &Motion, q: Vec2) -> Option<[Jet; 3]> {
         let y0 = self.solve(surface, motion, q)?;
-        let (u0, v0) = self.uv(y0, q.y);
+        let [u0, v0, _] = self.at(y0, [q.x, q.y]);
         let s = Local::of(surface, Vec2::new(u0, v0))?;
-        let x = Jet::var(1, q.y);
-        let rate = |y: Jet| {
-            let (u, v) = self.uv(y, x);
-            let (p, n) = s.jet(u, v);
-            n.dot(tw.0.cross(p) + tw.1)
+        let own = [Jet::var(0, q.x), Jet::var(1, q.y)];
+        // The velocity does not change with a parameter solved for.
+        let tw = match self.along {
+            2 => None,
+            _ => Some(motion.body_twist_jet(own[0])?),
         };
-        let slope = rate(Jet::var(2, y0)).grad()[2];
+        let rate = |y: Jet| {
+            let [u, v, tau] = self.at(y, own);
+            let (omega, vel) = match tw {
+                Some(tw) => tw,
+                None => motion.body_twist_jet(tau)?,
+            };
+            let (p, n) = s.jet(u, v);
+            Some(n.dot(omega.cross(p) + vel))
+        };
+        let slope = rate(Jet::var(2, y0))?.grad()[2];
         if slope == 0.0 || !slope.is_finite() {
             return None;
         }
-        let step = |y: Jet, _| y - rate(y) * (1.0 / slope);
-        Some(self.uv((0..ORDERS).fold(Jet::constant(y0), step), x))
+        let mut y = Jet::constant(y0);
+        for _ in 0..ORDERS {
+            y = y - rate(y)? * (1.0 / slope);
+        }
+        Some(self.at(y, own))
+    }
+
+    /// See [`Leaning`]: at the coordinates `at` of a point of the face, with the shares given.
+    fn leaning(
+        &self,
+        surface: &Surface,
+        motion: &Motion,
+        share: [f64; 3],
+        at: [f64; 3],
+    ) -> Option<Leaning> {
+        let (p, n) = Local::of(surface, Vec2::new(at[0], at[1]))?
+            .jet(Jet::var(0, at[0]), Jet::var(1, at[1]));
+        let (omega, vel) = motion.body_twist_jet(Jet::var(2, at[2]))?;
+        let f = n.dot(omega.cross(p) + vel);
+        let sense = if self.rising { 1.0 } else { -1.0 };
+        let [a, b, c] = [0, 1, 2].map(|k| f.diff(k) * (share[k] * sense));
+        let over = (a * a + b * b + c * c).sqrt().recip();
+        let out = [a, b, c].map(|x| x * over).map(|x| (x.value(), x.grad()));
+        out.iter().all(|x| x.0.is_finite()).then_some(out)
+    }
+
+    /// The sides of the part of the grazing set that this is, where the rate is steepest along `along`
+    /// alone: the rate's slope along another coordinate, the first or the second of [`Boxes::others`],
+    /// there comes to as much as that along its own, with its sign (`true`) or against it. Those told by
+    /// two or three are knots along `u` or `v`, below or above (`true`).
+    const SIDES: [(usize, bool); 4] = [(0, false), (0, true), (1, false), (1, true)];
+
+    /// Those of its sides told as this part's: of two parts that share a side the one along the
+    /// lesser coordinate has it, or at a knot the one below.
+    pub(crate) fn own_sides(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.sides().filter(|&(by, more)| match by {
+            0 | 1 => self.along < self.others()[by],
+            _ => more,
+        })
+    }
+
+    /// All its sides; none where it is not parted so.
+    pub(crate) fn sides(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let knots = (0..2).flat_map(move |k| {
+            [false, true].map(|more| self.knots[k][usize::from(more)].map(|_| (2 + k, more)))
+        });
+        (Self::SIDES.into_iter().filter(|_| self.steep)).chain(knots.flatten())
+    }
+
+    /// What is nothing on the side `(by, more)`, greater than nothing on the part's side of it where not
+    /// `more` and less where so, at the coordinates `at` of a point of the face; and its slopes along them.
+    ///
+    /// The two slopes are each divided by the length of all three, so that it is smooth wherever the
+    /// grazing set is, and tells the way across a side as an angle does.
+    pub(crate) fn side(
+        &self,
+        surface: &Surface,
+        motion: &Motion,
+        at: [f64; 3],
+        (by, more): (usize, bool),
+    ) -> Option<(f64, [f64; 3])> {
+        let share = self.share;
+        if by > 1 {
+            let k = by - 2;
+            let mut slopes = [0.0; 3];
+            slopes[k] = 1.0 / share[k];
+            let t = self.knots[k][usize::from(more)]?;
+            return Some(((at[k] - t) / share[k], slopes));
+        }
+        let e = self.leaning(surface, motion, share, at)?;
+        let (own, other) = (e[self.along], e[self.others()[by]]);
+        let way = if more { -1.0 } else { 1.0 };
+        let slopes = std::array::from_fn(|k| other.1[k] + way * own.1[k]);
+        Some((other.0 + way * own.0, slopes))
+    }
+
+    /// How far past the knots the part ends at the coordinates `at` lie, as a share of the face's own
+    /// parameters, zero between them; those along `u` or `v` left out where `but` names them.
+    pub(crate) fn past_knots(&self, at: [f64; 3], but: Option<usize>) -> f64 {
+        let share = self.share;
+        (0..2)
+            .filter(|&k| but != Some(2 + k))
+            .flat_map(|k| {
+                let [lo, hi] = self.knots[k];
+                let below = lo.map_or(0.0, |t| t - at[k]);
+                [below, hi.map_or(0.0, |t| at[k] - t)].map(|x| x / share[k])
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// How far past the part's sides the coordinates `at` of a grazing point of the face lie, in what
+    /// [`Boxes::side`] tells, zero inside; those of the one other coordinate left out where `but` names
+    /// it. Zero where it is not parted so.
+    pub(crate) fn past(
+        &self,
+        surface: &Surface,
+        motion: &Motion,
+        at: [f64; 3],
+        but: Option<usize>,
+    ) -> Option<f64> {
+        if !self.steep {
+            return Some(self.past_knots(at, but));
+        }
+        let share = self.share;
+        let e = self.leaning(surface, motion, share, at)?;
+        let own = e[self.along].0;
+        let others = self.others();
+        let asked = (0..2).filter(|&k| but != Some(k));
+        // Where the rate runs the other way along `along` it is another part's.
+        Some(
+            asked
+                .map(|k| e[others[k]].0.abs() - own)
+                .fold((-own).max(self.past_knots(at, but)), f64::max),
+        )
     }
 }
 

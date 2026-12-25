@@ -1599,6 +1599,38 @@ impl NurbsSurface {
         })
     }
 
+    /// The part of the surface over `u` and `v` between two of its parameters each way, as a surface of its
+    /// own with the same parameters.
+    pub(crate) fn segment(&self, u: (f64, f64), v: (f64, f64)) -> Result<NurbsSurface> {
+        let ((p, q), (ku, kv), (n, m)) = (self.degrees(), self.knots(), self.counts());
+        let weight = |k: usize| self.weights().map_or(1.0, |w| w[k]);
+        let net: Vec<[f64; 4]> = (self.control_points().iter().enumerate())
+            .map(|(k, c)| {
+                let w = weight(k);
+                [c.x * w, c.y * w, c.z * w, w]
+            })
+            .collect();
+        let rows: Vec<_> = net.chunks(m).map(|row| piece(q, kv, row, v)).collect();
+        let columns: Vec<_> = (0..rows[0].1.len())
+            .map(|j| {
+                let column: Vec<[f64; 4]> = rows.iter().map(|r| r.1[j]).collect();
+                piece(p, ku, &column, u)
+            })
+            .collect();
+        debug_assert_eq!(rows.len(), n);
+        let counts = (columns[0].1.len(), columns.len());
+        let each = || (0..counts.0).flat_map(|i| columns.iter().map(move |c| c.1[i]));
+        NurbsSurface::new(
+            (p, q),
+            (columns[0].0.clone(), rows[0].0.clone()),
+            counts,
+            each()
+                .map(|h| Point3::new(h[0], h[1], h[2]) * (1.0 / h[3]))
+                .collect(),
+            self.weights().map(|_| each().map(|h| h[3]).collect()),
+        )
+    }
+
     pub fn degrees(&self) -> (usize, usize) {
         (self.bu.degree, self.bv.degree)
     }

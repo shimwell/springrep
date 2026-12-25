@@ -166,16 +166,22 @@ pub(in crate::sweep::solid) fn apart(motion: &Motion, s: &Surface, reach: f64) -
 }
 
 /// How many points a function of `τ` made as [`apart`] says is read at, a sum of `more` products of
-/// no more than `of` such sines, cosines and their like each.
-fn points(motion: &Motion, of: f64, more: f64) -> usize {
+/// no more than `of` such sines, cosines and their like each. A path translated takes part as a turn by
+/// its [`Motion::turns`] does: with `|f⁽ᵏ⁾| ≤ F·wᵏ` on `[0, 1]`, Taylor's series bounds `f` by
+/// `F·e^(w·b)` at every `τ` no farther than `b` from it, as all in the ellipse are. `None` where no
+/// such rate is known of one.
+fn points(motion: &Motion, of: f64, more: f64) -> Option<usize> {
+    let turns = Some(motion.turns()).filter(|t| t.is_finite())?;
     // Any `ρ` over one is right: it says only how many points are read.
     let rho = 4.0f64;
-    let bound = (0.25 * of * motion.turns() * (rho - rho.recip())).exp() * (3.0 + 2.0 * rho) * more;
-    ((4.0 * bound / ((rho - 1.0) * STILL)).log(rho).ceil() + 1.0) as usize
+    let bound = (0.25 * of * turns * (rho - rho.recip())).exp() * (3.0 + 2.0 * rho) * more;
+    Some(((4.0 * bound / ((rho - 1.0) * STILL)).log(rho).ceil() + 1.0) as usize)
 }
 
-/// Whether what `none` tells is so at each of `n` points of Chebyshev's on `[0, 1]`.
-fn nothing_at(n: usize, none: impl Fn(f64) -> bool) -> bool {
+/// Whether what `none` tells is so at each of `n` points of Chebyshev's on `[0, 1]`: not told
+/// without a number of them.
+fn nothing_at(n: Option<usize>, none: impl Fn(f64) -> bool) -> bool {
+    let Some(n) = n else { return false };
     let mut angles = (0..n).map(|k| std::f64::consts::PI * (k as f64 + 0.5) / n as f64);
     angles.all(|a| none(0.5 * (1.0 + a.cos())))
 }

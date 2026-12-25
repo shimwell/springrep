@@ -11,7 +11,7 @@ pub(super) use charmap::{ClosedForm, closed_uv, surface_jet};
 mod cusp;
 mod edges;
 mod exact;
-pub(super) use exact::all_sheets;
+pub(super) use exact::{all_sheets, parted_sheets};
 mod faces;
 mod fins;
 pub(in crate::sweep::solid) mod fit;
@@ -910,6 +910,53 @@ impl<'a> Ctx<'a> {
         whole: Span,
         start: Option<&Cut>,
     ) -> Result<Ctx<'a>> {
+        let mut ctx = Ctx::uncut(body, motion, whole);
+        let span = whole.at;
+        for f in &mut ctx.faces {
+            if !f.still {
+                f.graph = graph_of(run, &f.surface, (f.dom.lo, f.dom.hi), motion, span)?;
+            }
+        }
+        let cut0 = match start {
+            None => end_cut(body, motion, span, &ctx.faces, true)?,
+            Some(cut) => {
+                let mut cut = cut.clone();
+                for part in &mut cut.parts {
+                    let f = &ctx.faces[part.face];
+                    if f.still {
+                        part.front = false;
+                    } else if held(body, motion, ctx.size, f.id, span.0) {
+                        part.front = !part.front;
+                    }
+                }
+                cut
+            }
+        };
+        let cut1 = end_cut(body, motion, span, &ctx.faces, false)?;
+        let (pose0, pose1) = (motion.rate(span.0).0, motion.rate(span.1).0);
+        let n0 = cut0.pool.len();
+        let np0 = cut0.pieces.len();
+        ctx.pool = cut0.pool.iter().map(|&p| pose0.point(p)).collect();
+        ctx.pool.extend(cut1.pool.iter().map(|&p| pose1.point(p)));
+        for (c, t, shift) in [(&cut0, &pose0, 0), (&cut1, &pose1, n0)] {
+            for pg in &c.pieces {
+                ctx.pieces.push(PieceGeom {
+                    curve: pg.curve.as_ref().map(|k| Rc::new(k.transformed(t))),
+                    range: pg.range,
+                    v0: pg.v0 + shift,
+                    v1: pg.v1 + shift,
+                    tol: pg.tol,
+                });
+            }
+        }
+        debug_assert_eq!(ctx.pieces.len(), np0 + cut1.pieces.len());
+        (ctx.cut0, ctx.cut1) = (cut0, cut1);
+        Ok(ctx)
+    }
+
+    /// The body's faces and edges and the motion over `whole`, before the body is cut at its ends and
+    /// before any face's funnel is sought: all that its exact sheets ask for.
+    fn uncut(body: &'a Brep, motion: &'a Motion, whole: Span) -> Ctx<'a> {
         let span = whole.at;
         let size = measure::bbox(body).diagonal();
         let mut faces = Vec::new();
@@ -925,18 +972,13 @@ impl<'a> Ctx<'a> {
                     .all(|(p, nn)| nn.dot(tw.at(*p)).abs() <= 1e-9 * speed.max(1e-300))
             });
             let dom = face_domain(body, f);
-            let graph = if still {
-                None
-            } else {
-                graph_of(run, &face.surface, (dom.lo, dom.hi), motion, span)?
-            };
             faces.push(Face {
                 id: f,
                 surface: face.surface.clone(),
                 out: if face.reversed { -1.0 } else { 1.0 },
                 dom,
                 still,
-                graph,
+                graph: None,
             });
         }
         let index: HashMap<FaceId, usize> =
@@ -967,41 +1009,7 @@ impl<'a> Ctx<'a> {
                 sides: sides.remove(&e).unwrap_or_default(),
             });
         }
-        let cut0 = match start {
-            None => end_cut(body, motion, span, &faces, true)?,
-            Some(cut) => {
-                let mut cut = cut.clone();
-                for part in &mut cut.parts {
-                    let f = &faces[part.face];
-                    if f.still {
-                        part.front = false;
-                    } else if held(body, motion, size, f.id, span.0) {
-                        part.front = !part.front;
-                    }
-                }
-                cut
-            }
-        };
-        let cut1 = end_cut(body, motion, span, &faces, false)?;
-        let (pose0, pose1) = (motion.rate(span.0).0, motion.rate(span.1).0);
-        let n0 = cut0.pool.len();
-        let np0 = cut0.pieces.len();
-        let mut pool: Vec<Point3> = cut0.pool.iter().map(|&p| pose0.point(p)).collect();
-        pool.extend(cut1.pool.iter().map(|&p| pose1.point(p)));
-        let mut pieces = Vec::new();
-        for (c, t, shift) in [(&cut0, &pose0, 0), (&cut1, &pose1, n0)] {
-            for pg in &c.pieces {
-                pieces.push(PieceGeom {
-                    curve: pg.curve.as_ref().map(|k| Rc::new(k.transformed(t))),
-                    range: pg.range,
-                    v0: pg.v0 + shift,
-                    v1: pg.v1 + shift,
-                    tol: pg.tol,
-                });
-            }
-        }
-        debug_assert_eq!(pieces.len(), np0 + cut1.pieces.len());
-        Ok(Ctx {
+        Ctx {
             body,
             motion,
             span,
@@ -1009,10 +1017,10 @@ impl<'a> Ctx<'a> {
             size,
             faces,
             edges,
-            cut0,
-            cut1,
-            pool,
-            pieces,
+            cut0: Cut::default(),
+            cut1: Cut::default(),
+            pool: Vec::new(),
+            pieces: Vec::new(),
             events: HashMap::default(),
             paths: HashMap::default(),
             grazes: Vec::new(),
@@ -1022,7 +1030,7 @@ impl<'a> Ctx<'a> {
             subs: HashMap::default(),
             dropped: Default::default(),
             chords: Vec::new(),
-        })
+        }
     }
 
     fn pose(&self, tau: f64) -> Transform {

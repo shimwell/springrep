@@ -126,7 +126,8 @@ setting! {
 setting! {
     /// What to do where the ball cannot ride a rim or shrink to it.
     Fallback {
-        /// Run on at full radius and cut the round by the faces it meets.
+        /// Run on at full radius and cut the round by the faces it meets. A fillet of one radius
+        /// that would run on so past a rim its ball can ride is [`Error::Unsupported`].
         #[default]
         Cut,
         /// Refuse the input: a round that would be made run on and cut, its ball having a rim

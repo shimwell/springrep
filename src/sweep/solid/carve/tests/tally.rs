@@ -1,7 +1,7 @@
-//! Carves on one thread or dealt round by hand, from the body's mesh or along a glide, and what
+//! Carves on one thread or dealt round by hand, from the body's mesh, and what
 //! their labels add up to: what the tests and the measures read of a carve.
 
-use super::super::{Carve, Cells, Fine, Glide, Kind, Label, Outcome, Run, SHARE, WallPoint};
+use super::super::{Carve, Cells, Fine, Kind, Label, Outcome, Room, Run, SHARE, WallPoint};
 use super::groups::Groups;
 use crate::{
     hash::HashMap,
@@ -89,21 +89,7 @@ impl<'a> Carve<'a> {
     /// form exists: outside a convex body or a prism the closed form is only a bound on the
     /// distance, the mesh's is the distance itself near the faces.
     pub(super) fn meshed(body: &'a Brep, motion: &'a Motion) -> Option<Carve<'a>> {
-        Self::with(body, motion, Shape::Meshed(Box::new(Body::of(body)?)), None)
-    }
-
-    /// [`Carve::meshed`], the body slid along `glide` after `motion` places it.
-    pub(super) fn meshed_gliding(
-        body: &'a Brep,
-        motion: &'a Motion,
-        glide: Glide,
-    ) -> Option<Carve<'a>> {
-        Self::with(
-            body,
-            motion,
-            Shape::Meshed(Box::new(Body::of(body)?)),
-            Some(glide),
-        )
+        Self::with(body, motion, Shape::Meshed(Box::new(Body::of(body)?)))
     }
 
     /// How deep the body as drawn holds `q`, a point in its own frame: no read counted.
@@ -117,7 +103,13 @@ impl<'a> Carve<'a> {
         let depth = self.depth_for(resolution);
         let mut out = self.empty(depth);
         let cells = vec![([0, 0, 0], vec![self.span])];
-        self.descend(cells, 0, depth + 1, depth, &mut out);
+        self.descend(
+            cells,
+            0,
+            depth + 1,
+            (depth, &Room::new(depth, usize::MAX)),
+            &mut out,
+        );
         out
     }
 
@@ -286,11 +278,12 @@ pub(super) fn carve_parallel<'b>(
     let threads = threads.max(1);
     let first = make();
     let depth = first.depth_for(resolution);
+    let room = Room::new(depth, usize::MAX);
     let mut out = first.empty(depth);
     let mut cells: Cells = vec![([0, 0, 0], vec![first.span])];
     let mut level = 0;
     while level <= depth && cells.len() < SHARE * threads {
-        cells = first.descend(cells, level, level + 1, depth, &mut out);
+        cells = first.descend(cells, level, level + 1, (depth, &room), &mut out);
         level += 1;
     }
     let mut shares: Vec<Cells> = vec![Vec::new(); threads];
@@ -300,7 +293,13 @@ pub(super) fn carve_parallel<'b>(
     let parts = threads::map(threads, threads, |k| {
         let carve = make();
         let mut part = carve.empty(depth);
-        carve.descend(shares[k].clone(), level, depth + 1, depth, &mut part);
+        carve.descend(
+            shares[k].clone(),
+            level,
+            depth + 1,
+            (depth, &room),
+            &mut part,
+        );
         (part, carve.reads())
     });
     let mut carve_reads = first.reads();

@@ -103,7 +103,9 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId},
+    topo::{
+        Brep, CoedgeId, CoedgeSpec, Edge, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1531,7 +1533,8 @@ fn blend_selected(
         let bare = crate::edit::twins::delete_faces(ctx, body, &gone)?;
         let again = pick(&bare, pairs, skip, false)?;
         let out = redo(ctx, &make(&bare, again)?, body, &earlier)?;
-        return none_left_sharp(body, &picked, out);
+        let out = none_left_sharp(body, &picked, out)?;
+        return none_past_a_rim(body, &picked, (kind, feature), out);
     }
     let made = if sense.values().any(|s| s[0] && s[1]) {
         let concave: Vec<Picked> = picked
@@ -1615,7 +1618,8 @@ fn blend_selected(
         Err(too_big(body, &picked, kind, e))
     })?;
     // A wall that trims a piece at its end can meet it again along the picked edge.
-    none_left_sharp(body, &picked, out)
+    let out = none_left_sharp(body, &picked, out)?;
+    none_past_a_rim(body, &picked, (kind, feature), out)
 }
 
 /// A fillet's refusal `e` as what it is where the ball is too big for a face it must roll on
@@ -1756,6 +1760,130 @@ fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
         p.y,
         p.z
     )))
+}
+
+/// `out`, unless a round of it runs straight on past a rim its ball would ride. There the round
+/// touches the surface of a face where `body` has none, past the face's rim, and ends on a side of
+/// its own tool, a face with no name. Where all of the rim in the ball's reach turns more tightly
+/// than the ball, no ball rides it, and the round is left to run on past it ([`Fallback::Cut`]).
+fn none_past_a_rim(
+    body: &Brep,
+    picked: &[Picked],
+    (kind, feature): (Kind, &str),
+    out: Brep,
+) -> Result<Brep> {
+    const SAMPLES: usize = 16;
+    /// The most a fitted round's normal strays from its face's along their contact, as a sine, and
+    /// so its ball's centre, in radii.
+    const STRAY: f64 = 1e-4;
+    let Kind::Fillet { radius } = kind else {
+        return Ok(out);
+    };
+    let unnamed = |f: FaceId| out.face(f).names.is_empty();
+    if !out.face_ids().any(unnamed) {
+        return Ok(out);
+    }
+    let off = |f: FaceId, p: Point3| {
+        let uv = crate::measure::face_params(body, f, p);
+        body.face(f).surface.eval(uv.x, uv.y).dist(p)
+    };
+    for pk in picked {
+        let rims = rims_beside(body, pk);
+        let concave = run::convex(body, pk.coedges[0]) == Some(false);
+        let round = |f: FaceId| {
+            let names = &out.face(f).names;
+            pk.pairs
+                .iter()
+                .any(|&p| names.contains(&kind.face_name(feature, p)))
+        };
+        for id in out.edge_ids() {
+            let edge = out.edge(id);
+            let (Some(curve), &[a, b]) = (&edge.curve, out.edge_uses(id)) else {
+                continue;
+            };
+            let (a, b) = (out.coedge_face(a), out.coedge_face(b));
+            let f = if round(a) && unnamed(b) {
+                a
+            } else if round(b) && unnamed(a) {
+                b
+            } else {
+                continue;
+            };
+            for i in 1..SAMPLES {
+                let t = edge.range.0 + (edge.range.1 - edge.range.0) * i as f64 / SAMPLES as f64;
+                let q = curve.eval(t);
+                let n = outward(&out, f, q);
+                let touches = |own: FaceId| {
+                    let m = outward(body, own, q);
+                    let centre = q + m * if concave { radius } else { -radius };
+                    off(own, q) <= tol::LINEAR
+                        && m.dot(n) > 0.0
+                        && m.cross(n).norm() <= STRAY
+                        && pk
+                            .faces
+                            .iter()
+                            .all(|&g| g == own || (off(g, centre) - radius).abs() <= STRAY * radius)
+                };
+                let nearest = rims
+                    .iter()
+                    .filter(|(own, _)| touches(*own))
+                    .filter_map(|(_, rim)| rides_rim(rim, q, radius))
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                let on_body =
+                    || crate::measure::face_at(body, q).is_some_and(|(_, off)| off <= tol::LINEAR);
+                if matches!(nearest, Some((_, true))) && !on_body() {
+                    return Err(Error::Unsupported(format!(
+                        "a fillet of the edge between faces {} and {} that runs straight on past \
+                         a rim its ball would ride, at ({:.3}, {:.3}, {:.3})",
+                        face_label(body, pk.faces[0]),
+                        face_label(body, pk.faces[1]),
+                        q.x,
+                        q.y,
+                        q.z
+                    )));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The edges of `pk`'s faces a ball could touch past them, by the loop they are on, each loop
+/// with its face: those bent the other way from `pk`'s edge and clear of its ends.
+fn rims_beside<'a>(body: &'a Brep, pk: &Picked) -> Vec<(FaceId, Vec<&'a Edge>)> {
+    let convex = run::convex(body, pk.coedges[0]);
+    let own = body.edge(pk.edge);
+    let ends = [own.start, own.end];
+    let loops = |f: FaceId| body.face(f).loops.iter().map(move |&lp| (f, lp));
+    pk.faces
+        .into_iter()
+        .flat_map(loops)
+        .map(|(f, lp)| {
+            let rim = body.lp(lp).coedges.iter().filter_map(|&c| {
+                let edge = body.edge(body.coedge(c).edge);
+                let bent = run::convex(body, c)?;
+                (convex == Some(!bent) && !ends.contains(&edge.start) && !ends.contains(&edge.end))
+                    .then_some(edge)
+            });
+            (f, rim.collect())
+        })
+        .collect()
+}
+
+/// How far `q` lies from the edges `rim`, and whether a ball of `radius` whose contact would be
+/// `q`, past them, comes to rest on one: some edge in its reach turns no more tightly about `q`
+/// than the ball does.
+fn rides_rim(rim: &[&Edge], q: Point3, radius: f64) -> Option<(f64, bool)> {
+    let near = rim.iter().filter_map(|edge| {
+        let curve = edge.curve.as_ref()?;
+        let t = rolling::nearest_param(curve, q, edge.range).ok()?;
+        let (p, d1, d2) = curve.d2(t.clamp(edge.range.0, edge.range.1));
+        let bend = d2 - d1 * (d2.dot(d1) / d1.dot(d1));
+        let tight = bend.dot(q - p) > 0.0 && bend.norm() * (radius - tol::LINEAR) > d1.dot(d1);
+        let away = p.dist(q);
+        Some((away, away < radius && !tight))
+    });
+    near.reduce(|a, b| (a.0.min(b.0), a.1 || b.1))
 }
 
 /// The fillet of the `picked` edges of `body` made with the uprights of `group` first

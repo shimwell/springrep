@@ -77,8 +77,13 @@ pub(crate) mod twins {
 /// [`solid`] under `ctx`, leaving it as it is.
 fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     motion.validate()?;
-    let joined = motion.slides();
-    let motion = joined.as_ref().unwrap_or(motion);
+    let plain = motion.plain();
+    let motion = &plain.slides().unwrap_or(plain);
+    if motion.rests() {
+        return invalid(
+            "a body that turns nowhere is translated along a path that does not come to rest",
+        );
+    }
     let mut solids = body.solid_ids();
     let (Some(s), None) = (solids.next(), solids.next()) else {
         return invalid("a sweep moves one solid");
@@ -124,9 +129,10 @@ fn seamed(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep
 
 /// The sweep of a body found not to be convex along a motion whose velocity on it changes. Where its
 /// grazing curves all have closed forms, the faces its sweep is built from are soon had, and are
-/// taken where they bound it as they are. Else the sweep is carved ([`carve`]) before what each
-/// face sweeps is united, which takes minutes for such a body and is mostly refused; that is left
-/// for where the carve is refused.
+/// taken where they bound it as they are. Else the sweep is carved ([`carve`]), and what the carve
+/// takes and refuses is refused: uniting what each face of such a body sweeps takes minutes, and no
+/// sweep refused so is known to be built that way. A body or a motion the carve does not take, as a
+/// path with no bounds on its rates, is still built from its faces: some of those are.
 fn carved_first(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     if let Some(flat) = flat::sweep(body, motion, feature)? {
         return Ok(flat);
@@ -146,24 +152,32 @@ fn carved_first(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Resul
         }
     }
     ctx.poll()?;
-    match carve::sweep(ctx, body, motion, feature) {
-        Err(c) if c != Error::Canceled => {
-            moving::sweep(ctx, body, motion, feature).map_err(|e| refused(c, &e))
-        }
-        other => other,
+    match carve::tried(ctx, body, motion, feature) {
+        Ok(got) => got.map_err(uncarved),
+        Err(Error::Canceled) => Err(Error::Canceled),
+        Err(c) => moving::sweep(ctx, body, motion, feature).map_err(|e| refused(c, &e)),
     }
 }
 
-/// The refusal of a sweep neither carved, for `carved`, nor built from its faces, for `built`.
+/// The refusal `e` of a carve, saying that it is one.
+fn uncarved(e: Error) -> Error {
+    match e {
+        Error::Canceled | Error::Unsupported(_) => e,
+        e => Error::Unsupported(format!("a sweep by carving: {e}")),
+    }
+}
+
+/// The refusal of a sweep neither built from its faces, for `built`, nor carved, for `carved`.
 fn refused(carved: Error, built: &Error) -> Error {
     if carved == Error::Canceled || *built == Error::Canceled {
         return Error::Canceled;
     }
-    let carved = match carved {
-        Error::Unsupported(why) => why,
-        e => format!("a sweep by carving: {e}"),
-    };
-    Error::Unsupported(format!("{carved}; built from its faces: {built}"))
+    match uncarved(carved) {
+        Error::Unsupported(why) => {
+            Error::Unsupported(format!("{why}; built from its faces: {built}"))
+        }
+        e => e,
+    }
 }
 
 /// Most halvings of a slide, a turn or a screw whose sweep in parts is refused.

@@ -29,7 +29,7 @@ use crate::{
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
+pub(super) fn run(body: &Brep, motion: &Motion, resolution: f64) -> (crate::Result<Brep>, Report) {
     run_between(body, motion, (resolution, resolution))
 }
 
@@ -407,8 +407,13 @@ fn proved(body: &Brep, taus: &[f64]) -> Report {
 }
 
 fn proved_along(body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
-    let (a, coarse) = built(body, motion, 32.0);
-    let (b, fine) = built(body, motion, 64.0);
+    proved_at([32.0, 64.0], body, motion, taus)
+}
+
+/// The solid carved at two shares `1/div` of the root cube's side, one as the other, held against the
+/// body at `taus`.
+pub(super) fn proved_at(divs: [f64; 2], body: &Brep, motion: &Motion, taus: &[f64]) -> Report {
+    let [(a, coarse), (b, fine)] = divs.map(|div| built(body, motion, div));
     assert_eq!(made_of(&coarse), made_of(&fine));
     let (v, w) = (measure::volume(&a), measure::volume(&b));
     assert!((v - w).abs() <= tol::LINEAR * measure::area(&a), "{v} {w}");
@@ -612,7 +617,7 @@ fn a_contact_divided_out_leaves_its_faces_height_and_its_slopes() {
 /// A block whose top is flat to one side of the line `y = 0` across it and to the other the patch
 /// `ruled` between that line, along `u`, and its far border; that border's ends and the curve
 /// between them are the patch's own.
-fn topped_block(ruled: crate::geom::NurbsSurface) -> Brep {
+pub(super) fn topped_block(ruled: crate::geom::NurbsSurface) -> Brep {
     use crate::geom::{Curve, NurbsCurve, Plane, Surface};
     use crate::sew::{Piece, Span, sew};
     let p = Point3::new;
@@ -686,17 +691,18 @@ fn twisted_block() -> Brep {
 }
 
 /// [`topped_block`] whose patch is flat up to two fifths along the line and falls away after: along
-/// the line the body is smooth up to there, and then convex.
-fn feathered_block() -> Brep {
+/// the line the body is smooth up to there, and then convex. Its flat part falls away by `short`, as
+/// a round's may that is tangent to its wall to within what it was fitted to.
+fn feathered_block(short: f64) -> Brep {
     use crate::geom::NurbsSurface;
     let ku = cubic_knots(&[0.4]);
     let kv = vec![0.0, 0.0, 1.0, 1.0];
     // The control values' places along the line are their knots' means.
     let net = [
-        (0.0, 0.0),
-        (0.4 / 3.0, 0.0),
-        (1.4 / 3.0, 0.0),
-        (0.8, 0.0),
+        (0.0, -short),
+        (0.4 / 3.0, -short),
+        (1.4 / 3.0, -short),
+        (0.8, -short),
         (1.0, -0.3),
     ];
     let net = (net.iter())
@@ -709,7 +715,12 @@ fn feathered_block() -> Brep {
 /// into the other.
 #[test]
 fn an_edge_is_split_where_its_turn_changes_kind() {
-    for (body, x) in [(twisted_block(), 1.0 / 3.0), (feathered_block(), 0.4)] {
+    let near = 1e-2 * tol::TANGENT;
+    for (body, x) in [
+        (twisted_block(), 1.0 / 3.0),
+        (feathered_block(0.0), 0.4),
+        (feathered_block(near), 0.4),
+    ] {
         assert!(crate::check::check(&body).is_empty());
         let parted = super::super::turn::parted(&body).unwrap().unwrap();
         assert!(crate::check::check(&parted).is_empty());
@@ -917,7 +928,7 @@ fn a_heights_third_derivative_is_bounded() {
 #[ignore = "builds two solids at two resolutions and holds the bodies against them, about 1 min"]
 fn carved_tumbling_blocks_with_an_edge_of_two_kinds_hold_them_and_are_bounded_by_their_reach() {
     proved(&twisted_block(), &[0.0, 0.3, 0.5, 1.0]);
-    proved(&feathered_block(), &[0.0, 0.3, 0.5, 1.0]);
+    proved(&feathered_block(0.0), &[0.0, 0.3, 0.5, 1.0]);
 }
 
 /// The body `CARVE_BODY` names and its motion: a tumble, or a slide where `CARVE_SLIDE` is set.
@@ -928,7 +939,7 @@ fn chosen() -> (Brep, Motion) {
         "rod" => (slotted_rod(), 40.0),
         "ell" => (super::ell(), 40.0),
         "twisted" => (twisted_block(), 40.0),
-        "feathered" => (feathered_block(), 40.0),
+        "feathered" => (feathered_block(0.0), 40.0),
         "dome" => (domed_block(), 40.0),
         "dimple" => (dimpled_block(), 40.0),
         "cone" => (coned_block(), 40.0),
@@ -1372,7 +1383,7 @@ fn a_face_round_a_swallowtail_is_parted_there() {
     let (body, motion) = super::hard::case("ball turning tightly");
     let mut rep = Report::default();
     let creases = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((0.2, 0.2), &mut rep)?;
+        let cut = stock.cut((0.2, 0.2), &mut rep)?.unwrap();
         let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
         plan.creases()
     });
@@ -1530,7 +1541,7 @@ fn a_wall_point_between_a_curve_and_its_chord_is_in_the_curves_region() {
     let side = super::Carve::new(&body, &motion).unwrap().size / 64.0;
     let mut rep = Report::default();
     let corners = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((side, side), &mut rep)?;
+        let cut = stock.cut((side, side), &mut rep)?.unwrap();
         let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
         Ok(plan.corners().len())
     });

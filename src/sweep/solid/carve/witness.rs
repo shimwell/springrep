@@ -25,7 +25,7 @@
 //! is promised to be there, or to be told from its surroundings.
 
 use super::walk::{Net, SAME, unsupported};
-use super::{Label, Outcome, shared};
+use super::{Label, Outcome, shared, tracks::Track};
 use crate::sweep::{
     Motion,
     solid::trim::{Body, Part},
@@ -57,6 +57,9 @@ pub(crate) struct Witness {
     pub centers: Asked,
     /// Wall points: off are those off the boundary.
     pub points: Asked,
+    /// Points read of the body's edges narrower than the cells: off are those out of the solid, and
+    /// those on the wall that are not on its boundary.
+    pub tracks: Asked,
 }
 
 impl Witness {
@@ -69,14 +72,16 @@ impl Witness {
         match self.first {
             None => Ok(()),
             Some((p, what)) => Err(unsupported(&format!(
-                "the solid built disagrees with the carve: {what} at {p:?} ({} of {} settled cells, {} of {} wall cells' centers, {} and {} of {} wall points); a smaller resolution may tell its features apart",
+                "the solid built disagrees with the carve: {what} at {p:?} ({} of {} settled cells, {} of {} wall cells' centers, {} and {} of {} wall points, {} of {} points of narrow edges); a smaller resolution may tell its features apart",
                 self.settled.off,
                 self.settled.all,
                 self.centers.off,
                 self.centers.all,
                 self.points.off,
                 self.off_sheet,
-                self.points.all
+                self.points.all,
+                self.tracks.off,
+                self.tracks.all
             ))),
         }
     }
@@ -108,12 +113,12 @@ enum Point {
 
 /// Holds `solid` against the carve it was built from, `body` carried by `motion`; `sheets` are the
 /// sheets each of its faces was drawn on, where that is known: which sheet a wall point's face is of is
-/// not asked else.
+/// not asked else. The solid has to hold each point of `tracks` too.
 pub(super) fn witness(
     net: &Net,
     of: (&Brep, &Motion),
     (out, labels): (&Outcome, &[Label]),
-    solid: &Brep,
+    (tracks, solid): (&[Track], &Brep),
     sheets: Option<&HashMap<FaceId, Vec<usize>>>,
 ) -> Result<Witness> {
     let read = || Body::of(solid);
@@ -240,6 +245,24 @@ pub(super) fn witness(
         } else if point == Point::OffSheet {
             w.off_sheet += 1;
             w.against(p.p, "a wall point is on no face of its own sheet");
+        }
+    }
+    // The body holds each point at its instant, so the solid has to; and it ends at one on the wall. On
+    // what sheet is not asked: two may both pass within the tolerance of it, and a feature the solid
+    // lacks has a point farther than that from its boundary, or it is none.
+    let off = shared::each(net, of, tracks.len(), &read, &|_, body, i| {
+        let d = body.nearest_within(tracks[i].at.p, SAME).0;
+        if tracks[i].shown { d.abs() } else { -d }
+    })?;
+    for (t, off) in tracks.iter().zip(off) {
+        w.tracks.all += 1;
+        w.tracks.worst = w.tracks.worst.max(off);
+        if off > SAME {
+            w.tracks.off += 1;
+            w.against(
+                t.at.p,
+                "a point of an edge narrower than the cells is not on its boundary",
+            );
         }
     }
     Ok(w)

@@ -6,12 +6,15 @@ use super::{Carve, Class, Fine, Kind, Outcome};
 mod build;
 mod crossed;
 mod domain;
+mod eased;
 mod exact;
 mod fitted;
+mod graze;
 mod groups;
 mod hard;
 mod patches;
 mod skin;
+mod sliver;
 mod smooth;
 mod tally;
 mod thin;
@@ -124,9 +127,13 @@ fn slotted_rod() -> Brep {
 
 /// The trim tests' bar with a spline side, at the cube's corner, two fifths its size.
 fn wavy_bar() -> Brep {
+    wavy_bar_of(0.4)
+}
+
+/// [`wavy_bar`], `scale` the trim tests' size.
+fn wavy_bar_of(scale: f64) -> Brep {
     use crate::geom::NurbsCurve;
     use crate::profile::{NamedSegment, Profile, Segment};
-    let scale = 0.4;
     let ctrl = [(3.0, 0.0), (3.0, 1.5), (1.5, 0.6), (0.0, 1.6), (0.0, 0.0)]
         .iter()
         .map(|&(x, y)| Point3::new(scale * x, scale * y, 0.0))
@@ -277,23 +284,27 @@ fn a_carve_on_threads_finds_what_one_thread_finds() {
     assert!(a == b);
 }
 
-// A ball glided along a Bézier curve of evenly spaced control points on a line, which runs along
+/// Translated along the Bézier curve of the four control points `ctrl`.
+fn along_bezier(ctrl: [Point3; 4]) -> Motion {
+    let path = crate::geom::BSpline::new(
+        3,
+        crate::sweep::solid::trim::tests::cubic_knots(&[]),
+        ctrl.to_vec(),
+    )
+    .unwrap();
+    Motion::Translate {
+        path: crate::geom::Curve::BSpline(path),
+        range: (0.0, 1.0),
+    }
+}
+
+// A ball translated along a Bézier curve of evenly spaced control points on a line, which runs along
 // it at a steady speed, carves the capsule of the ball slid along it.
 #[test]
-fn a_ball_glided_along_a_straight_bezier_carves_the_capsule() {
+fn a_ball_translated_along_a_straight_bezier_carves_the_capsule() {
     let body = ball();
-    let still = Motion::Turn {
-        origin: Point3::ZERO,
-        axis: Vec3::Z,
-        from: 0.0,
-        to: 0.0,
-    };
-    let glide = super::Glide(
-        (0..4)
-            .map(|k| Point3::ZERO + SLIDE * (k as f64 / 3.0))
-            .collect(),
-    );
-    let carve = Carve::meshed_gliding(&body, &still, glide).unwrap();
+    let motion = along_bezier([0, 1, 2, 3].map(|k| Point3::ZERO + SLIDE * (k as f64 / 3.0)));
+    let carve = Carve::meshed(&body, &motion).unwrap();
     assert!(
         carve
             .pose(0.5)
@@ -315,7 +326,8 @@ fn sampled(carve: &Carve, p: Point3, n: usize) -> f64 {
 // Golden section asks the depth alone, no slope: no top it finds in a cell's runs stands higher
 // than the one climbed to, and a wall point stands where its label's body point is carried to, and
 // is held deeper than the tolerance at no instant golden section finds. A top between two reads
-// may still be passed over, as in one cell of the thread; the solid's witness tells such a point.
+// may still be passed over where the depth slopes the same way at both, as in one cell of the thread;
+// the solid's witness tells such a point.
 #[test]
 fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
     let slid = Motion::Slide(Vec3::new(8.0, 3.0, 0.0));
@@ -332,7 +344,10 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
         let found = |cell: &Fine, p: Point3| {
             let s = carve.speed(p);
             (cell.runs.iter())
-                .flat_map(|run| Carve::peaks(run).into_iter().map(move |x| (run, x.bracket)))
+                .flat_map(|run| {
+                    let tops = carve.peaks(cell.center, run, 3.0 * out.radius);
+                    tops.into_iter().map(move |x| (run, x.bracket))
+                })
                 .map(|(run, x)| carve.search(p, s, x, (run.a, run.b), 3.0 * out.radius).f)
                 .fold(f64::NEG_INFINITY, f64::max)
         };
@@ -354,19 +369,41 @@ fn climbed_labels_reach_the_tops_golden_section_finds_and_stand_on_the_wall() {
     }
 }
 
-// A body tumbling along a curved glide: its velocity is what its place's difference quotient
+// A wall point may be held deep at an instant its cell's center has no top near: at none sampled over
+// the cell's runs is one held deeper than the tolerance, read for itself where the center was.
+#[test]
+fn a_wall_point_is_held_deep_at_no_instant_its_own_reads_show() {
+    for (body, motion) in [(cube(), tumble(75.0)), (ell(), tumble(40.0))] {
+        let carve = Carve::new(&body, &motion).unwrap();
+        let out = carve.carve(carve.size / 8.0);
+        for cell in &out.fine {
+            let Some(w) = carve.label(cell, out.radius).wall else {
+                continue;
+            };
+            for run in &cell.runs {
+                for k in 0..=1000 {
+                    let t = run.a + (run.b - run.a) * k as f64 / 1000.0;
+                    assert!(carve.exact(w.p, t, 3.0 * out.radius).0 <= tol::LINEAR);
+                }
+            }
+        }
+    }
+}
+
+// A body tumbling along a curved path: its velocity is what its place's difference quotient
 // tends to, and each label's wall point stands where its body point is carried to by both, held
 // deeper than the tolerance at none of the instants sampled.
 #[test]
-fn labels_of_a_tumbling_body_follow_its_glide() {
-    let (body, motion) = (cube(), tumble(40.0));
-    let glide = super::Glide(vec![
+fn labels_of_a_tumbling_body_follow_its_path() {
+    let path = along_bezier([
         Point3::ZERO,
         Point3::new(2.0, 0.0, 0.0),
         Point3::new(2.0, 3.0, 0.0),
         Point3::new(2.0, 3.0, 4.0),
     ]);
-    let carve = Carve::meshed_gliding(&body, &motion, glide).unwrap();
+    let motion = Motion::Then(Box::new(tumble(40.0)), Box::new(path));
+    let body = cube();
+    let carve = Carve::meshed(&body, &motion).unwrap();
     let y = Point3::new(0.3, -0.7, 1.1);
     for t in [0.1, 0.5, 0.8] {
         let (pose, twist) = carve.rate(t);
@@ -385,6 +422,37 @@ fn labels_of_a_tumbling_body_follow_its_glide() {
         assert!(sampled(&carve, w.p, 200) <= tol::LINEAR);
     }
     assert!(walls * 5 > out.fine.len() * 4, "{walls}");
+}
+
+// Bodies turning about two lines through a point that traces a cubic, as [`crate::sweep::solid`] builds
+// them: a cube, and a slab with a post on it, which is not convex. Each solid's volume lies in what the
+// cells of a carve of its own prove of the sweep.
+#[test]
+fn a_body_turning_about_a_point_that_translates_a_cubic_is_swept_to_its_carves_bracket() {
+    let pivot = Point3::new(2.9, 0.13, 1.9);
+    let turn = |axis: Vec3, angle: f64| Motion::Turn {
+        origin: pivot,
+        axis,
+        from: 0.0,
+        to: angle,
+    };
+    let turns = Motion::Then(Box::new(turn(Vec3::X, 1.0)), Box::new(turn(Vec3::Z, 0.7)));
+    let ctrl = [
+        (0.0, 0.0, 0.0),
+        (2.0, 0.5, 0.3),
+        (3.0, 2.0, 1.0),
+        (5.0, 2.0, 2.5),
+    ];
+    let path = along_bezier(ctrl.map(|(x, y, z)| pivot + Vec3::new(x, y, z)));
+    let motion = Motion::Then(Box::new(turns), Box::new(path));
+    for body in [cube(), slab_and_post()] {
+        let b = crate::sweep::solid(&body, &motion, "sw").unwrap();
+        assert_eq!(crate::check::check(&b), []);
+        let carve = Carve::new(&body, &motion).unwrap();
+        let out = carve.carve(carve.size / 64.0);
+        let v = crate::measure::volume(&b);
+        bracketed(&out, v);
+    }
 }
 
 /// Points spread through the cube of center `c` and side `side`, the same every run.
@@ -818,9 +886,9 @@ fn measure_the_cored_thread_own_pitch() {
 }
 
 /// The tumbling boat's motion: about the lines through `o = (0, 0, 15)` along x, y and z in turn
-/// by 360°·t, 180°·t and 90°·t, then slid so that `o` runs along the cubic Bézier curve from
+/// by 360°·t, 180°·t and 90°·t, then carried so that `o` traces the cubic Bézier curve from
 /// `o` through (80, 0, 15) and (120, 80, 75) to (200, 80, 75).
-fn tumbling_boat() -> (Motion, super::Glide) {
+fn tumbling_boat() -> Motion {
     let o = Point3::new(0.0, 0.0, 15.0);
     let turn = |axis: Vec3, angle: f64| Motion::Turn {
         origin: o,
@@ -828,20 +896,20 @@ fn tumbling_boat() -> (Motion, super::Glide) {
         from: 0.0,
         to: angle,
     };
-    let motion = Motion::Then(
+    let turns = Motion::Then(
         Box::new(Motion::Then(
             Box::new(turn(Vec3::X, TAU)),
             Box::new(turn(Vec3::Y, PI)),
         )),
         Box::new(turn(Vec3::Z, 0.5 * PI)),
     );
-    let glide = super::Glide(vec![
+    let path = along_bezier([
         o,
         Point3::new(80.0, 0.0, 15.0),
         Point3::new(120.0, 80.0, 75.0),
         Point3::new(200.0, 80.0, 75.0),
     ]);
-    (motion, glide)
+    Motion::Then(Box::new(turns), Box::new(path))
 }
 
 /// The tumbling boat's pose at `t` from its definition, by matrices written out.
@@ -1001,8 +1069,8 @@ fn measure_the_tumbling_boat() {
     }
 
     // The motion, checked against its definition.
-    let (motion, glide) = tumbling_boat();
-    let carve = Carve::meshed_gliding(&brep, &motion, glide.clone()).unwrap();
+    let motion = tumbling_boat();
+    let carve = Carve::meshed(&brep, &motion).unwrap();
     for t in [0.0, 0.5, 1.0] {
         for p in [bb.min, bb.max] {
             let (got, want) = (carve.pose(t).point(p), tumbling_boat_by_hand(t, p));
@@ -1026,7 +1094,7 @@ fn measure_the_tumbling_boat() {
         "  carve depth at spread points over the motion: {:.2} µs a read (sum {sink:.1})",
         t0.elapsed().as_secs_f64() / 2000.0 * 1e6
     );
-    let make = || Carve::meshed_gliding(&brep, &motion, glide.clone()).unwrap();
+    let make = || Carve::meshed(&brep, &motion).unwrap();
     let t0 = Instant::now();
     drop(make());
     println!(

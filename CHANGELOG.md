@@ -2,11 +2,42 @@
 
 ## Unreleased
 
+Sweeping a body with free-form faces along a motion whose velocity changes
+on the body no longer refuses a spline face as possibly singular, or runs
+without end, where its grazing curves fold: the grazing set is read in
+parts, each along whichever of the face's two parameters or the instant it
+is steepest in, so curves that are born, end or meet during the motion are
+followed. Parts end at knots where the face's derivatives jump.
+`Motion::Translate` carries a swept body along any curve without turning it,
+so every point of it traces a copy of the path; after turns, in
+`Motion::Then`, it moves the point they turn about.
+Sweeping a body by carving no longer takes the size of its cells from the
+body's narrowest edge where that asks for more cells than can be held: a
+body with a sliver edge, or one thin all over, is carved in cells sized for
+its wider features, its narrower edges are read along the motion, and the
+solid has to hold what is read of them. A carve stops at its limit on cells
+while they are made.
+
+Sweeping a body by carving takes the smooth edges of rounds as they are
+built: tangent to within the tolerance directions along surfaces are
+told apart by, no longer to rounding, and along an ellipse or a spline
+as well as a line or a circle. Edges on ellipses and on splines that
+close on themselves now sweep their own sheets there too.
+
+A fillet beside a pocket, a slot or a post is refused where it would run
+straight on past a rim its ball should ride, and no longer puts a roof over
+the pocket or cuts under the post (#1049).
+
 A short edge of a carved sweep that runs from a swallowtail's tip to a
 corner standing within the tolerance off its sheet is drawn on its face
 no nearer the sheet than its ends are, so the face's border no longer
 turns back across itself there, and a seam round a near miss is taken
 where it runs as one edge with no crease.
+`sweep::solid` refuses a sweep of a body that is not convex, moved by two
+turns at once or along a path, as soon as carving it has failed. It went on to
+unite what each face sweeps, which took minutes and built none of the sweeps
+known to fail so. A body or a motion carving does not take is still built that
+way.
 
 A shallow cylinder cut can be fitted where both parameter lines of
 a spline patch run nearly along the cut (#1043).
