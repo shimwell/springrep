@@ -1,6 +1,7 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
+mod approach;
 mod bound;
 mod coincide;
 mod lay;
@@ -480,7 +481,6 @@ impl Work<'_> {
     /// surface passes the mate's edges: the point midway between them, as
     /// [`Work::edge_crossings`] gives a meeting.
     fn near_crossings(&self, left: &[usize], right: &[usize]) -> Vec<(Point3, f64, usize, usize)> {
-        const SAMPLES: usize = 32;
         let mut found: Vec<(Point3, f64, usize, usize)> = Vec::new();
         for &ba in left {
             let a = &self.bases[ba];
@@ -494,21 +494,7 @@ impl Work<'_> {
                 {
                     continue;
                 }
-                let at = |k: usize| a.range.0 + (a.range.1 - a.range.0) * k as f64 / SAMPLES as f64;
-                let near: Vec<(f64, f64)> = (0..=SAMPLES)
-                    .map(|k| csi::curve_distance(cb, b.range, ca.eval(at(k))))
-                    .collect();
-                for k in 0..=SAMPLES {
-                    // From each sample nearer the other curve than its neighbours.
-                    if (k > 0 && near[k - 1].0 < near[k].0)
-                        || (k < SAMPLES && near[k + 1].0 < near[k].0)
-                    {
-                        continue;
-                    }
-                    let Some((s, t)) = closest_approach(ca, a.range, cb, b.range, at(k), near[k].1)
-                    else {
-                        continue;
-                    };
+                for (s, t) in approach::approaches(ca, a.range, cb, b.range, within) {
                     let (p, q) = (ca.eval(s), cb.eval(t));
                     let gap = p.dist(q);
                     // A meeting within the modelling tolerance is the exact search's; one at an
@@ -1008,34 +994,6 @@ impl Work<'_> {
         }
         Error::Unsupported("contact faces disagree inside their common boundary".into())
     }
-}
-
-/// The parameters on `c` and `e` where they pass nearest each other, by Gauss-Newton steps on
-/// both from `s` and `t`, each kept in its range: `None` where the steps cannot be solved, as on
-/// curves running together.
-fn closest_approach(
-    c: &Curve,
-    rc: (f64, f64),
-    e: &Curve,
-    re: (f64, f64),
-    s: f64,
-    t: f64,
-) -> Option<(f64, f64)> {
-    let (mut s, mut t) = (s, t);
-    for _ in 0..40 {
-        let ((a, da), (b, db)) = (c.d1(s), e.d1(t));
-        let r = a - b;
-        let (aa, ab, bb) = (da.dot(da), -da.dot(db), db.dot(db));
-        let (ds, dt) = crate::numeric::solve2(aa, ab, ab, bb, -da.dot(r), db.dot(r))?;
-        let (ns, nt) = ((s + ds).clamp(rc.0, rc.1), (t + dt).clamp(re.0, re.1));
-        let still =
-            (ns - s).abs() <= 1e-15 * (1.0 + s.abs()) && (nt - t).abs() <= 1e-15 * (1.0 + t.abs());
-        (s, t) = (ns, nt);
-        if still {
-            break;
-        }
-    }
-    Some((s, t))
 }
 
 #[cfg(test)]

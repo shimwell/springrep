@@ -379,6 +379,36 @@ fn blocks_overlapping_by_a_narrow_strip_meet_over_it() {
     }
 }
 
+/// A pin standing 1e-5 over a square plate, its foot running past one side by little or by half, so
+/// that its rim crosses that side twice, close together beside the lengths of the two: the contact
+/// is the disc's segment over the plate, whichever part comes first.
+#[test]
+fn a_pin_over_the_side_of_a_plate_meets_it_whichever_comes_first() {
+    for (side, radius, at) in [
+        (100.0, 5.6139, [104.7440, 70.4894]),
+        (100.0, 4.2071, [38.0092, 95.8794]),
+        (1000.0, 10.0, [1000.0, 500.0]),
+        (1000.0, 10.0, [500.0, 1000.0]),
+        (1000.0, 10.0, [0.0, 500.0]),
+        (1000.0, 10.0, [500.0, 0.0]),
+    ] {
+        let plate = block_at([0.0, 0.0, -10.0], [side, side, 10.0], "plate");
+        let foot = Frame::new(Vec3::new(at[0], at[1], 1e-5), Vec3::Z, Vec3::X).unwrap();
+        let pin = cylinder(&foot, radius, 20.0, "pin").unwrap();
+        // How far the centre lies inside the nearest side.
+        let d: f64 = [at[0], at[1], side - at[0], side - at[1]]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let want = radius * radius * (-d / radius).acos() + d * (radius * radius - d * d).sqrt();
+        for refs in [[&plate, &pin], [&pin, &plate]] {
+            let out = imprint_within(&refs, Glue::Partial, TOLERANCE)
+                .unwrap_or_else(|e| panic!("radius {radius} at {at:?}: {e}"));
+            assert_eq!(out.contacts.len(), 1, "radius {radius} at {at:?}");
+            close_to(verify(&refs, &out, TOLERANCE), want, 1e-6);
+        }
+    }
+}
+
 /// A block of the given size with its least corner at `at`.
 fn block_at(at: [f64; 3], size: [f64; 3], name: &str) -> Brep {
     let frame = Frame::new(Vec3::new(at[0], at[1], at[2]), Vec3::Z, Vec3::X).unwrap();

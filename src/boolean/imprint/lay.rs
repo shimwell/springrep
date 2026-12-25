@@ -9,11 +9,11 @@
 //! mate's outline crosses is first cut along that outline.
 
 use super::super::{
-    Face, Work, csi,
+    Face, Work,
     domain::{Cells, DomainOf, Frozen, Run, uv_rate},
     padded, ssi,
 };
-use super::{Glue, bound::shown_within, closest_approach};
+use super::{Glue, approach::approaches, bound::shown_within};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -608,13 +608,7 @@ fn meetings(
     tolerance: f64,
 ) -> Vec<f64> {
     let (t0, t1) = range;
-    let n = ALONG.max(PER_SPAN * spans_of(curve, range));
-    let at = |k: usize| t0 + (t1 - t0) * k as f64 / n as f64;
-    let points: Vec<Point3> = (0..=n).map(|k| curve.eval(at(k))).collect();
-    let mut bounds = Aabb::EMPTY;
-    points.iter().for_each(|&p| bounds.add(p));
-    let sag = (1..=n).fold(0.0, |s: f64, k| s.max(points[k - 1].dist(points[k])));
-    if !super::super::overlap(&padded(&bounds, sag), near) {
+    if !super::super::overlap(&curve.bbox(t0, t1), near) {
         return Vec::new();
     }
     let mut found = Vec::new();
@@ -628,25 +622,15 @@ fn meetings(
             }
         }
         let Some(other) = &edge.curve else { continue };
-        let gaps: Vec<(f64, f64)> = points
-            .iter()
-            .map(|&p| csi::curve_distance(other, edge.range, p))
-            .collect();
-        for k in 0..=n {
-            // From each sample nearer the edge than its neighbours.
-            if (k > 0 && gaps[k - 1].0 < gaps[k].0) || (k < n && gaps[k + 1].0 < gaps[k].0) {
-                continue;
-            }
-            if let Some((s, t)) =
-                closest_approach(curve, range, other, edge.range, at(k), gaps[k].1)
-                && curve.eval(s).dist(other.eval(t)) <= tolerance
-            {
-                found.push(s);
-            }
-        }
+        found.extend(
+            approaches(curve, range, other, edge.range, tolerance)
+                .into_iter()
+                .filter(|&(s, t)| curve.eval(s).dist(other.eval(t)) <= tolerance)
+                .map(|(s, _)| s),
+        );
     }
     found.sort_unstable_by(f64::total_cmp);
-    let ends = [points[0], points[n]];
+    let ends = [curve.eval(t0), curve.eval(t1)];
     let mut last: Option<Point3> = None;
     found.retain(|&t| {
         let p = curve.eval(t);

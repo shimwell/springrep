@@ -700,7 +700,11 @@ tolerance are paired. A grid over the smaller face finds most of them. An area i
 by stretches of the two outlines, so each outline is cut where it meets the other, and points just
 inside each stretch that lies on the other face are tried: a strip is found however narrow it is
 beside the faces, down to ten times the tolerance, below which it is not told from two faces that
-meet along an edge. Two faces are a contact only on one surface, so all the
+meet along an edge. Where two edges pass within the tolerance of each other is found from bounds,
+not samples ([`approach.rs`](../src/boolean/imprint/approach.rs)): both are halved until each
+stretch is straight to a quarter of the tolerance, pairs of stretches farther apart than it are
+dropped, and each pair left starts a search, so that no two crossings are too close together to
+tell apart and the order of the parts does not matter. Two faces are a contact only on one surface, so all the
 faces that touch, directly or through others, are laid on the surface of one of them: of those that
 every other lies wholly within the tolerance of, and that leave no face with a seam or a pole to
 lay, the one that touches the most others, and of equals the first in the order of the parts. Faces
