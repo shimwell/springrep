@@ -9720,7 +9720,7 @@ fn passes(roll: &Roll, slid: &[Vec<f64>]) -> Vec<Pass> {
     out
 }
 
-fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {
+pub(super) fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {
     match c {
         Curve::Line(l) => Ok((p - l.origin).dot(l.dir)),
         Curve::Circle(ci) => {

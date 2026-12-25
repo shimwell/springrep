@@ -1,3 +1,5 @@
+mod translate;
+
 use std::f64::consts::PI;
 
 use super::*;
@@ -2692,4 +2694,55 @@ fn a_contour_across_a_sharp_corner_is_traced_from_root_to_root() {
         assert!((p.x - at).abs() <= 1e-12, "{p:?}");
         assert!(p.y.abs() <= at * half + 1e-12, "{p:?}");
     }
+}
+
+/// A block 1 by 0.8 by 0.6 about `at`, with a hole of radius 0.2 along z through its center.
+fn holed_block(at: Vec3) -> Brep {
+    let corner = Frame::WORLD.translated(at - Vec3::new(0.5, 0.4, 0.3));
+    let b = block(&corner, Vec3::new(1.0, 0.8, 0.6), "block").unwrap();
+    let foot = Frame::WORLD.translated(at - Vec3::new(0.0, 0.0, 1.0));
+    crate::boolean::difference(&b, &cylinder(&foot, 0.2, 2.0, "hole").unwrap()).unwrap()
+}
+
+// The carve takes no path without bounds on its rates, and the sweep is built from its faces. The
+// block turns with the path about z, and moves on by more than its hole is wide, so the hole is
+// filled. At each distance from z the block spans an angle, wider by the turn once swept: the
+// sweep is the block, half the turn times the difference of the squares of its farthest and
+// nearest distances, and the sliver between its outer side and the arc through that side's corners.
+#[test]
+fn a_holed_block_carried_round_a_circle_is_built_where_the_carve_does_not_take_it() {
+    let turn = 0.8;
+    let motion = Motion::Along {
+        path: crate::geom::Curve::Circle(crate::geom::Circle {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        }),
+        range: (0.0, turn),
+        up: Vec3::Z,
+    };
+    let b = solid(&holed_block(Vec3::new(5.0, 0.0, 0.0)), &motion, "sw").unwrap();
+    assert_eq!(check::check(&b), []);
+    let far = 5.5f64.powi(2) + 0.4f64.powi(2);
+    let sliver = far * (0.4f64 / 5.5).atan() - 0.4 * 5.5;
+    let volume = 0.6 * (0.8 + sliver + 0.5 * turn * (far - 4.5f64.powi(2)));
+    let got = measure::volume(&b);
+    assert!(rel(got, volume) < 1e-9, "{got} {volume}");
+}
+
+// Carried along an arc without turning, each side of the block along x or y is held in its own
+// surface for an instant, which the carve does not take. The sweep is the block and what its
+// diagonal sweeps, the hole filled.
+#[test]
+fn a_holed_block_carried_along_an_arc_is_built_where_the_carve_does_not_take_it() {
+    let (r, a) = (5.0, 0.6);
+    let b = solid(
+        &holed_block(Vec3::new(r, 0.0, 0.0)),
+        &along_arc(r, 0.0, a),
+        "sw",
+    )
+    .unwrap();
+    assert_eq!(check::check(&b), []);
+    let volume = 0.6 * (0.8 + 0.8 * r * a.sin() + r * (1.0 - a.cos()));
+    let got = measure::volume(&b);
+    assert!(rel(got, volume) < 1e-9, "{got} {volume}");
 }

@@ -20,7 +20,10 @@
 //!
 //! Nothing smaller than the stated resolution is promised to be told apart.
 
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::motion::{BackBounds, Motion, Stretch, Twist};
 use super::trim::{Body, Foot, Part, Shape};
@@ -68,6 +71,38 @@ const SETTLE_READS: usize = 64;
 /// The fewest cells a thread is dealt (see [`shared::carve_labeled`]): so many subtrees a thread
 /// even out their costs. It changes no class.
 const SHARE: usize = 32;
+
+/// A carve comes to fewer wall cells than this at every level: a fail-safe on its time and its memory,
+/// held while the cells are made ([`Room`]). A sweep not settled by then is refused, naming what
+/// kept it from being.
+const MOST: usize = 1 << 20;
+
+/// How many wall cells each level of a carve has come to, whichever thread made them, of the `most` it
+/// has to stay under. Each has eight cells within it, so what a carve holds is bounded by this too.
+pub(crate) struct Room {
+    most: usize,
+    walls: Vec<AtomicUsize>,
+}
+
+impl Room {
+    /// For the levels down to `depth`.
+    pub(crate) fn new(depth: usize, most: usize) -> Room {
+        Room {
+            most,
+            walls: (0..=depth).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    /// Takes the room of one wall cell at `level`, and says whether there was some.
+    fn take(&self, level: usize) -> bool {
+        self.walls[level].fetch_add(1, Ordering::Relaxed) + 1 < self.most
+    }
+
+    /// Whether a level has come to as many as it may not.
+    fn is_full(&self) -> bool {
+        (self.walls.iter()).any(|n| n.load(Ordering::Relaxed) >= self.most)
+    }
+}
 
 /// How a cell stands to the swept solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,93 +240,6 @@ pub(crate) struct WallPoint {
     kind: Kind,
 }
 
-/// A slide along a Bézier curve after a motion: the body, placed by the motion at `τ`, is moved by
-/// `c(τ) − c(0)`, `c` the Bézier curve of these control points over `[0, 1]`.
-#[derive(Clone, Debug)]
-pub(crate) struct Glide(pub Vec<Point3>);
-
-impl Glide {
-    /// `c(τ) − c(0)`, by de Casteljau's steps.
-    fn at(&self, tau: f64) -> Vec3 {
-        let mut p = self.0.clone();
-        for n in (1..p.len()).rev() {
-            for i in 0..n {
-                p[i] = p[i] + (p[i + 1] - p[i]) * tau;
-            }
-        }
-        p[0] - self.0[0]
-    }
-
-    /// `c′(τ)`: the Bézier curve of the control points' differences, times the degree.
-    fn rate(&self, tau: f64) -> Vec3 {
-        let n = self.0.len().saturating_sub(1);
-        let mut d: Vec<Vec3> = self
-            .0
-            .windows(2)
-            .map(|w| (w[1] - w[0]) * n as f64)
-            .collect();
-        for k in (1..d.len()).rev() {
-            for i in 0..k {
-                d[i] = d[i] + (d[i + 1] - d[i]) * tau;
-            }
-        }
-        d.first().copied().unwrap_or(Vec3::ZERO)
-    }
-
-    /// Bounds over `[0, 1]` on `|c(τ) − c(0)|` and on `|c⁽ʲ⁾|` for `j` from 1 to 4: the `j`th
-    /// derivative of a Bézier curve of degree `n` is one of degree `n − j` whose control points are
-    /// the `j`th differences of the curve's times `n!/(n − j)!`, and a Bézier curve lies in its
-    /// control points' hull.
-    fn bounds(&self) -> [f64; 5] {
-        let n = self.0.len().saturating_sub(1);
-        let mut g = [0.0; 5];
-        g[0] = self.0.iter().map(|p| p.dist(self.0[0])).fold(0.0, f64::max);
-        let mut diff: Vec<Vec3> = self.0.iter().map(|p| *p - Point3::ZERO).collect();
-        let mut scale = 1.0;
-        for (j, gj) in g.iter_mut().enumerate().skip(1) {
-            if j > n {
-                break;
-            }
-            diff = diff.windows(2).map(|w| w[1] - w[0]).collect();
-            scale *= (n + 1 - j) as f64;
-            *gj = scale * diff.iter().map(|d| d.norm()).fold(0.0, f64::max);
-        }
-        g
-    }
-
-    /// `b`, the bounds of a motion undone, made the bounds of the motion followed by the glide.
-    /// Undone, the whole is `x ↦ A(x − g(τ)) + a`, `g = c − c(0)`: its linear part is the
-    /// motion's, and Leibniz's rule bounds the derivatives of `A·g`. The body twist's turn is the
-    /// motion's, and its velocity gains `Aᵀ`-turned `g′`, whose derivative is no more than
-    /// `|A′||g′| + |g″|`.
-    fn undone(&self, b: &BackBounds) -> BackBounds {
-        let g = self.bounds();
-        let choose = |k: usize, j: usize| -> f64 {
-            (0..j).fold(1.0, |c, i| c * (k - i) as f64 / (i + 1) as f64)
-        };
-        let mut out = *b;
-        for k in 0..5 {
-            // `j` counts up one bound and down the other.
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..=k {
-                out.shift[k] += choose(k, j) * b.lin[k - j] * g[j];
-            }
-        }
-        out.v[0] += g[1];
-        out.v[1] += b.lin[1] * g[1] + g[2];
-        out
-    }
-}
-
-/// Where `motion`, then `glide`, puts the body at `τ`.
-fn pose_of(motion: &Motion, glide: Option<&Glide>, tau: f64) -> Transform {
-    let pose = motion.rate(tau).0;
-    match glide {
-        Some(g) => pose.then(&Transform::translation(g.at(tau))),
-        None => pose,
-    }
-}
-
 /// The runs of `n` equal ones of the motion that hold the instants from `x` to `y`, and one more either
 /// side: a place a rounding short of a run's end may be read as in the next, or the other way.
 fn runs_over(n: usize, x: f64, y: f64) -> std::ops::RangeInclusive<usize> {
@@ -342,7 +290,6 @@ pub(crate) struct Carve<'a> {
     shape: Shape<'a>,
     parts: Body<'a>,
     motion: &'a Motion,
-    glide: Option<Glide>,
     span: (f64, f64),
     steady: Option<(Twist, Transform)>,
     bounds: Option<BackBounds>,
@@ -363,28 +310,17 @@ impl<'a> Carve<'a> {
     /// The carve of `body` moved by `motion` over `τ ∈ [0, 1]`, where its depth can be read, its
     /// faces meshed and the motion's speeds bounded; else `None`.
     pub(crate) fn new(body: &'a Brep, motion: &'a Motion) -> Option<Carve<'a>> {
-        Self::with(body, motion, Shape::of(body)?, None)
+        Self::with(body, motion, Shape::of(body)?)
     }
 
-    fn with(
-        body: &'a Brep,
-        motion: &'a Motion,
-        shape: Shape<'a>,
-        glide: Option<Glide>,
-    ) -> Option<Carve<'a>> {
+    fn with(body: &'a Brep, motion: &'a Motion, shape: Shape<'a>) -> Option<Carve<'a>> {
         let parts = Body::of(body)?;
-        let steady = motion
-            .steady()
-            .filter(|_| glide.is_none())
-            .map(|tw| (tw, motion.rate(0.0).0.inverse()));
-        let bounds = match &glide {
-            Some(g) => motion.back_bounds().map(|b| g.undone(&b)),
-            None => motion.back_bounds(),
-        };
+        let steady = motion.steady().map(|tw| (tw, motion.rate(0.0).0.inverse()));
+        let bounds = motion.back_bounds();
         if steady.is_none() && bounds.is_none() {
             return None;
         }
-        let stretches = motion.stretches().filter(|_| glide.is_none());
+        let stretches = motion.stretches();
         let bb = measure::bbox(body);
         let c0 = bb.min + (bb.max - bb.min) * 0.5;
         let rho = 0.5 * bb.diagonal();
@@ -406,7 +342,7 @@ impl<'a> Carve<'a> {
         let grown = Vec3::new(grow, grow, grow);
         let mut swept = Aabb::EMPTY;
         for k in 0..n {
-            let at = pose_of(motion, glide.as_ref(), (k as f64 + 0.5) / n as f64).point(c0);
+            let at = motion.rate((k as f64 + 0.5) / n as f64).0.point(c0);
             swept.add(at - grown);
             swept.add(at + grown);
         }
@@ -417,7 +353,6 @@ impl<'a> Carve<'a> {
             shape,
             parts,
             motion,
-            glide,
             span: (0.0, 1.0),
             steady,
             bounds,
@@ -437,18 +372,12 @@ impl<'a> Carve<'a> {
 
     /// Where the body is at `τ`.
     pub(crate) fn pose(&self, tau: f64) -> Transform {
-        pose_of(self.motion, self.glide.as_ref(), tau)
+        self.motion.rate(tau).0
     }
 
-    /// Where the body is at `τ`, and its velocity there. A glide `g` after the motion leaves the
-    /// turn as it is and makes the velocity at `p` that of the motion at `p − g`, plus `g′`.
+    /// Where the body is at `τ`, and its velocity there.
     pub(crate) fn rate(&self, tau: f64) -> (Transform, Twist) {
-        let (_, twist) = self.motion.rate(tau);
-        let v = match &self.glide {
-            Some(g) => twist.v - twist.omega.cross(g.at(tau)) + g.rate(tau),
-            None => twist.v,
-        };
-        (self.pose(tau), Twist { v, ..twist })
+        self.motion.rate(tau)
     }
 
     /// How deep the body at `τ` holds `p`.
@@ -515,11 +444,8 @@ impl<'a> Carve<'a> {
             .fold(0.0, f64::max)
     }
 
-    /// [`Motion::back_path`] of `p` over the instants from `x` to `y`, where no glide follows.
+    /// [`Motion::back_path`] of `p` over the instants from `x` to `y`.
     fn path(&self, p: Point3, (x, y): (f64, f64)) -> Option<[f64; 3]> {
-        if self.glide.is_some() {
-            return None;
-        }
         self.motion.back_path(p, 0.5 * (x + y), 0.5 * (y - x))
     }
 
@@ -539,12 +465,8 @@ impl<'a> Carve<'a> {
         own.or(self.bounds.as_ref().map(|b| b.of(3, p.norm())))
     }
 
-    /// The first two derivatives of `M(τ)⁻¹·p` along `τ`; `None` as for [`Motion::pose_jet`], or where a
-    /// glide follows.
+    /// The first two derivatives of `M(τ)⁻¹·p` along `τ`; `None` as for [`Motion::pose_jet`].
     fn going(&self, p: Point3, tau: f64) -> Option<[Vec3; 2]> {
-        if self.glide.is_some() {
-            return None;
-        }
         let pose = self.motion.pose_jet(Jet::var(0, tau))?;
         let y = pose.back_vector(Jet3::constant(p - Point3::ZERO) - pose.t);
         Some([1, 2].map(|k| {
@@ -737,12 +659,14 @@ impl<'a> Carve<'a> {
     /// parent's runs hold: so the margin the parent needs past its own `−r` is `o + r' − r = 0`,
     /// and the child searches only its parent's runs and drops no instant that matters to it. Its
     /// own runs, found within them, are subsets of them.
+    ///
+    /// It stops where `room` has none left for a wall cell, and what it made is no carve then.
     fn descend(
         &self,
         mut cells: Cells,
         from: usize,
         to: usize,
-        depth: usize,
+        (depth, room): (usize, &Room),
         out: &mut Outcome,
     ) -> Cells {
         for level in from..to.min(depth + 1) {
@@ -754,6 +678,9 @@ impl<'a> Carve<'a> {
             for (ijk, within) in cells {
                 let (c, r) = self.cell(level, ijk);
                 let w = self.walk(c, r, &within);
+                if room.is_full() || w.class == Class::Wall && !room.take(level) {
+                    return Vec::new();
+                }
                 counts.count(w.class, 1);
                 match w.class {
                     Class::Removed => {
@@ -832,7 +759,8 @@ impl<'a> Carve<'a> {
     /// `finest`: only those with no wall point, and those a neighbor of which, of whatever size,
     /// is named otherwise. The rest are left as they are: their 26 neighbors say with them that
     /// one sheet forms the wall there. `named` are the cells' labels and names, and the new ones
-    /// are returned; the cells that remain keep their order, the new ones after them.
+    /// are returned; the cells that remain keep their order, the new ones after them. `None` where a
+    /// round might leave `most` or more.
     ///
     /// The cells are parted in rounds, `part` parting each round's as [`Carve::parted`] does.
     /// Whether two cells part each other changes only with one of them, so a round looks about the
@@ -841,9 +769,9 @@ impl<'a> Carve<'a> {
         &self,
         out: Outcome,
         named: Vec<Named<N>>,
-        finest: f64,
+        (finest, most): (f64, usize),
         part: &mut dyn FnMut(&[Fine]) -> Round<N>,
-    ) -> Result<(Outcome, Vec<Named<N>>)> {
+    ) -> Result<Option<(Outcome, Vec<Named<N>>)>> {
         let last = ((self.size / finest).log2().ceil().max(0.0)) as usize;
         let mut out = out;
         let mut cells: Vec<Option<(Fine, Label, Option<N>)>> = std::mem::take(&mut out.fine)
@@ -889,6 +817,9 @@ impl<'a> Carve<'a> {
             if go.is_empty() {
                 break;
             }
+            if at.len() + 7 * go.len() >= most {
+                return Ok(None);
+            }
             let gone: Vec<Fine> = (go.iter())
                 .filter_map(|&i| cells[i].take().map(|c| c.0))
                 .collect();
@@ -931,7 +862,7 @@ impl<'a> Carve<'a> {
             out.fine.push(f);
             named.push((l, n));
         }
-        Ok((out, named))
+        Ok(Some((out, named)))
     }
 
     /// The eight cells `f` is parted into, each wall cell of them with what `name` makes of it.
@@ -1007,36 +938,62 @@ impl<'a> Carve<'a> {
         Ok(best)
     }
 
-    /// The tops the reads of a run show: the reads no less than those beside them, each with the
-    /// bracket the ones beside it make, or the run's ends, and its share of the run, from the
-    /// least read between it and the top before to the least between it and the next.
-    fn peaks(run: &Run) -> Vec<Peak> {
-        let at = |k: usize| run.reads[k];
-        let n = run.reads.len();
+    /// The tops the reads of a run of the instants of `c` show, each with its bracket, and its share
+    /// of the run, from the least read between it and the top before to the least between it and the
+    /// next.
+    ///
+    /// The slopes at the reads tell of tops the depths alone do not: where the depths fall from read
+    /// to read all along and the slopes turn between two of them, there is a top between those
+    /// ([`climb::turns`]). A read whose slope is not told, `radius` off the body or more, or beside an
+    /// edge, is a top where it is no less than those beside it, as is an end the depth falls from into
+    /// the run.
+    fn peaks(&self, c: Point3, run: &Run, radius: f64) -> Vec<Peak> {
+        let reads: Vec<(f64, f64, Option<f64>)> = (run.reads.iter())
+            .map(|&(t, f)| (t, f, self.at(c, t, radius).slope))
+            .collect();
+        let n = reads.len();
+        let between: Vec<bool> = (reads.windows(2))
+            .map(|w| climb::turns((w[0].1, w[0].2), (w[1].1, w[1].2)))
+            .collect();
         let mut out: Vec<Peak> = Vec::new();
-        // The least read since the last top.
-        let mut low = (run.a, f64::INFINITY);
-        for k in 0..n {
-            let (t, f) = at(k);
-            if f <= low.1 {
-                low = (t, f);
-            }
-            if (k > 0 && at(k - 1).1 >= f) || (k + 1 < n && at(k + 1).1 > f) {
-                continue;
-            }
+        // The read that ends the last top's bracket.
+        let mut past = 0;
+        let mut push = |(x, y): (usize, usize), (from, most): (f64, f64), bracket| {
+            let low = (past..=x.max(past))
+                .min_by(|&i, &j| reads[i].1.total_cmp(&reads[j].1))
+                .map_or(run.a, |k| reads[k].0);
             if let Some(last) = out.last_mut() {
-                last.share.1 = low.0;
+                last.share.1 = low;
             }
             out.push(Peak {
-                from: t,
-                most: f,
-                bracket: (
-                    if k == 0 { run.a } else { at(k - 1).0 },
-                    if k + 1 == n { run.b } else { at(k + 1).0 },
-                ),
-                share: (if out.is_empty() { run.a } else { low.0 }, run.b),
+                from,
+                most,
+                bracket,
+                share: (if out.is_empty() { run.a } else { low }, run.b),
             });
-            low = (t, f);
+            past = y;
+        };
+        for k in 0..n {
+            let (t, f, slope) = reads[k];
+            let (before, after) = (k > 0 && between[k - 1], k + 1 < n && between[k]);
+            let most = (k == 0 || reads[k - 1].1 < f) && (k + 1 == n || reads[k + 1].1 <= f);
+            // An end the depth falls from into the run.
+            let end = (k == 0 && slope.is_some_and(|s| s <= 0.0))
+                || (k + 1 == n && slope.is_some_and(|s| s >= 0.0));
+            if end || most && !before && !after {
+                let bracket = (
+                    if k == 0 { run.a } else { reads[k - 1].0 },
+                    if k + 1 == n { run.b } else { reads[k + 1].0 },
+                );
+                // Where there is a top beside it too, it ends where that one's bracket starts.
+                let x = if before { k } else { k.saturating_sub(1) };
+                let y = if after { k } else { (k + 1).min(n - 1) };
+                push((x, y), (t, f), bracket);
+            }
+            if after {
+                let (u, g, _) = reads[k + 1];
+                push((k, k + 1), if f >= g { (t, f) } else { (u, g) }, (t, u));
+            }
         }
         out
     }
@@ -1053,7 +1010,7 @@ impl<'a> Carve<'a> {
         let mut out = Vec::new();
         for run in &cell.runs {
             let s = pace.over(run.a, run.b);
-            for peak in Self::peaks(run) {
+            for peak in self.peaks(cell.center, run, 3.0 * r) {
                 let (x0, x1) = peak.bracket;
                 let rise = s * (peak.from - x0).max(x1 - peak.from);
                 if peak.most + rise < most - 2.0 * r {
@@ -1147,7 +1104,11 @@ impl<'a> Carve<'a> {
                 let (on, part) = (pose.point(at), Part::Edge(e));
                 let moved = on.dist(c);
                 let put = (at, part, false);
-                if moved <= r && self.stands((on, moved), m.t, put, &live, radius).is_none() {
+                if moved <= r
+                    && self
+                        .stands((on, moved), m.t, put, (&live, &cell.runs), radius)
+                        .is_none()
+                {
                     m.foot = Some(Foot { at, part, ..foot });
                     (p, d, settled, why) = (on, 0.0, true, 1);
                     break;
@@ -1206,7 +1167,7 @@ impl<'a> Carve<'a> {
                     let on = placed(foot.at, m.t);
                     // An edge nearest to a point inside is one the body is concave along.
                     let put = (foot.at, foot.part, true);
-                    let higher = self.stands((on, moved), m.t, put, &live, radius);
+                    let higher = self.stands((on, moved), m.t, put, (&live, &cell.runs), radius);
                     if higher.is_none() {
                         (p, d, settled, why) = (on, 0.0, true, 1);
                         break;
@@ -1395,9 +1356,10 @@ mod joined;
 mod rim;
 mod shared;
 mod sized;
-pub(super) use sized::sweep;
+pub(super) use sized::{sweep, tried};
 mod slid;
 mod thin;
+mod tracks;
 mod turn;
 
 /// Whether a sweep of `body` along a motion whose velocity on it changes is to be carved before it

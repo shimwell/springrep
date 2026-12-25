@@ -1273,6 +1273,7 @@ fn sheets_of_one_sense_whose_boxes_meet_are_one_curve() {
         hi,
         along: 1,
         rising,
+        steepest: true,
     };
     let found = Funnel {
         sheets: vec![

@@ -504,6 +504,9 @@ pub(super) fn case(name: &str) -> (Brep, Motion) {
             torus(&Frame::WORLD, 1.4, 0.45, "ring").unwrap(),
             along(BEND),
         ),
+        // The round's contacts are splines, tangent to its two faces to a few parts in 1e9.
+        "bar with a rounded spline edge" => (super::eased::rounded_bar(), tumble(40.0)),
+        "vault on an ellipse" => (super::eased::vault(), tumble(40.0)),
         "drum along a path" => (
             cylinder(&at(3.0, 0.0), 1.0, 2.0, "d").unwrap(),
             Motion::Along {
@@ -818,7 +821,8 @@ fn a_sheet_that_jumps_along_itself_over_a_knot_is_fitted() {
                 lo.y + (hi.y - lo.y) * share(j),
             )
         };
-        let own = |q: Vec2| sh.face_uv(q).is_some_and(|uv| boxes.reaches(uv));
+        let own =
+            |q: Vec2| (sh.solved_jet(q)).is_some_and(|at| boxes.reaches(at.map(|x| x.value())));
         if !(0..=64).all(|i| (0..=64).all(|j| own(place(i, j)))) {
             continue;
         }
@@ -1199,6 +1203,8 @@ mod carved_hard_cases {
         ring_grazing_for_an_instant_reversed_nearer: "ring grazing for an instant, second turn reversed, its line nearer", 8, 16.61099981;
         thread_tumbling: "thread tumbling", 72, 7940.58395557;
         block_folding_beside_its_edge: "block / crossed / turned 37°", 35, 12.40849278;
+        bar_with_a_rounded_spline_edge: "bar with a rounded spline edge", 20, 28.44389554;
+        vault_on_an_ellipse: "vault on an ellipse", 16, 4.36097023;
         worm_in_mesh: "worm in mesh", 41, 7522.42212424;
     }
 }

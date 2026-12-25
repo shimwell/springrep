@@ -38,7 +38,7 @@ pub(super) struct Part {
 
 /// The body cut along its characteristic curves: its vertices (the body's own first), its edge
 /// pieces, and its face pieces, whose trims name the pieces.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Cut {
     pub pool: Vec<Point3>,
     pub pieces: Vec<PieceGeom>,

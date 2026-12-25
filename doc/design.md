@@ -1798,7 +1798,12 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a blend wider than a face it sits on, including one whose strip would cross onto the next face
   along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle;
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
-  where it would fold over itself.
+  where it would fold over itself;
+- a fillet beside an opening its ball would drop into and come to rest on the rim of, as a
+  pocket's by a boss's foot, where the round that rides the rim does not come out: run straight on,
+  the fillet would roof over the opening, or cut under a post beside a rounded rim. The round is
+  still run on where the ball's contact stays on the face, and where the rim turns more tightly
+  than the ball (the default `fallback`).
 
 `FilletOptions` and `ChamferOptions` distinguish two ways a sharp edge can lie between two
 blends. Both default to a miter, the corner users more commonly expect: blending the edges
@@ -2498,6 +2503,13 @@ rigidly: `solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep>`, t
 - `Motion::Along { path, range, up }`: carried by a frame riding a curve, its origin on the curve,
   its x along the tangent and its z as near `up` as square to the tangent allows; the body is drawn
   in the frame at the range's start.
+- `Motion::Translate { path, range }`: carried along a curve without turning, so every point of the body
+  traces a copy of the path: `M(τ)` is the shift by `c(t) − c(range.0)`, `t` running evenly over the
+  range. The path is twice continuously differentiable along its parameter there; one with a corner,
+  or whose speed or second derivative jumps, is refused, since the grazing curves are read from its
+  first derivative and move at a rate that takes its second. A body that turns nowhere is besides
+  refused where the path comes to rest, as at a cusp. Along a line it is the slide. A carve, which
+  bounds the placement to its fourth derivative, takes a path with no knot inside the range alone.
 - `Motion::Then(a, b)`: two motions over one parameter, `M(τ) = B(τ)·A(τ)`: `a` places the body,
   and `b` carries the whole of it.
 
@@ -2809,7 +2821,9 @@ in its plane than it is long is refused rather than fitted across.
 
 Where the constructions above refuse a sweep, and before what each face sweeps is united where the
 body is found not to be convex and its velocity changes, the sweep is carved
-([`carve.rs`](../src/sweep/solid/carve.rs)). An octree parts the box the body passes through into
+([`carve.rs`](../src/sweep/solid/carve.rs)); such a body's sweep is refused where
+the carve takes it and fails, and built from its faces where the carve does not take it.
+An octree parts the box the body passes through into
 cells that lie wholly inside the sweep, wholly outside, or on its wall, by how deep the body comes
 to hold each cell's center (Ilieş and Shapiro 1999; Sullivan, Erdim, Perry and Frisken 2012), and
 each wall cell is labeled by the face or edge of the body that forms the wall there. The labels say

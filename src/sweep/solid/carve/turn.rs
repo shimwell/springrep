@@ -55,13 +55,26 @@ impl Hinge<'_> {
         -(b.dot(a.cross(d * self.dir)) / d.norm()).atan2(a.dot(b))
     }
 
+    /// Whether the faces are tangent from `a` to `b`, wherever the kernel tells two places on two
+    /// surfaces apart: whether the turn is nowhere more than `tol::TANGENT`.
+    ///
+    /// The carve lets such an edge sweep no sheet, and takes the one face's grazing curve on it for the
+    /// other's too. With a turn of `θ`, the two rates there differ by no more than `θ|v|`, `v` the
+    /// edge's velocity through the body. So between the instants the two are zero at neither is more than
+    /// that, and over a way `w` of the edge in between it rises over either face's sheet by no more than
+    /// `θw`: within `tol::LINEAR` where the strip `w` wide that the edge would have swept is no wider than
+    /// `tol::RESOLVED`, which is how `tol::TANGENT` is derived. On a path that bends away from the face
+    /// at the radius `ρ`, `w` is `θρ`: the strip is told from the sheets beside it only where `ρ` is
+    /// over 100 m.
+    fn smooth(&self, a: f64, b: f64, speed: f64) -> bool {
+        let (n, at) = apart(a, b, speed);
+        (0..=n).all(|i| self.turn(at(i)).abs() <= tol::TANGENT)
+    }
+
     /// The kinds of the stretch from `a` to `b`, between two knots of the curve, in order; `None`
     /// where the turn has no bound.
     fn kinds(&self, a: f64, b: f64, speed: f64) -> Result<Option<Vec<(f64, f64, Kind)>>> {
-        // Smooth where the normals are the same direction wherever the kernel tells two places on
-        // two surfaces apart.
-        let (n, at) = apart(a, b, speed);
-        if (0..=n).all(|i| self.turn(at(i)).abs() <= tol::ANGULAR) {
+        if self.smooth(a, b, speed) {
             return Ok(Some(vec![(a, b, Kind::Smooth)]));
         }
         let mut out: Vec<(f64, f64, Kind)> = Vec::new();
@@ -218,16 +231,82 @@ fn top_speed(c: &Curve) -> Option<f64> {
     match c {
         Curve::Line(l) => Some(l.dir.norm()),
         Curve::Circle(c) => Some(c.radius),
-        Curve::BSpline(b) => spline(
-            b.degree(),
-            b.knots(),
-            (b.control_points().iter())
-                .map(|p| [p.x, p.y, p.z, 1.0])
-                .collect(),
-        ),
+        Curve::Ellipse(e) => Some(e.major.max(e.minor)),
+        Curve::BSpline(_) | Curve::Intersection(_) => {
+            let b = c.spline()?;
+            spline(
+                b.degree(),
+                b.knots(),
+                (b.control_points().iter())
+                    .map(|p| [p.x, p.y, p.z, 1.0])
+                    .collect(),
+            )
+        }
         Curve::Nurbs(n) => spline(n.degree(), n.knots(), n.homogeneous()),
-        _ => None,
     }
+}
+
+/// Whether `faces`, each a surface and the way out over it, are tangent all along `curve` between `t0` and
+/// `t1` ([`Hinge::smooth`]); not known, and so not, of a curve whose speed has no bound.
+pub(super) fn tangent(curve: &Curve, (t0, t1): (f64, f64), faces: [(&Surface, f64); 2]) -> bool {
+    let faces = faces.map(|(s, out)| (s, out, &None));
+    let hinge = Hinge {
+        curve,
+        // Which way its loop runs tells convex from concave alone.
+        dir: 1.0,
+        faces,
+    };
+    top_speed(curve).is_some_and(|speed| hinge.smooth(t0, t1, speed))
+}
+
+/// Where `curve` turns a corner between `t0` and `t1`, by more than the tolerance two directions along
+/// surfaces are told apart by, each with the mean of its two ways there: at a knot repeated as often as
+/// its degree, where the control points either side of the one it passes through give them (Piegl and
+/// Tiller, "The NURBS Book", 2nd ed., 1997, section 3.2), and at both ends where it is `closed`. `None`
+/// where one of them has no way, or turns right back, or where the curve's own ends meet within the
+/// stretch at a corner.
+pub(super) fn corners(
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    closed: bool,
+) -> Option<Vec<(f64, Vec3)>> {
+    let mean = |a: Vec3, b: Vec3| (a.unit()? + b.unit()?).unit();
+    let turns = |a: Vec3, b: Vec3| a.dot(b) <= 0.0 || a.cross(b).norm() > tol::TANGENT * a.dot(b);
+    // A closed curve's stretch may run on past its own ends.
+    let within = |t: f64| {
+        let by = curve.period().map_or([0.0; 3], |p| [0.0, -p, p]);
+        by.map(|by| t + by).into_iter().find(|&t| t0 < t && t < t1)
+    };
+    if let Curve::Nurbs(n) = curve
+        && within(n.domain().0).is_some()
+        && n.closes_at_a_corner()
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    if closed {
+        let (a, b) = (curve.d1(t0).1, curve.d1(t1).1);
+        if turns(a, b) {
+            let way = mean(a, b)?;
+            out.extend([(t0, way), (t1, way)]);
+        }
+    }
+    let (p, knots, points) = match (curve, curve.spline()) {
+        (Curve::Nurbs(n), _) => (n.degree(), n.knots(), n.control_points()),
+        (_, Some(b)) => (b.degree(), b.knots(), b.control_points()),
+        _ => return Some(out),
+    };
+    for k in 1..points.len().saturating_sub(1) {
+        // The run of `p` knots after the one numbered `k` has the curve pass through that point.
+        let (true, Some(t)) = (knots[k + 1] == knots[k + p], within(knots[k + 1])) else {
+            continue;
+        };
+        let (a, b) = (points[k] - points[k - 1], points[k + 1] - points[k]);
+        if turns(a, b) {
+            out.push((t, mean(a, b)?));
+        }
+    }
+    Some(out)
 }
 
 /// Whether `body` is found not to be convex: concave at a knot of an edge, or halfway between two,

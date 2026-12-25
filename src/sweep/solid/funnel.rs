@@ -44,7 +44,7 @@ pub(crate) mod iv;
 pub(in crate::sweep::solid) mod tests;
 
 use self::iv::{Ad, D, D2, D3, Iv, Iv3};
-use super::motion::Motion;
+use super::motion::{Motion, translating};
 use crate::{
     Error, Result,
     ctx::Ctx as Run,
@@ -95,6 +95,9 @@ pub(crate) struct Sheet {
     pub hi: [f64; 3],
     pub along: usize,
     pub rising: bool,
+    /// Whether, of a search that asks for it ([`Want::Steepest`]), `f` may be steepest along `along`
+    /// somewhere in the box.
+    pub steepest: bool,
 }
 
 impl Sheet {
@@ -138,7 +141,7 @@ pub(crate) fn solve(
     motion: &Motion,
     span: (f64, f64),
 ) -> Result<Funnel> {
-    search(run, surface, uv, motion, span, None)
+    search(run, surface, uv, motion, span, Want::Any)
 }
 
 /// Whether the motion's velocity over `span` has the bounds a search needs: not where it runs
@@ -197,9 +200,9 @@ fn search(
     uv: (Vec2, Vec2),
     motion: &Motion,
     span: (f64, f64),
-    prefer: Option<usize>,
+    want: Want,
 ) -> Result<Funnel> {
-    let mut search = Search::open(surface, uv, motion, span, prefer)?;
+    let mut search = Search::open(surface, uv, motion, span, want)?;
     loop {
         run.poll()?;
         if search.step()? {
@@ -227,8 +230,8 @@ pub(crate) fn solve_either(
     v_first: bool,
 ) -> Result<(usize, Funnel)> {
     let mut sides = [
-        Some(Search::open(surface, uv, motion, span, Some(1))?),
-        Some(Search::open(surface, uv, motion, span, Some(0))?),
+        Some(Search::open(surface, uv, motion, span, Want::Along(1))?),
+        Some(Search::open(surface, uv, motion, span, Want::Along(0))?),
     ];
     let mut lost: Option<String> = None;
     let mut aside: Option<Funnel> = None;
@@ -263,12 +266,87 @@ pub(crate) fn solve_either(
     }
 }
 
+/// What is asked of a box before it is kept.
+#[derive(Clone, Copy)]
+enum Want {
+    /// That one derivative clears zero, whichever does.
+    Any,
+    /// That the one along this parameter does.
+    Along(usize),
+    /// That every one does that may be the steepest somewhere in it, each taken times its share here
+    /// ([`Charted::Steepest`]). The box is then kept once along each it is clear for.
+    Steepest([f64; 3]),
+}
+
+/// How a face's funnel is read as graphs of one coordinate over the other two.
+pub(crate) enum Charted {
+    /// All of it along the one parameter, 0 for `u` or 1 for `v`.
+    Along(usize, Funnel),
+    /// Along each coordinate, `τ` too, where `f` is steepest along it, the three derivatives each taken
+    /// times the prism's side that way ([`shares`]): each box is kept once along each that may be steepest
+    /// somewhere in it, and beside those along any other it is monotone along ([`Sheet::steepest`]).
+    Steepest(Funnel),
+}
+
+/// The sides of a face's prism, over its parameters and the motion's instants: what each of the rate's
+/// slopes is taken times to tell which is the steepest.
+pub(crate) fn shares(uv: (Vec2, Vec2), span: (f64, f64)) -> [f64; 3] {
+    [uv.1.x - uv.0.x, uv.1.y - uv.0.y, span.1 - span.0]
+}
+
+/// The funnel of `surface` read as graphs: along one parameter where a search for that ends first, else
+/// along whichever coordinate `f` is steepest in.
+///
+/// Where the funnel is a surface its gradient is not zero, so along one of the three `f` is steep: a box
+/// is halved for the second only until the gradient turns little over it, and the boxes are as many
+/// as the funnel's area over the square of how far it goes before it turns. No fold of the funnel over
+/// two of the coordinates counts, nor does an instant at which the grazing curve is born, dies, parts
+/// or joins, where `f_u` and `f_v` are zero together: by Morse's lemma it is there a maximum, a
+/// minimum or a saddle of `τ` over the funnel (J. Milnor, "Morse Theory", 1963, sec. 2), a graph of `τ`
+/// over the two parameters. A graph along one parameter needs boxes ever smaller toward a fold of it,
+/// or near one, up to no end. So the three searches are run side by side, a box of each in turn, and
+/// all are over once the last of them is: no more boxes are opened than three times what that one takes.
+pub(crate) fn charted(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Charted> {
+    let share = shares(uv, span);
+    let mut searches = [Want::Along(1), Want::Along(0), Want::Steepest(share)]
+        .into_iter()
+        .map(|want| Search::open(surface, uv, motion, span, want))
+        .collect::<Result<Vec<_>>>()?;
+    loop {
+        run.poll()?;
+        for k in 0..searches.len() {
+            let search = &mut searches[k];
+            match (search.step(), search.want) {
+                (Ok(true), Want::Along(along)) => {
+                    return Ok(Charted::Along(along, std::mem::take(&mut search.out)));
+                }
+                (Ok(true), _) => {
+                    return Ok(Charted::Steepest(std::mem::take(&mut search.out)));
+                }
+                (Ok(false), _) => {}
+                // No graph along the one parameter.
+                (Err(Error::Unsupported(_)), Want::Along(_)) => {
+                    searches.remove(k);
+                    break;
+                }
+                (Err(e), _) => return Err(e),
+            }
+        }
+    }
+}
+
 /// A search under way: the boxes still to open and the sheets found so far.
 struct Search<'a> {
     surface: std::borrow::Cow<'a, Surface>,
     motion: &'a Motion,
     uv: (Vec2, Vec2),
-    prefer: Option<usize>,
+    want: Want,
     stack: Vec<Cell>,
     out: Funnel,
     /// The motion's twists over each stretch of instants a box has had, by the stretch's ends.
@@ -303,14 +381,14 @@ impl<'a> Search<'a> {
         uv: (Vec2, Vec2),
         motion: &'a Motion,
         span: (f64, f64),
-        prefer: Option<usize>,
+        want: Want,
     ) -> Result<Search<'a>> {
         let (surface, stack) = cells(surface, uv, motion, span)?;
         Ok(Search {
             surface,
             motion,
             uv,
-            prefer,
+            want,
             stack,
             out: Funnel::default(),
             twists: Default::default(),
@@ -322,7 +400,7 @@ impl<'a> Search<'a> {
         let Some(cell) = self.stack.pop() else {
             return Ok(true);
         };
-        let (surface, motion, uv, prefer) = (&*self.surface, self.motion, self.uv, self.prefer);
+        let (surface, motion, uv) = (&*self.surface, self.motion, self.uv);
         let stretch = (cell.lo[2].to_bits(), cell.hi[2].to_bits());
         let twists = *self
             .twists
@@ -333,26 +411,52 @@ impl<'a> Search<'a> {
             return Ok(false);
         }
         let width = cell.width();
-        let best = (0..3)
-            .filter(|&k| prefer.is_none_or(|p| p == k) && !b.grad[k].holds_zero())
-            .max_by(|&i, &j| (b.grad[i].mig() * width[i]).total_cmp(&(b.grad[j].mig() * width[j])));
-        if let Some(along) = best {
+        let clear = |k: usize| !b.grad[k].holds_zero();
+        let mut keep = |along: usize, steepest: bool| {
             self.out.sheets.push(Sheet {
                 chart: cell.chart,
                 lo: cell.lo,
                 hi: cell.hi,
                 along,
                 rising: b.grad[along].lo > 0.0,
-            });
-            return Ok(false);
-        }
+                steepest,
+            })
+        };
+        // Whose bound is to be settled.
+        let wanted = match self.want {
+            Want::Along(k) if clear(k) => {
+                keep(k, true);
+                return Ok(false);
+            }
+            Want::Along(k) => k,
+            Want::Any => {
+                let least = |k: usize| b.grad[k].mig() * width[k];
+                let best = (0..3).filter(|&k| clear(k));
+                if let Some(k) = best.max_by(|&i, &j| least(i).total_cmp(&least(j))) {
+                    keep(k, true);
+                    return Ok(false);
+                }
+                (0..3)
+                    .min_by(|&i, &j| b.span[i].total_cmp(&b.span[j]))
+                    .unwrap_or(2)
+            }
+            Want::Steepest(share) => {
+                let most = |k: usize| b.grad[k].mag() * share[k];
+                let least = (0..3).map(|k| b.grad[k].mig() * share[k]);
+                let least = least.fold(0.0, f64::max);
+                let may = |k: usize| most(k) >= least;
+                let open = (0..3).filter(|&k| may(k) && !clear(k));
+                match open.max_by(|&i, &j| most(i).total_cmp(&most(j))) {
+                    Some(k) => k,
+                    None => {
+                        (0..3).filter(|&k| clear(k)).for_each(|k| keep(k, may(k)));
+                        return Ok(false);
+                    }
+                }
+            }
+        };
         // Halve along τ where its span is what keeps the wanted derivative's bound from
         // settling, for halving the patch does not tighten that part; else the longest way.
-        let wanted = prefer.unwrap_or_else(|| {
-            (0..3)
-                .min_by(|&i, &j| b.span[i].total_cmp(&b.span[j]))
-                .unwrap_or(2)
-        });
         let k = if b.span[wanted] > 0.5 {
             2
         } else {
@@ -1073,8 +1177,24 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
                 t: hull3(a.t, b.t),
             },
         )?,
+        Motion::Translate { path, range } => Pose::translation(translated(path, *range, tau, 0)?),
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
+}
+
+/// The `m`th derivative along `path`'s own parameter of its place from where `range` starts, as a
+/// function of `tau`; `None` where [`translating::bounds`] has none.
+fn translated<T: Ad>(path: &Curve, range: (f64, f64), tau: T, m: usize) -> Option<[T; 3]> {
+    let dt = range.1 - range.0;
+    let at = tau.iv();
+    let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
+        .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
+    let b = translating::bounds(path, range.0, s)?;
+    Some(std::array::from_fn(|i| {
+        tau.lift(std::array::from_fn(|k| {
+            b[m + k][i].scale(dt.powi(k as i32))
+        }))
+    }))
 }
 
 fn inner3<T: Ad>(a: [T; 3], b: [T; 3]) -> T {
@@ -1086,12 +1206,8 @@ fn scaled3<T: Ad>(a: [T; 3], k: T) -> [T; 3] {
 }
 
 /// Bounds of a spline path and of its first five derivatives over the parameters `s`, which lie
-/// in one of its spans: the span as a Bézier curve, each derivative's control points from the
-/// differences of the last one's, cut down to `s` by de Casteljau's steps, whose hull holds the
-/// derivative there (G. Farin, "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3).
-/// The control points of a piece cut past the span's end are still that polynomial's over the
-/// piece. `None` for another kind of curve, or parameters across a knot, where the higher
-/// derivatives jump.
+/// in one of its spans, by [`span_bounds`]. `None` for another kind of curve, or parameters across
+/// a knot, where the higher derivatives jump.
 fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     let Curve::BSpline(b) = path else {
         return None;
@@ -1114,10 +1230,23 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
         .find(|&(i, &(x, y))| (i == 0 || x <= s.lo) && (i == last || s.hi <= y))
         .map(|(_, &k)| k)?;
     let piece = b.segment(ka, kb).ok()?;
-    let mut ctrl: Vec<Vec3> = piece.control_points().to_vec();
-    if ctrl.len() != p + 1 {
-        return None;
-    }
+    let ctrl = piece.control_points().to_vec();
+    // Cutting the span out of the spline put a knot in `p` times at each end.
+    (ctrl.len() == p + 1).then(|| span_bounds(ctrl, (ka, kb), s, 2 * p))
+}
+
+/// Bounds of a polynomial curve and of its first five derivatives over the parameters `s`: `ctrl`
+/// are its control points as a Bézier curve over `[ka, kb]`, each rounded in no more than `steps`
+/// steps between two points. Each derivative's control points are the differences of the last one's,
+/// cut down to `s` by de Casteljau's steps, whose hull holds the derivative there (G. Farin,
+/// "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3). The control points of a piece
+/// cut past the span's end are still that polynomial's over the piece.
+pub(crate) fn span_bounds(
+    mut ctrl: Vec<Vec3>,
+    (ka, kb): (f64, f64),
+    s: Iv,
+    steps: usize,
+) -> [[Iv; 3]; 6] {
     let h = kb - ka;
     let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
     let mut out = [[Iv::ZERO; 3]; 6];
@@ -1126,9 +1255,9 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     // of the larger of the points it reads and writes, `big` the largest of them.
     let rounded = |steps: usize, big: f64| (4 * steps) as f64 * f64::EPSILON * big;
     // How far a point of `ctrl` may lie from the span's own at this order of derivative. At
-    // first what cutting the span out of the spline rounded off, a knot put in `p` times at each
-    // end; then, from one order to the next, what the differences below make of it.
-    let mut carried = rounded(2 * p, size(&ctrl));
+    // first what the steps it came by rounded off; then, from one order to the next, what the
+    // differences below make of it.
+    let mut carried = rounded(steps, size(&ctrl));
     for slot in out.iter_mut() {
         if ctrl.is_empty() {
             break;
@@ -1181,7 +1310,7 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             .collect();
         carried = 2.0 * carried * (n as f64 / h) + rounded(1, size(&ctrl));
     }
-    Some(out)
+    out
 }
 
 fn hull3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
@@ -1353,6 +1482,12 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             },
             &|a: ([T; 3], [T; 3]), b: ([T; 3], [T; 3])| (hull3(a.0, b.0), hull3(a.1, b.1)),
         ),
+        // A body that does not turn goes at the path's speed in its own frame too.
+        Motion::Translate { path, range } => {
+            let speed = translated(path, *range, tau, 1)?;
+            let dt = range.1 - range.0;
+            Some((constant3(Vec3::ZERO), speed.map(|x| x.scale(dt))))
+        }
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
             let (oa, va) = twist_of(a, tau)?;

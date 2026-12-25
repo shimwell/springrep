@@ -171,6 +171,10 @@ fn curve_jet(c: &Curve, t: Jet) -> Option<Jet3> {
             let f = &ci.frame;
             Some(k(f.origin) + (k(f.x).scale(t.cos()) + k(f.y).scale(t.sin())).times(ci.radius))
         }
+        Curve::Ellipse(e) => {
+            let (x, y) = (e.frame.x * e.major, e.frame.y * e.minor);
+            Some(k(e.frame.origin) + k(x).scale(t.cos()) + k(y).scale(t.sin()))
+        }
         _ => spline::curve_jet(c, t),
     }
 }
@@ -184,11 +188,18 @@ fn face_jet(s: &Surface, u: Jet, v: Jet) -> Option<(Jet3, Jet3)> {
 
 impl ExactSheet {
     /// The face's parameters at `q` as jets in `q`'s two coordinates, on a face's sheet.
-    fn face_uv_jet(&self, q: Vec2) -> Option<(Jet, Jet)> {
+    pub(crate) fn face_uv_jet(&self, q: Vec2) -> Option<(Jet, Jet)> {
         if let Some((pole, surface, out)) = self.round() {
             return Some(pole.place_jet(surface, out, &self.motion, q)?.1);
         }
+        if let Some([u, v, _]) = self.solved().and_then(|_| self.solved_jet(q)) {
+            return Some((u, v));
+        }
         match &self.map {
+            SheetMap::Graze {
+                form: ClosedForm::Solved(_),
+                ..
+            } => None,
             SheetMap::Graze {
                 surface,
                 out,
@@ -197,28 +208,47 @@ impl ExactSheet {
                 ..
             } => {
                 let tw = self.twist(Jet::var(0, q.x), *still)?;
-                match (form, surface) {
-                    (ClosedForm::Solved(boxes), _) => {
-                        return boxes.uv_jet(surface, &self.motion, tw, q);
-                    }
-                    // The rate is affine along an extrusion's rulings, as a cylinder's.
-                    (ClosedForm::Linear { v: (v0, v1) }, Surface::Extrusion(_)) => {
-                        let local = spline::Local::of(surface, Vec2::new(q.y, *v0))?;
-                        let x = Jet::var(1, q.y);
-                        let rate = |v: f64| {
-                            let (p, n) = local.jet(x, Jet::constant(v));
-                            n.dot(tw.0.cross(p) + tw.1)
-                        };
-                        let (g0, g1) = (rate(*v0), rate(*v1));
-                        return Some((x, Jet::constant(*v0) - g0 * (v1 - v0) / (g1 - g0)));
-                    }
-                    _ => {}
+                // The rate is affine along an extrusion's rulings, as a cylinder's.
+                if let (ClosedForm::Linear { v: (v0, v1) }, Surface::Extrusion(_)) = (form, surface)
+                {
+                    let local = spline::Local::of(surface, Vec2::new(q.y, *v0))?;
+                    let x = Jet::var(1, q.y);
+                    let rate = |v: f64| {
+                        let (p, n) = local.jet(x, Jet::constant(v));
+                        n.dot(tw.0.cross(p) + tw.1)
+                    };
+                    let (g0, g1) = (rate(*v0), rate(*v1));
+                    return Some((x, Jet::constant(*v0) - g0 * (v1 - v0) / (g1 - g0)));
                 }
                 closed_uv(form, surface, *out, tw, Jet::var(1, q.y))
             }
             SheetMap::Cap { .. } => Some((Jet::var(0, q.x), Jet::var(1, q.y))),
             SheetMap::Edge { .. } => None,
         }
+    }
+
+    /// The boxes a grazing sheet is solved in, and its surface.
+    pub(crate) fn solved(&self) -> Option<(&spline::Boxes, &Surface)> {
+        match &self.map {
+            SheetMap::Graze {
+                surface,
+                form: ClosedForm::Solved(boxes),
+                ..
+            } => Some((boxes, surface)),
+            _ => None,
+        }
+    }
+
+    /// The face's parameters and the instant at `q`, as jets in `q`'s two coordinates, on such a sheet.
+    pub(crate) fn solved_jet(&self, q: Vec2) -> Option<[Jet; 3]> {
+        let (boxes, surface) = self.solved()?;
+        boxes.jet(surface, &self.motion, q)
+    }
+
+    /// Whether the instant is what the sheet is solved for, about a pole or in boxes, rather than its
+    /// first parameter.
+    fn times(&self) -> bool {
+        self.solved().is_some_and(|(b, _)| b.along == 2)
     }
 
     /// The velocity at `tau` a face's rate is read with, `still` the instant the motion holds it at.
@@ -271,16 +301,18 @@ impl ExactSheet {
             ClosedForm::Solved(b) => b.along,
             _ => 1,
         };
-        let uv = self.face_uv(q)?;
+        let (tau, uv) = (self.instant(q)?.0, self.face_uv(q)?);
         let local = spline::Local::of(surface, uv)?;
         let (p, n) = local.jet(Jet::var(0, uv.x), Jet::var(1, uv.y));
-        let (omega, v) = self.twist(Jet::constant(q.x), *still)?;
+        let (omega, v) = self.twist(Jet::var(2, tau), *still)?;
         let v = omega.cross(p) + v;
         let (su, sv, way) = (p.d1(0), p.d1(1), v.value());
         let turned =
             (jumps.x * sv.cross(way).norm() + jumps.y * su.cross(way).norm()) / su.cross(sv).norm();
-        let by = turned * p.d1(along).norm() / n.dot(v).grad()[along].abs();
-        let n = self.motion.rate(q.x).0.vector(n.value());
+        // The point goes with the instant by the velocity itself, which lies along the face too.
+        let goes = if along == 2 { way } else { p.d1(along) };
+        let by = turned * goes.norm() / n.dot(v).grad()[along].abs();
+        let n = self.motion.rate(tau).0.vector(n.value());
         by.is_finite().then_some((n, by))
     }
 
@@ -291,6 +323,14 @@ impl ExactSheet {
             return Some((tau, face_jet(surface, u, v)?.0));
         }
         match &self.map {
+            SheetMap::Graze {
+                surface,
+                form: ClosedForm::Solved(_),
+                ..
+            } => {
+                let [u, v, tau] = self.solved_jet(q)?;
+                Some((tau, face_jet(surface, u, v)?.0))
+            }
             SheetMap::Graze { surface, .. } => {
                 let (u, v) = self.face_uv_jet(q)?;
                 Some((Jet::var(0, q.x), face_jet(surface, u, v)?.0))
@@ -343,6 +383,11 @@ impl ExactSheet {
             let g = tau.grad();
             return Some((tau.value(), Vec2::new(g[0], g[1])));
         }
+        if self.times() {
+            let tau = self.solved_jet(q)?[2];
+            let g = tau.grad();
+            return Some((tau.value(), Vec2::new(g[0], g[1])));
+        }
         Some(match &self.map {
             SheetMap::Cap { tau, .. } => (*tau, Vec2::ZERO),
             _ => (q.x, Vec2::new(1.0, 0.0)),
@@ -354,6 +399,11 @@ impl ExactSheet {
     pub(crate) fn at_instant(&self, tau: f64, q: Vec2) -> Vec2 {
         match self.round() {
             Some((pole, surface, out)) => pole.at_instant(surface, out, &self.motion, tau, q),
+            // Straight along the slope of the instant.
+            None if self.times() => match self.instant(q) {
+                Some((now, way)) if way != Vec2::ZERO => q + way * ((tau - now) / way.dot(way)),
+                _ => q,
+            },
             None => Vec2::new(tau, q.y),
         }
     }
